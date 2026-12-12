@@ -235,6 +235,33 @@ set +e; ./build/agg_multiarg_n; rc=$?; set -e
 set +e; ./build/agg_multiarg_c; rc=$?; set -e
 [ "$rc" -eq 21 ]
 
+echo "[6aa] extern aggregate-by-value ABI guard (native diagnostic, C ok)"
+cat > build/aggabi.rl << 'RL'
+struct P { i64 a; i64 b; }
+extern "C" P make_p(i64 a, i64 b);
+extern "C" i64 sum_p(P p);
+i32 main() {
+    mut P p = make_p(20 as i64, 22 as i64);
+    mut i64 s = sum_p(p);
+    s as i32
+}
+RL
+cat > build/aggabi_impl.c << 'C'
+struct P { long a; long b; };
+struct P make_p(long a, long b){ struct P p; p.a=a; p.b=b; return p; }
+long sum_p(struct P p){ return p.a + p.b; }
+C
+"$BIN" emit-c build/aggabi.rl -o build/aggabi.c
+cc -Wall -Werror -O2 -o build/aggabi_c build/aggabi.c build/aggabi_impl.c
+set +e; ./build/aggabi_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+set +e
+"$BIN" build build/aggabi.rl -o build/aggabi_n >build/aggabi_n.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "extern aggregate-by-value" build/aggabi_n.out
+
 echo "[6z] >6 args/params (native + c)"
 cat > build/manyargs.rl << 'RL'
 i32 add7(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f, i32 g) { a+b+c+d+e+f+g }
@@ -641,7 +668,7 @@ cc -no-pie -O2 -o build/use_var_mix_n build/use_var_mix.s build/var_mix_impl.c
 set +e; ./build/use_var_mix_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[7n] bind typedef-fnptr param auto-lowering (desugared AST, shim, -Werror + cross-target)"
+echo "[7n] bind typedef-fnptr param/return auto-lowering (desugared/TypedefDecl, shim, -Werror + cross-target)"
 cat > build/tdef_api.h << 'H'
 typedef int (*cb_t)(int);
 int apply(cb_t cb, int v);
@@ -649,7 +676,7 @@ cb_t maker(void);
 H
 "$BIN" bind build/tdef_api.h -o build/tdef_api.rl
 grep -F -q 'extern "C" i32 apply__cb(*mut u8 a0, i32 a1);' build/tdef_api.rl
-grep -q 'skipped unsupported signature: maker' build/tdef_api.rl
+grep -F -q 'extern "C" *mut u8 maker__cb();' build/tdef_api.rl
 [ -f build/tdef_api.rl.shim.c ]
 cat > build/tdef_impl.c << 'C'
 #include "tdef_api.h"
@@ -663,7 +690,10 @@ import "tdef_api.rl";
 extern "C" *mut u8 get_add1();
 i32 main() {
     mut *mut u8 cb = get_add1();
-    apply__cb(cb, 41)
+    mut i32 a = apply__cb(cb, 20);
+    mut *mut u8 cb2 = maker__cb();
+    mut i32 b = apply__cb(cb2, 20);
+    a + b
 }
 RL
 "$BIN" emit-c build/use_tdef.rl -o build/use_tdef.c
@@ -736,6 +766,88 @@ cc -no-pie -O2 -o build/use_tdret_n build/use_tdret.s build/tdret_impl.c
 set +e; ./build/use_tdret_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[7q] bind chained typedef resolution (cross-target)"
+cat > build/tdchain.h << 'H'
+typedef unsigned int UINT;
+typedef UINT DWORD;
+typedef DWORD DWORD2;
+DWORD2 add_dw(DWORD2 a, DWORD b);
+H
+"$BIN" bind build/tdchain.h -o build/tdchain.rl
+grep -F -q 'extern "C" u32 add_dw(u32 a0, u32 a1);' build/tdchain.rl
+cat > build/tdchain_impl.c << 'C'
+typedef unsigned int UINT;
+typedef UINT DWORD;
+typedef DWORD DWORD2;
+DWORD2 add_dw(DWORD2 a, DWORD b){ return a + b; }
+C
+cat > build/use_tdchain.rl << 'RL'
+import "tdchain.rl";
+i32 main() {
+    mut u32 r = add_dw(20 as u32, 22 as u32);
+    r as i32
+}
+RL
+"$BIN" emit-c build/use_tdchain.rl -o build/use_tdchain.c
+cc -Wall -Werror -O2 -o build/use_tdchain_c build/use_tdchain.c build/tdchain_impl.c
+set +e; ./build/use_tdchain_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_tdchain.rl -o build/use_tdchain.s
+cc -no-pie -O2 -o build/use_tdchain_n build/use_tdchain.s build/tdchain_impl.c
+set +e; ./build/use_tdchain_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7r] bind safe skip for struct-by-value signature (manual wrapper path, cross-target)"
+cat > build/sbv.h << 'H'
+typedef struct Pair { int a; int b; } Pair;
+int sum_pair(Pair p);
+int ok42(void);
+H
+"$BIN" bind build/sbv.h -o build/sbv.rl
+grep -q 'skipped unsupported signature' build/sbv.rl
+grep -F -q 'extern "C" i32 ok42();' build/sbv.rl
+cat > build/sbv_impl.c << 'C'
+typedef struct Pair { int a; int b; } Pair;
+int sum_pair(Pair p){ return p.a + p.b; }
+int ok42(void){ return 42; }
+C
+cat > build/use_sbv.rl << 'RL'
+import "sbv.rl";
+i32 main() { ok42() }
+RL
+"$BIN" emit-c build/use_sbv.rl -o build/use_sbv.c
+cc -Wall -Werror -O2 -o build/use_sbv_c build/use_sbv.c build/sbv_impl.c
+set +e; ./build/use_sbv_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_sbv.rl -o build/use_sbv.s
+cc -no-pie -O2 -o build/use_sbv_n build/use_sbv.s build/sbv_impl.c
+set +e; ./build/use_sbv_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7s] bind enum typedef param/return (cross-target)"
+cat > build/enum_api.h << 'H'
+typedef enum { RED=1, GREEN=2 } Color;
+int paint(Color c);
+H
+"$BIN" bind build/enum_api.h -o build/enum_api.rl
+grep -F -q 'extern "C" i32 paint(i32 a0);' build/enum_api.rl
+cat > build/enum_impl.c << 'C'
+typedef enum { RED=1, GREEN=2 } Color;
+int paint(Color c){ return (int)c + 40; }
+C
+cat > build/use_enum.rl << 'RL'
+import "enum_api.rl";
+i32 main() { paint(2 as i32) }
+RL
+"$BIN" emit-c build/use_enum.rl -o build/use_enum.c
+cc -Wall -Werror -O2 -o build/use_enum_c build/use_enum.c build/enum_impl.c
+set +e; ./build/use_enum_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_enum.rl -o build/use_enum.s
+cc -no-pie -O2 -o build/use_enum_n build/use_enum.s build/enum_impl.c
+set +e; ./build/use_enum_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 echo "[7l] bind fnptr-return+fnptr-param combo auto-lowering (shim, -Werror + cross-target)"
 cat > build/combo_api.h << 'H'
 void (*signal_like(int sig, void (*func)(int)))(int);
@@ -782,6 +894,41 @@ cc -no-pie -O2 -o build/use_combo_n build/use_combo.s build/combo_impl.c build/c
 set +e; ./build/use_combo_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+
+echo "[7t] bind struct-by-value return out-pointer shim (cross-target)"
+cat > build/sbvret.h << 'H'
+struct P { long a; long b; };
+struct P make_p(long a, long b);
+long sum_p(long a, long b);
+H
+"$BIN" bind build/sbvret.h -o build/sbvret.rl
+grep -F -q 'extern "C" void make_p__out(*mut u8 out, i64 a0, i64 a1);' build/sbvret.rl
+grep -F -q 'extern "C" i64 sum_p(i64 a0, i64 a1);' build/sbvret.rl
+[ -f build/sbvret.rl.shim.c ]
+cat > build/sbvret_impl.c << 'C'
+#include "sbvret.h"
+struct P make_p(long a, long b){ struct P p; p.a=a; p.b=b; return p; }
+long sum_p(long a, long b){ return a+b; }
+C
+cat > build/use_sbvret.rl << 'RL'
+import "sbvret.rl";
+struct P { i64 a; i64 b; }
+i32 main() {
+    mut P p = P { a: 0 as i64, b: 0 as i64 };
+    mut *mut P pp = &p;
+    make_p__out(pp as *mut u8, 20 as i64, 22 as i64);
+    mut i64 s = p.a + p.b;
+    s as i32
+}
+RL
+"$BIN" emit-c build/use_sbvret.rl -o build/use_sbvret.c
+cc -Wall -Werror -O2 -Ibuild -o build/use_sbvret_c build/use_sbvret.c build/sbvret_impl.c build/sbvret.rl.shim.c
+set +e; ./build/use_sbvret_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_sbvret.rl -o build/use_sbvret.s
+cc -no-pie -O2 -Ibuild -o build/use_sbvret_n build/use_sbvret.s build/sbvret_impl.c build/sbvret.rl.shim.c
+set +e; ./build/use_sbvret_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c

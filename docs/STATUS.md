@@ -55,3 +55,9 @@
 - Verification: `make clean && make` and `bash tests/smoke_full.sh` (PASS).
 - Supported/verified: dual backend (native x86_64 Linux + C), C-like syntax/FFI, structs/enums/match/generics/modules/imports, aggregate workflows (incl. nested structs) on covered cases, bind auto-lowering for fnptr-param (incl. typedef/desugared AST), fnptr-return (normal params), fnptr-return+fnptr-param combos, and typedef/macro-heavy param/return resolution (desugared AST + TypedefDecl), variadic extern/calls (native+C, integer/pointer args, SysV AL=0) plus explicit `<header>.varargs` fixed-arity shim, f32/f64 type/bind + C/native ABI pass-through (params/returns/calls), f64/f32 literals (`1.0`/`1.0f`), f64 arith/compare, int<->f64 and f32<->f64 casts (`as`), and SysV float varargs incl. literal double args (AL/XMM), stdlib math/core/str.
 - Explicit limits: float support is a minimal slice (f32/f64 types/bind/mapping, native SysV XMM arg/return/call pass-through, f64 literals + basic arith/compare, int<->f64 casts, f32<->f64 casts via `as`; f32 values carried as float-precision in f64 slots internally). No f32 literal suffix, no full float math stdlib, NaN/edge semantics beyond basic ucomisd. Macro-heavy/ambiguous/unknown-typedef C signatures may be safely skipped/manual wrapper; native >6 integer/pointer args/params supported via SysV stack spill (verified); native aggregate ABI is simplified sret/pointer-based (covered-case proof).
+
+
+## Production contract
+- **Production-ready (verified subset):** native x86_64 Linux + C backend parity on `tests/smoke_full.sh` (green). This is the enforced gate.
+- **Guaranteed behavior in verified scope:** no silent miscompile on guarded unsupported native paths (explicit diagnostics), safe bind skip/comment for unsupported/ambiguous signatures.
+- **Not claimed:** universal support for every C ABI/signature/macro/header, full SysV aggregate ABI classification, or full float NaN/semantics/math ecosystem.

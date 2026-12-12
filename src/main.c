@@ -215,6 +215,25 @@ static bool is_aggregate_name(Program *prog, const char *name, size_t len) {
     return false;
 }
 
+static bool has_unsupported_extern_aggregate_abi(Program *prog, const char *path) {
+    for (size_t i=0;i<prog->funcs.count;i++) {
+        FuncDecl *f = prog->funcs.items[i];
+        if (!f->is_extern) continue;
+        if (is_aggregate_name(prog, f->ret_type.name, f->ret_type.name_len) && !f->ret_type.is_ptr) {
+            fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value return not supported (ABI mismatch risk); use --target c or a C shim\n", path);
+            return true;
+        }
+        for (size_t j=0;j<f->params.count;j++) {
+            TypeRef *tr = &f->params.items[j].type;
+            if (!tr->is_ptr && tr->name && is_aggregate_name(prog, tr->name, tr->name_len)) {
+                fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value param not supported (ABI mismatch risk); use --target c or a C shim\n", path);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool has_unsupported_nested_aggregate_fields(Program *prog, const char *path) {
     for (size_t i=0;i<prog->structs.count;i++) {
         StructDecl *sd = prog->structs.items[i];
@@ -270,6 +289,7 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
+            if (has_unsupported_extern_aggregate_abi(&cu.prog, path)) { cu_free(&cu); return 1; }
             if (has_unsupported_native_call_arity(&cu.irgen.ir, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
@@ -290,8 +310,7 @@ static int cmd_run(const char *path, const char *target) {
 
 static void map_c_type(const char *c, char *out, size_t outsz);
 
-static bool bind_resolve_typedef(const char *buf, const char *name, char *out, size_t outsz) {
-    /* find TypedefDecl with this name and use its qualType */
+static bool bind_resolve_typedef_once(const char *buf, const char *name, char *out, size_t outsz) {
     char needle[300];
     snprintf(needle, sizeof(needle), "\"name\": \"%s\"", name);
     const char *cur = buf;
@@ -300,7 +319,6 @@ static bool bind_resolve_typedef(const char *buf, const char *name, char *out, s
         const char *end = next ? next : buf + strlen(buf);
         const char *nm = strstr(cur, needle);
         if (nm && nm < end) {
-            /* find type.qualType for this typedef */
             const char *qt = strstr(cur, "\"qualType\": \"");
             if (qt && qt < end) {
                 qt += 13;
@@ -316,6 +334,27 @@ static bool bind_resolve_typedef(const char *buf, const char *name, char *out, s
         cur = cur + 22;
     }
     return false;
+}
+
+static bool bind_resolve_typedef(const char *buf, const char *name, char *out, size_t outsz) {
+    /* resolve typedef chain (depth-limited) */
+    char cur_name[256]; strncpy(cur_name, name, sizeof(cur_name)-1); cur_name[sizeof(cur_name)-1]=0;
+    for (int depth=0; depth<4; depth++) {
+        char tmp[256] = {0};
+        if (!bind_resolve_typedef_once(buf, cur_name, tmp, sizeof(tmp))) return depth > 0;
+        strncpy(out, tmp, outsz-1); out[outsz-1]=0;
+        /* if resolved to same name or to a known primitive/pointer, stop */
+        if (strcmp(tmp, cur_name) == 0) return true;
+        /* if it maps cleanly now, stop */
+        char mapped[64]={0}; map_c_type(tmp, mapped, sizeof(mapped));
+        if (strcmp(mapped, "/*unknown*/") != 0) return true;
+        /* otherwise continue resolving if tmp is a simple identifier */
+        bool simple = tmp[0] != 0;
+        for (const char *p=tmp; *p; p++) { if (!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='_')) { simple=false; break; } }
+        if (!simple) return true;
+        strncpy(cur_name, tmp, sizeof(cur_name)-1); cur_name[sizeof(cur_name)-1]=0;
+    }
+    return out[0] != 0;
 }
 
 static void map_c_type_resolved(const char *buf, const char *c, char *out, size_t outsz) {
@@ -358,6 +397,7 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     if (strcmp(c, "float") == 0) { snprintf(out,outsz,"f32"); return; }
     if (strcmp(c, "double") == 0) { snprintf(out,outsz,"f64"); return; }
     if (strcmp(c, "size_t") == 0 || strcmp(c, "__size_t") == 0 || strcmp(c, "uintptr_t") == 0) { snprintf(out,outsz,"usize"); return; }
+    if (strncmp(c, "enum ", 5) == 0) { snprintf(out,outsz,"i32"); return; }
     if (strcmp(c, "ssize_t") == 0 || strcmp(c, "__ssize_t") == 0 || strcmp(c, "ptrdiff_t") == 0 || strcmp(c, "intptr_t") == 0) { snprintf(out,outsz,"isize"); return; }
     if (strcmp(c, "int8_t") == 0 || strcmp(c, "__int8_t") == 0) { snprintf(out,outsz,"i8"); return; }
     if (strcmp(c, "uint8_t") == 0 || strcmp(c, "__uint8_t") == 0) { snprintf(out,outsz,"u8"); return; }
@@ -535,6 +575,33 @@ static int cmd_bind(const char *header, const char *out_path) {
                 bool ret_fnptr = (first_fnptr != NULL && first_fnptr <= paren);
                 /* count fnptr occurrences */
                 int fnptr_count2 = 0; for (const char *fc=qual; (fc=strstr(fc, "(*"))!=NULL; fc+=2) fnptr_count2++;
+                /* resolve typedef return that may hide fnptr (e.g. cb_t (void)) */
+                char retc_resolved[256]={0};
+                if (!ret_fnptr) {
+                    char ret_tmp[64]={0}; map_c_type_resolved(buf, retc, ret_tmp, sizeof(ret_tmp));
+                    if (strcmp(ret_tmp, "/*unknown*/") == 0) {
+                        /* try to resolve typedef chain to see if it's fnptr */
+                        char underlying[256]={0};
+                        char cur_name[256]; strncpy(cur_name, retc, sizeof(cur_name)-1); cur_name[sizeof(cur_name)-1]=0;
+                        for (int depth=0; depth<4; depth++) {
+                            char tmp2[256]={0};
+                            if (!bind_resolve_typedef_once(buf, cur_name, tmp2, sizeof(tmp2))) break;
+                            strncpy(underlying, tmp2, sizeof(underlying)-1); underlying[sizeof(underlying)-1]=0;
+                            if (strstr(underlying, "(*")) { strncpy(retc_resolved, underlying, sizeof(retc_resolved)-1); break; }
+                            /* continue if simple identifier */
+                            bool simple = underlying[0] != 0; for (const char *p=underlying; *p; p++) { if (!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='_')) { simple=false; break; } }
+                            if (!simple) break;
+                            strncpy(cur_name, underlying, sizeof(cur_name)-1); cur_name[sizeof(cur_name)-1]=0;
+                        }
+                    }
+                    if (retc_resolved[0] && strstr(retc_resolved, "(*")) {
+                        /* treat as fnptr-return using resolved type */
+                        ret_fnptr = true;
+                        has_fnptr = true;
+                        fnptr_count2++;
+                        /* synthesize qual-like for downstream? we'll handle specially */
+                    }
+                }
                 if (has_fnptr && ret_fnptr) {
                     /* Narrow safe lowering: fnptr-return with void/no args, e.g. int (*(void))(int) */
                     bool void_args = (strstr(qual, "(*(void))") != NULL) || (strstr(qual, "(*())") != NULL);
@@ -595,7 +662,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                         }
                     }
                     /* function-pointer return is too complex for auto shim */
-                    fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
+                    fprintf(out, "// skipped function-pointer signature (manual wrapper may be required): %s %s\n", name, qual);
                     if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
                     cur = cur + 22;
                     continue;
@@ -673,7 +740,14 @@ static int cmd_bind(const char *header, const char *out_path) {
                                         strncpy(tcopy, bps_txt[idx].type, sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
                                     }
                                 }
-                                if (strcmp(mapped, "/*unknown*/") == 0) { skip = true; break; }
+                                if (strcmp(mapped, "/*unknown*/") == 0) {
+                                    /* allow struct-by-value params for ref-shim lowering */
+                                    const char *svt = (idx < bpn_txt && bps_txt[idx].type[0]) ? bps_txt[idx].type : tcopy;
+                                    if (!(strncmp(svt, "struct ", 7) == 0 && !strchr(svt,'*'))) {
+                                        skip = true; break;
+                                    }
+                                    /* keep going; handled by sbv-ref shim later */
+                                }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
                                 strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
                                 char callpiece[64]; snprintf(callpiece,sizeof(callpiece), "%sa%d", shim_call[0]?", ":"", idx);
@@ -733,7 +807,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                         cur = cur + 22;
                         continue;
                     }
-                    fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
+                    fprintf(out, "// skipped function-pointer signature (manual wrapper may be required): %s %s\n", name, qual);
                     if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
                     cur = cur + 22;
                     continue;
@@ -755,10 +829,40 @@ static int cmd_bind(const char *header, const char *out_path) {
                     } else {
                         fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, name, argsbuf);
                     }
+                } else if (!skip && !retbuf[0] && shim && strncmp(retc, "struct ", 7) == 0 && !strchr(retc, '*')) {
+                    /* aggregate-by-value return: generate out-pointer shim */
+                    BindParam bps3[16]; int bpn3 = bind_extract_params(cur, end, bps3, 16);
+                    bool okp=true; bool any_sbv=false;
+                    char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
+                    for (int bi=0; bi<bpn3 && okp; bi++) {
+                        bool param_ptr = (strchr(bps3[bi].type, '*') != NULL);
+                        bool param_sv = (!param_ptr && (strncmp(bps3[bi].type,"struct ",7)==0));
+                        if (param_sv) { any_sbv=true; break; }
+                        char mapped[64]; map_c_type_resolved(buf, bps3[bi].type, mapped, sizeof(mapped));
+                        if (strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                        char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                        strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                        char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bps3[bi].type, bi);
+                        strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                        char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", bi);
+                        strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                    }
+                    if (okp && !any_sbv) {
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__out", name);
+                        if (argsbuf2[0]) fprintf(out, "extern \"C\" void %s(*mut u8 out, %s);\n", wname, argsbuf2);
+                        else fprintf(out, "extern \"C\" void %s(*mut u8 out);\n", wname);
+                        if (shim_decl2[0]) fprintf(shim, "void %s(void* out, %s) { *(%s*)out = %s(%s); }\n\n", wname, shim_decl2, retc, name, shim_call2);
+                        else fprintf(shim, "void %s(void* out) { *(%s*)out = %s(); }\n\n", wname, retc, name);
+                        shim_used = true;
+                    } else {
+                        fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
+                    }
+                } else if (skip && is_variadic) {
+                    fprintf(out, "// skipped variadic (manual wrapper/shim may be required): %s %s\n", name, qual);
                 } else if (skip) {
-                    fprintf(out, "// skipped variadic: %s %s\n", name, qual);
+                    fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
                 } else {
-                    fprintf(out, "// skipped unsupported signature: %s %s\n", name, qual);
+                    fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
                 }
                 if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
             }
