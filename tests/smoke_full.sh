@@ -125,6 +125,34 @@ set +e; ./build/modffi_n; rc=$?; set -e
 set +e; ./build/modffi_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[6n] stress mix (struct+ptr+enum payload+ffi, native+c)"
+"$BIN" build examples/stress_mix.rl -o build/smix_n
+set +e; ./build/smix_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/stress_mix.rl -o build/smix_c --target c
+set +e; ./build/smix_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6o] aggregate return (C works, native diagnostic)"
+"$BIN" build examples/ret_struct.rl -o build/ret_struct_c --target c
+set +e; ./build/ret_struct_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+set +e
+"$BIN" build examples/ret_struct.rl -o build/ret_struct_n >build/ret_struct_n.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "struct return values not supported yet" build/ret_struct_n.out
+"$BIN" build examples/ret_enum.rl -o build/ret_enum_c --target c
+set +e; ./build/ret_enum_c; rc=$?; set -e
+[ "$rc" -eq 7 ]
+set +e
+"$BIN" build examples/ret_enum.rl -o build/ret_enum_n >build/ret_enum_n.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "enum return values not supported yet" build/ret_enum_n.out
+
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
 [ -f build/stdio_bind.rl ]

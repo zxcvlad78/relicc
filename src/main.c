@@ -196,6 +196,37 @@ static bool cu_load(CompileUnit *cu, const char *path) {
 static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
 static int cmd_emit_ir(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) ir_print(stdout,&cu.irgen.ir); cu_free(&cu); return ok?0:1; }
 
+static bool has_unsupported_aggregate_return(Program *prog, const char *path) {
+    for (size_t i=0;i<prog->funcs.count;i++) {
+        FuncDecl *fn = prog->funcs.items[i];
+        if (fn->ret_type.is_ptr) continue;
+        if (!fn->ret_type.name) continue;
+        /* skip builtins */
+        const char *n=fn->ret_type.name; size_t nl=fn->ret_type.name_len;
+        bool builtin = (nl==4&&memcmp(n,"void",4)==0)||(nl==4&&memcmp(n,"bool",4)==0)||(nl==4&&memcmp(n,"char",4)==0)||
+            (nl==2&&memcmp(n,"i8",2)==0)||(nl==3&&memcmp(n,"i16",3)==0)||(nl==3&&memcmp(n,"i32",3)==0)||(nl==3&&memcmp(n,"i64",3)==0)||
+            (nl==2&&memcmp(n,"u8",2)==0)||(nl==3&&memcmp(n,"u16",3)==0)||(nl==3&&memcmp(n,"u32",3)==0)||(nl==3&&memcmp(n,"u64",3)==0)||
+            (nl==5&&memcmp(n,"isize",5)==0)||(nl==5&&memcmp(n,"usize",5)==0);
+        if (builtin) continue;
+        /* struct or enum return? */
+        for (size_t j=0;j<prog->structs.count;j++) {
+            StructDecl *sd=prog->structs.items[j];
+            if (sd->name_len==nl && memcmp(sd->name,n,nl)==0) {
+                fprintf(stderr, "%s:%zu:%zu: error: native backend: struct return values not supported yet; use --target c\n", fn->loc.file?fn->loc.file:path, fn->loc.line, fn->loc.col);
+                return true;
+            }
+        }
+        for (size_t j=0;j<prog->enums.count;j++) {
+            EnumDecl *ed=prog->enums.items[j];
+            if (ed->name_len==nl && memcmp(ed->name,n,nl)==0) {
+                fprintf(stderr, "%s:%zu:%zu: error: native backend: enum return values not supported yet; use --target c\n", fn->loc.file?fn->loc.file:path, fn->loc.line, fn->loc.col);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int write_asm(CompileUnit *cu, const char *out_path) {
     FILE *f=fopen(out_path,"w"); if(!f){ diag_errorf(&cu->diag, "cannot open output file: %s", out_path); return 1; }
     bool ok=codegen_x64_emit(f,&cu->irgen.ir); fclose(f); return ok?0:1;
@@ -205,7 +236,7 @@ static int write_c(CompileUnit *cu, const char *out_path) {
     bool ok=codegen_c_emit(f,&cu->prog,&cu->sema); fclose(f); return ok?0:1;
 }
 
-static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
+static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_aggregate_return(&cu.prog, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
 static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
 static int run_process(char *const argv[]) {
@@ -235,6 +266,7 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
+            if (has_unsupported_aggregate_return(&cu.prog, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);

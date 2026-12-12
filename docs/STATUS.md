@@ -10,6 +10,7 @@
 - numeric FFI (`extern "C"`) on native and C
 - FFI + enum payload workflow (native + C)
 - module + FFI + struct + enum workflow (native + C)
+- stress mix workflow (struct + pointer + enum payload + FFI + calls, native + C)
 - string literals in native codegen (used by libc FFI calls)
 
 ## Verified (C backend / FFI)
@@ -31,7 +32,8 @@
 - representative libc-like bind case compiles with `cc -Wall -Werror` (C backend emit) and runs cross-target
 - broader header subset (u64/char*/void*/variadic/fnptr skip) verified with generated bindings compiled/linked (-Werror) and run (C emit + native asm link)
 
-## Known limits
-- native aggregate ABI is simplified for Relic-to-Relic calls (works for verified cases)
-- bind mapping is best-effort for complex C APIs/macros/variadics/function-pointer callbacks
-- stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`)
+## Known limits / guardrails
+- Native aggregate return by value (struct/enum) is currently diagnosed on native backend with a clear error; C backend supports it (verified).
+- Native aggregate ABI is simplified for Relic-to-Relic calls (works for verified cases).
+- Bind mapping is best-effort for complex C APIs/macros/variadics/function-pointer callbacks (unsupported cases are skipped/commented).
+- Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
