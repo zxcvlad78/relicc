@@ -199,3 +199,7 @@ Verified cross-target workflows (native + C):
 - Stress mix: struct + pointer + enum payload + FFI + calls
 
 ---
+## Learning Resources
+- `docs/USER_GUIDE.md` - comprehensive user guide (this document)
+- `docs/RELICC_DOCUMENTATION_BOOK.md` - full documentation book (300+ pages)
+- `docs/STATUS.md` - developer-focused verification status

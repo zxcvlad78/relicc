@@ -56,4 +56,5 @@ Verified subset is production-ready. Run `bash tests/smoke_full.sh` for the enfo
 ## Learning Resources
 
 - `docs/USER_GUIDE.md` - comprehensive user guide
+- `docs/RELICC_DOCUMENTATION_BOOK.md` - full documentation book (300+ pages)
 - `docs/STATUS.md` - developer-focused verification status
