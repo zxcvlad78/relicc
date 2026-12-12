@@ -57,8 +57,8 @@ cat /tmp/api.rl
 - Normal C functions/prototypes: generated `extern "C"` bindings (cross-target verified).
 - Function-pointer *parameters*: auto-lowered to opaque callback wrapper + C shim (`<out>.shim.c`) (`[7h]`).
 - Fnptr-return (return is fnptr, params are normal/non-fnptr; incl. non-void-arg): auto-lowered to opaque `void*` wrapper + C shim (`[7i]`,`[7j]`).
-- Variadic functions: bind emits native `extern "C" ...(...)` (direct calls supported for integer/pointer args on SysV, `[7m]`; float/double varargs verified for inferable double args, `[9b]`); explicit fixed-arity spec (`<header>.varargs`) can also generate wrapper + C shim (`[7k]`).
-- Fnptr-return+fnptr-param combos: auto-lowered via shim (`[7l]`). Macro-heavy/ambiguous signatures: skipped/commented (manual wrapper required).
+- Variadic functions: bind emits native `extern "C" ...(...)` (direct calls supported for integer/pointer args on SysV, `[7m]`; float/double varargs verified for inferable double args/literals, `[9b]/[9c]`); explicit fixed-arity spec (`<header>.varargs`) can also generate wrapper + C shim (`[7k]`).
+- Fnptr-return+fnptr-param combos: auto-lowered via shim (`[7l]`). Typedef/macro-hidden fnptr params are resolved via desugared AST (`[7n]`). Macro-heavy/ambiguous or unknown-typedef signatures may be skipped/commented (manual wrapper required).
 
 Generated bindings are a starting point (variadic/complex C signatures/macros may require manual adjustment).
 

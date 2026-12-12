@@ -317,7 +317,7 @@ static Type check_call(Ctx *c, Expr *e) {
 static Type check_expr(Ctx *c, Expr *e) {
     switch (e->kind) {
         case EXPR_INT: return type_i32();
-        case EXPR_FLOAT: return type_f64();
+        case EXPR_FLOAT: return e->as.float_lit.is_f32 ? type_f32() : type_f64();
         case EXPR_BOOL: return type_bool();
         case EXPR_IDENT: {
             VarSym *v = scope_find(c->scope, e->as.ident.name, e->as.ident.len);

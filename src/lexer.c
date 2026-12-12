@@ -185,6 +185,8 @@ Token lexer_next(Lexer *l) {
         if (peek(l) == '.' && isdigit((unsigned char)peek2(l))) {
             advance(l); /* consume '.' */
             while (isdigit((unsigned char)peek(l))) advance(l);
+            bool is_f32 = false;
+            if (peek(l) == 'f' || peek(l) == 'F') { is_f32 = true; advance(l); }
             size_t len = (size_t)((l->src + l->pos) - start);
             Token t = make_token(l, TOK_FLOAT, start, len, line, col);
             /* parse simple decimal float */
@@ -198,6 +200,7 @@ Token lexer_next(Lexer *l) {
             }
             t.float_value = v;
             t.int_value = 0;
+            t.float_is_f32 = is_f32;
             return t;
         }
         size_t len = (size_t)((l->src + l->pos) - start);

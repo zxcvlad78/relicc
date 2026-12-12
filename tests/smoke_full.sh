@@ -235,7 +235,7 @@ set +e; ./build/agg_multiarg_n; rc=$?; set -e
 set +e; ./build/agg_multiarg_c; rc=$?; set -e
 [ "$rc" -eq 21 ]
 
-echo "[6z] native >6 args diagnostic (C supported)"
+echo "[6z] >6 args/params (native + c)"
 cat > build/manyargs.rl << 'RL'
 i32 add7(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f, i32 g) { a+b+c+d+e+f+g }
 i32 main() { add7(1,2,3,4,5,6,7) }
@@ -243,12 +243,9 @@ RL
 "$BIN" build build/manyargs.rl -o build/manyargs_c --target c
 set +e; ./build/manyargs_c; rc=$?; set -e
 [ "$rc" -eq 28 ]
-set +e
-"$BIN" build build/manyargs.rl -o build/manyargs_n >build/manyargs_n.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "calls with >6 args not supported yet" build/manyargs_n.out || grep -q "functions with >6 params not supported yet" build/manyargs_n.out
+"$BIN" build build/manyargs.rl -o build/manyargs_n
+set +e; ./build/manyargs_n; rc=$?; set -e
+[ "$rc" -eq 28 ]
 
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
@@ -644,6 +641,40 @@ cc -no-pie -O2 -o build/use_var_mix_n build/use_var_mix.s build/var_mix_impl.c
 set +e; ./build/use_var_mix_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[7n] bind typedef-fnptr param auto-lowering (desugared AST, shim, -Werror + cross-target)"
+cat > build/tdef_api.h << 'H'
+typedef int (*cb_t)(int);
+int apply(cb_t cb, int v);
+cb_t maker(void);
+H
+"$BIN" bind build/tdef_api.h -o build/tdef_api.rl
+grep -F -q 'extern "C" i32 apply__cb(*mut u8 a0, i32 a1);' build/tdef_api.rl
+grep -q 'skipped unsupported signature: maker' build/tdef_api.rl
+[ -f build/tdef_api.rl.shim.c ]
+cat > build/tdef_impl.c << 'C'
+#include "tdef_api.h"
+int apply(cb_t cb, int v) { return cb(v); }
+static int add1(int x){ return x+1; }
+void* get_add1(void){ return (void*)add1; }
+cb_t maker(void){ return add1; }
+C
+cat > build/use_tdef.rl << 'RL'
+import "tdef_api.rl";
+extern "C" *mut u8 get_add1();
+i32 main() {
+    mut *mut u8 cb = get_add1();
+    apply__cb(cb, 41)
+}
+RL
+"$BIN" emit-c build/use_tdef.rl -o build/use_tdef.c
+cc -Wall -Werror -O2 -Ibuild -o build/use_tdef_c build/use_tdef.c build/tdef_impl.c build/tdef_api.rl.shim.c
+set +e; ./build/use_tdef_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_tdef.rl -o build/use_tdef.s
+cc -no-pie -O2 -Ibuild -o build/use_tdef_n build/use_tdef.s build/tdef_impl.c build/tdef_api.rl.shim.c
+set +e; ./build/use_tdef_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 echo "[7l] bind fnptr-return+fnptr-param combo auto-lowering (shim, -Werror + cross-target)"
 cat > build/combo_api.h << 'H'
 void (*signal_like(int sig, void (*func)(int)))(int);
@@ -772,6 +803,123 @@ set +e; ./build/use_vf_c; rc=$?; set -e
 "$BIN" emit-asm build/use_vf.rl -o build/use_vf.s
 cc -no-pie -O2 -o build/use_vf_n build/use_vf.s build/vf_impl.c
 set +e; ./build/use_vf_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[9c] float literals/arith/compare + mixed varargs (cross-target)"
+cat > build/vf2_impl.c << 'C'
+#include <stdarg.h>
+double sumd(int count, ...) {
+    va_list ap; va_start(ap, count);
+    double s = 0.0;
+    for (int i=0;i<count;i++) s += va_arg(ap, double);
+    va_end(ap); return s;
+}
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+cat > build/use_vf2.rl << 'RL'
+extern "C" f64 sumd(i32 count, ...);
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut f64 a = 10.5;
+    mut f64 b = 31.5;
+    mut f64 c = a + b;
+    mut f64 d = c - 1.0;
+    mut f64 e = d * 2.0;
+    mut f64 f = e / 2.0;
+    mut f64 g = f + 1.0;
+    if (g > 41.9) {
+        if (g < 42.1) {
+            mut f64 v = sumd(2, 20.0, 22.0);
+            return d_ok(v);
+        }
+    }
+    0
+}
+RL
+"$BIN" emit-c build/use_vf2.rl -o build/use_vf2.c
+cc -Wall -Werror -O2 -o build/use_vf2_c build/use_vf2.c build/vf2_impl.c
+set +e; ./build/use_vf2_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_vf2.rl -o build/use_vf2.s
+cc -no-pie -O2 -o build/use_vf2_n build/use_vf2.s build/vf2_impl.c
+set +e; ./build/use_vf2_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[9d] int<->f64 casts (cross-target)"
+cat > build/cast_impl.c << 'C'
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+cat > build/use_cast.rl << 'RL'
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut i32 x = 42;
+    mut f64 y = x as f64;
+    mut i32 z = y as i32;
+    if (z == 42) {
+        mut f64 w = (z as f64) + 0.0;
+        return d_ok(w);
+    }
+    0
+}
+RL
+"$BIN" emit-c build/use_cast.rl -o build/use_cast.c
+cc -Wall -Werror -O2 -o build/use_cast_c build/use_cast.c build/cast_impl.c
+set +e; ./build/use_cast_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_cast.rl -o build/use_cast.s
+cc -no-pie -O2 -o build/use_cast_n build/use_cast.s build/cast_impl.c
+set +e; ./build/use_cast_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[9e] f32 cast/conversion + ABI (cross-target)"
+cat > build/f32_impl.c << 'C'
+float add_f(float a, float b) { return a + b; }
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+cat > build/use_f32.rl << 'RL'
+extern "C" f32 add_f(f32 a, f32 b);
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut f32 a = 20.0 as f32;
+    mut f32 b = 22.0 as f32;
+    mut f32 c = add_f(a, b);
+    mut f64 d = c as f64;
+    mut i32 i = d as i32;
+    if (i == 42) { return d_ok(d); }
+    0
+}
+RL
+"$BIN" emit-c build/use_f32.rl -o build/use_f32.c
+cc -Wall -Werror -O2 -o build/use_f32_c build/use_f32.c build/f32_impl.c
+set +e; ./build/use_f32_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_f32.rl -o build/use_f32.s
+cc -no-pie -O2 -o build/use_f32_n build/use_f32.s build/f32_impl.c
+set +e; ./build/use_f32_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[9f] f32 literal suffix (cross-target)"
+cat > build/f32lit_impl.c << 'C'
+float add_f(float a, float b) { return a + b; }
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+cat > build/use_f32lit.rl << 'RL'
+extern "C" f32 add_f(f32 a, f32 b);
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut f32 a = 20.0f;
+    mut f32 b = 22.0f;
+    mut f32 c = add_f(a, b);
+    return d_ok(c as f64);
+}
+RL
+"$BIN" emit-c build/use_f32lit.rl -o build/use_f32lit.c
+cc -Wall -Werror -O2 -o build/use_f32lit_c build/use_f32lit.c build/f32lit_impl.c
+set +e; ./build/use_f32lit_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_f32lit.rl -o build/use_f32lit.s
+cc -no-pie -O2 -o build/use_f32lit_n build/use_f32lit.s build/f32lit_impl.c
+set +e; ./build/use_f32lit_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
 echo "ALL FULL TESTS PASSED"

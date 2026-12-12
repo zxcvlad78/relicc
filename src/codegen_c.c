@@ -187,7 +187,13 @@ static void emit_match_expr(FILE *out, Expr *e) {
 static void emit_expr(FILE *out, Expr *e) {
     switch (e->kind) {
         case EXPR_INT: fprintf(out, "%lld", e->as.int_lit); break;
-        case EXPR_FLOAT: fprintf(out, "%.17g", e->as.float_lit); break;
+        case EXPR_FLOAT: {
+            char buf[64]; snprintf(buf, sizeof(buf), "%.17g", e->as.float_lit.value);
+            /* ensure it's a float literal in C (not integer) */
+            if (!strchr(buf,'.') && !strchr(buf,'e') && !strchr(buf,'E')) { fprintf(out, "%s.0%s", buf, e->as.float_lit.is_f32?"f":""); }
+            else fprintf(out, "%s%s", buf, e->as.float_lit.is_f32?"f":"");
+            break;
+        }
         case EXPR_BOOL: fprintf(out, "%s", e->as.bool_lit ? "true" : "false"); break;
         case EXPR_CHAR: fprintf(out, "'%c'", (char)e->as.int_lit); break;
         case EXPR_STRING: fprintf(out, "%.*s", (int)e->as.str.len, e->as.str.value); break;

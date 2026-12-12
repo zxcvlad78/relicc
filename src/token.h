@@ -76,6 +76,7 @@ typedef struct {
     SrcLoc loc;
     long long int_value; // for TOK_INT / TOK_CHAR
     double float_value;  // for TOK_FLOAT
+    bool float_is_f32;   // 1.0f
 } Token;
 
 const char *token_kind_name(TokenKind k);

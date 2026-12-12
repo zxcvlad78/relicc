@@ -114,7 +114,7 @@ struct Expr {
     SrcLoc loc;
     union {
         long long int_lit;
-        double float_lit;
+        struct { double value; bool is_f32; } float_lit;
         bool bool_lit;
         struct { const char *name; size_t len; } ident;
         struct { const char *value; size_t len; } str;

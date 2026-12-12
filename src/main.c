@@ -203,14 +203,7 @@ static bool has_unsupported_native_call_arity(IRProgram *ir, const char *path) {
         for (size_t j=0;j<f->code.count;j++) {
             IRInst *ins = &f->code.items[j];
             if (ins->op == IR_OP_PARAM && ins->imm >= (long long)param_count) param_count = (size_t)ins->imm + 1;
-            if ((ins->op == IR_OP_CALL) && ins->arg_count > 6) {
-                fprintf(stderr, "%s:1:1: error: native backend: calls with >6 args not supported yet; use --target c\n", path);
-                return true;
-            }
-            if (ins->op == IR_OP_PARAM && ins->imm >= 6) {
-                fprintf(stderr, "%s:1:1: error: native backend: functions with >6 params not supported yet; use --target c\n", path);
-                return true;
-            }
+            /* >6 args/params supported via stack (SysV) */
         }
     }
     return false;
@@ -332,7 +325,7 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     if (strcmp(c, "int64_t") == 0 || strcmp(c, "__int64_t") == 0) { snprintf(out,outsz,"i64"); return; }
     if (strcmp(c, "uint64_t") == 0 || strcmp(c, "__uint64_t") == 0) { snprintf(out,outsz,"u64"); return; }
     /* fallback: unknown C type */
-    snprintf(out,outsz,"i64");
+    snprintf(out,outsz,"/*unknown*/");
 }
 
 typedef struct { char type[256]; char name[128]; } BindParam;
@@ -356,10 +349,15 @@ static int bind_extract_params(const char *block, const char *end, BindParam *ou
                 memcpy(out[n].name, nm, l); out[n].name[l]=0;
             }
         }
-        /* qualType: look for "type": { "qualType": "..." } */
-        const char *qt = strstr(pd, "\"qualType\": \"");
+        /* prefer desugaredQualType (resolves typedefs like cb_t) */
+        const char *qt = strstr(pd, "\"desugaredQualType\": \"");
         if (qt && qt < pd_end) {
-            qt += 13;
+            qt += 22;
+        } else {
+            qt = strstr(pd, "\"qualType\": \"");
+            if (qt && qt < pd_end) qt += 13; else qt = NULL;
+        }
+        if (qt) {
             const char *qt_end = strchr(qt, '"');
             if (qt_end) {
                 size_t l = (size_t)(qt_end - qt);
@@ -458,14 +456,26 @@ static int cmd_bind(const char *header, const char *out_path) {
         char name[256]={0}; char qual[1024]={0};
         const char *n = strstr(cur, "\"name\": \"");
         if (n && n < end) { n += 9; const char *e=strchr(n,'"'); if(e && e<end){ size_t l=(size_t)(e-n); if(l<sizeof(name)){ memcpy(name,n,l); name[l]=0; } } }
-        const char *q = strstr(cur, "\"qualType\": \"");
-        if (q && q < end) { q += 13; const char *e=strchr(q,'"'); if(e && e<end){ size_t l=(size_t)(e-q); if(l<sizeof(qual)){ memcpy(qual,q,l); qual[l]=0; } } }
+        const char *first_param = strstr(cur, "\"kind\": \"ParmVarDecl\"");
+        const char *type_limit = (first_param && first_param < end) ? first_param : end;
+        const char *q = strstr(cur, "\"desugaredQualType\": \"");
+        if (q && q < type_limit) { q += 22; const char *e=strchr(q,'"'); if(e && e<end){ size_t l=(size_t)(e-q); if(l<sizeof(qual)){ memcpy(qual,q,l); qual[l]=0; } } }
+        else {
+            q = strstr(cur, "\"qualType\": \"");
+            if (q && q < type_limit) { q += 13; const char *e=strchr(q,'"'); if(e && e<end){ size_t l=(size_t)(e-q); if(l<sizeof(qual)){ memcpy(qual,q,l); qual[l]=0; } } }
+            else { q = NULL; }
+        }
 
         if (name[0] && qual[0] && strchr(qual,'(')) {
             /* skip compiler builtins */
             bool skip_builtin = (strncmp(name, "__builtin", 9) == 0);
             /* skip function-pointer-heavy signatures (best-effort) */
             bool has_fnptr = (strstr(qual, "(*") != NULL);
+            if (!has_fnptr) {
+                /* also detect fnptr params hidden behind typedefs */
+                BindParam _scan[16]; int _sn = bind_extract_params(cur, end, _scan, 16);
+                for (int _si=0; _si<_sn; _si++) { if (strstr(_scan[_si].type, "(*") != NULL) { has_fnptr = true; break; } }
+            }
             /* dedupe */
             bool dup = false;
             for (size_t i=0;i<emitted_count && !dup;i++) { if (strcmp(emitted[i], name)==0) dup=true; }
@@ -548,6 +558,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                     continue;
                 }
                 map_c_type(retc, retbuf, sizeof(retbuf));
+                if (strcmp(retbuf, "/*unknown*/") == 0) retbuf[0] = 0;
                 char *ae = strrchr(paren, ')');
                 /* collect args; for fnptr params generate opaque *mut u8 + shim */
                 char shim_call[2048]={0};
@@ -611,6 +622,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                                 }
                                 tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
                                 map_c_type(tcopy, mapped, sizeof(mapped));
+                                if (strcmp(mapped, "/*unknown*/") == 0) { skip = true; break; }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
                                 strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
                                 char callpiece[64]; snprintf(callpiece,sizeof(callpiece), "%sa%d", shim_call[0]?", ":"", idx);
@@ -622,7 +634,54 @@ static int cmd_bind(const char *header, const char *out_path) {
                         }
                     }
                 }
-                if (has_fnptr && !needs_shim) {
+                if (has_fnptr && !needs_shim && shim) {
+                    /* AST-based fnptr-param shim (handles typedef'd fnptr params like cb_t) */
+                    BindParam bps2[16]; int bpn2 = bind_extract_params(cur, end, bps2, 16);
+                    char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
+                    char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
+                    bool okp=true;
+                    for (int bi=0; bi<bpn2 && okp; bi++) {
+                        char mapped[64]; map_c_type(bps2[bi].type, mapped, sizeof(mapped));
+                        bool param_fnptr = (strstr(bps2[bi].type, "(*") != NULL);
+                        if (param_fnptr) {
+                            snprintf(mapped, sizeof(mapped), "*mut u8");
+                            char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%svoid* a%d", shim_decl2[0]?", ":"", bi);
+                            strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                            char castbuf[300]; strncpy(castbuf, bps2[bi].type, sizeof(castbuf)-1); castbuf[sizeof(castbuf)-1]=0;
+                            char *starparen = strstr(castbuf, "(*");
+                            if (starparen) {
+                                char *pname = starparen + 2;
+                                while (*pname==' ') pname++;
+                                if (*pname && *pname != ')') {
+                                    char *endname = pname;
+                                    while (*endname && *endname != ')' && *endname != '(' && *endname!=' ' && *endname!='\t') endname++;
+                                    memmove(pname, endname, strlen(endname)+1);
+                                }
+                            }
+                            char cpiece[320]; snprintf(cpiece,sizeof(cpiece), "%s((%s)a%d)", shim_call2[0]?", ":"", castbuf, bi);
+                            strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                        } else {
+                            if (!mapped[0] || strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                            char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bps2[bi].type, bi);
+                            strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                            char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", bi);
+                            strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                        }
+                        char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                        strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                    }
+                    if (okp && retbuf[0]) {
+                        fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf2);
+                        fprintf(shim, "%s %s(%s) {\n", retc, wname, shim_decl2[0]?shim_decl2:"void");
+                        if (strcmp(retc, "void") == 0)
+                            fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call2);
+                        else
+                            fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call2);
+                        shim_used = true;
+                        if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                        cur = cur + 22;
+                        continue;
+                    }
                     fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
                     if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
                     cur = cur + 22;

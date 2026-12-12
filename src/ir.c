@@ -148,6 +148,7 @@ static Local *find_local(IRCtx *c, const char *name, size_t len) {
 
 static void gen_stmt(IRCtx *c, Stmt *s);
 static int gen_expr(IRCtx *c, Expr *e);
+static bool expr_is_float(IRCtx *c, Expr *e);
 static int emit_imm(IRCtx *c, long long v);
 static int emit_add(IRCtx *c, int a, int b);
 static void emit_store_ptr(IRCtx *c, int addr, int val);
@@ -430,7 +431,7 @@ static int gen_call(IRCtx *c, Expr *e) {
                     else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
                 } else {
                     Expr *a = e->as.call.args.items[i];
-                    if (a && a->kind == EXPR_FLOAT) { k = TY_F64; }
+                    if (a && a->kind == EXPR_FLOAT) { k = a->as.float_lit.is_f32 ? TY_F32 : TY_F64; }
                     else if (a && a->kind == EXPR_CALL && a->as.call.callee && a->as.call.callee->kind == EXPR_IDENT) {
                         FuncDecl *fd2 = find_func(c->prog, a->as.call.callee->as.ident.name, a->as.call.callee->as.ident.len);
                         if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
@@ -759,8 +760,10 @@ static int gen_expr(IRCtx *c, Expr *e) {
         case EXPR_FLOAT: {
             int t = new_temp(c);
             IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_FIMM; ins.dst=t;
-            /* store f64 bits in imm */
-            union { double d; long long i; } u; u.i = 0; u.d = e->as.float_lit;
+            /* store f64 bits in imm; f32 literal normalized to float-precision double */
+            union { double d; long long i; } u; u.i = 0;
+            if (e->as.float_lit.is_f32) u.d = (double)((float)e->as.float_lit.value);
+            else u.d = e->as.float_lit.value;
             ins.imm = u.i;
             emit(c, ins); return t;
         }
@@ -1146,7 +1149,39 @@ static int gen_expr(IRCtx *c, Expr *e) {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; emit(c,ins); return t;
         }
         case EXPR_CAST: {
-            return gen_expr(c, e->as.cast.expr);
+            int v = gen_expr(c, e->as.cast.expr);
+            bool to_f32 = (!e->as.cast.type.is_ptr && e->as.cast.type.name_len==3 && memcmp(e->as.cast.type.name,"f32",3)==0);
+            bool to_f64 = (!e->as.cast.type.is_ptr && e->as.cast.type.name_len==3 && memcmp(e->as.cast.type.name,"f64",3)==0);
+            bool to_float = to_f32 || to_f64;
+            /* determine source float kind */
+            bool from_f32 = false, from_f64 = false;
+            if (expr_is_float(c, e->as.cast.expr)) {
+                /* try to detect f32 specifically */
+                Expr *ce = e->as.cast.expr;
+                if (ce->kind == EXPR_IDENT) {
+                    Local *lc = find_local(c, ce->as.ident.name, ce->as.ident.len);
+                    if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) from_f32 = true; else from_f64 = true;
+                } else if (ce->kind == EXPR_CALL && ce->as.call.callee && ce->as.call.callee->kind == EXPR_IDENT) {
+                    FuncDecl *fd2 = find_func(c->prog, ce->as.call.callee->as.ident.name, ce->as.call.callee->as.ident.len);
+                    if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) from_f32 = true; else from_f64 = true;
+                } else {
+                    from_f64 = true;
+                }
+            }
+            bool from_float = from_f32 || from_f64;
+            if (to_float && !from_float) {
+                int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_I2F; ins.dst=t; ins.a=v; emit(c,ins);
+                if (to_f32) { int t2=new_temp(c); IRInst ins2; memset(&ins2,0,sizeof(ins2)); ins2.op=IR_OP_F64_TO_F32; ins2.dst=t2; ins2.a=t; emit(c,ins2); return t2; }
+                return t;
+            }
+            if (!to_float && from_float) {
+                int src=v;
+                if (from_f32) { int t2=new_temp(c); IRInst ins2; memset(&ins2,0,sizeof(ins2)); ins2.op=IR_OP_F32_TO_F64; ins2.dst=t2; ins2.a=src; emit(c,ins2); src=t2; }
+                int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_F2I; ins.dst=t; ins.a=src; emit(c,ins); return t;
+            }
+            if (to_f32 && from_f64) { int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_F64_TO_F32; ins.dst=t; ins.a=v; emit(c,ins); return t; }
+            if (to_f64 && from_f32) { int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_F32_TO_F64; ins.dst=t; ins.a=v; emit(c,ins); return t; }
+            return v;
         }
         case EXPR_SIZEOF: {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=8; emit(c,ins); return t;
@@ -1767,6 +1802,21 @@ static const char *op_name(IROp op) {
         case IR_OP_LOAD_PTR: return "loadp";
         case IR_OP_STORE_PTR: return "storep";
         case IR_OP_STR: return "str";
+        case IR_OP_FIMM: return "fimm";
+        case IR_OP_FADD: return "fadd";
+        case IR_OP_FSUB: return "fsub";
+        case IR_OP_FMUL: return "fmul";
+        case IR_OP_FDIV: return "fdiv";
+        case IR_OP_FEQ: return "feq";
+        case IR_OP_FNE: return "fne";
+        case IR_OP_FLT: return "flt";
+        case IR_OP_FGT: return "fgt";
+        case IR_OP_FLE: return "fle";
+        case IR_OP_FGE: return "fge";
+        case IR_OP_I2F: return "i2f";
+        case IR_OP_F2I: return "f2i";
+        case IR_OP_F64_TO_F32: return "f64tof32";
+        case IR_OP_F32_TO_F64: return "f32tof64";
     }
     return "?";
 }

@@ -288,7 +288,7 @@ static Expr *parse_match(Parser *p) {
 
 static Expr *parse_primary(Parser *p) {
     if (match_p(p, TOK_INT)) { Expr *e=ast_new_expr(p->arena, EXPR_INT, p->prev.loc); e->as.int_lit=p->prev.int_value; return e; }
-    if (match_p(p, TOK_FLOAT)) { Expr *e=ast_new_expr(p->arena, EXPR_FLOAT, p->prev.loc); e->as.float_lit=p->prev.float_value; return e; }
+    if (match_p(p, TOK_FLOAT)) { Expr *e=ast_new_expr(p->arena, EXPR_FLOAT, p->prev.loc); e->as.float_lit.value=p->prev.float_value; e->as.float_lit.is_f32=p->prev.float_is_f32; return e; }
     if (match_p(p, TOK_CHAR)) { Expr *e=ast_new_expr(p->arena, EXPR_CHAR, p->prev.loc); e->as.int_lit=p->prev.int_value; return e; }
     if (match_p(p, TOK_TRUE)) { Expr *e=ast_new_expr(p->arena, EXPR_BOOL, p->prev.loc); e->as.bool_lit=true; return e; }
     if (match_p(p, TOK_FALSE)) { Expr *e=ast_new_expr(p->arena, EXPR_BOOL, p->prev.loc); e->as.bool_lit=false; return e; }

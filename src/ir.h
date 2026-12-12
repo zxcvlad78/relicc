@@ -40,6 +40,10 @@ typedef enum {
     IR_OP_FIMM,         // dst = f64 bits(imm)
     IR_OP_FADD, IR_OP_FSUB, IR_OP_FMUL, IR_OP_FDIV,
     IR_OP_FEQ, IR_OP_FNE, IR_OP_FLT, IR_OP_FGT, IR_OP_FLE, IR_OP_FGE,
+    IR_OP_I2F,   // int bits in a -> f64 bits in dst
+    IR_OP_F2I,   // f64 bits in a -> int bits in dst
+    IR_OP_F64_TO_F32,
+    IR_OP_F32_TO_F64,
 } IROp;
 
 typedef struct {
