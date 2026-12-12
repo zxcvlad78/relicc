@@ -10,7 +10,12 @@
 - numeric FFI (`extern "C"`) on native and C
 - FFI + enum payload workflow (native + C)
 - module + FFI + struct + enum workflow (native + C)
+- module + aggregate returns + FFI workflow (native + C)
+- aggregate conditionals/loops/calls workflow (native + C)
+- aggregate stress (struct copy init, match-return aggregate, loop+assign, nested calls) (native + C)
 - stress mix workflow (struct + pointer + enum payload + FFI + calls, native + C)
+- aggregate return by value (struct + enum, incl. struct-payload enum) cross-target, including call-chain/arg/nested usage, match-on-call scrutinee, and match/call workflows
+- aggregate assignment (struct + payload-enum), including call/ident/literal sources (native + C)
 - string literals in native codegen (used by libc FFI calls)
 
 ## Verified (C backend / FFI)
@@ -31,9 +36,10 @@
 - verified e2e: generated bindings imported/compiled/linked/run (stub + libc-like subset)
 - representative libc-like bind case compiles with `cc -Wall -Werror` (C backend emit) and runs cross-target
 - broader header subset (u64/char*/void*/variadic/fnptr skip) verified with generated bindings compiled/linked (-Werror) and run (C emit + native asm link)
+- real libc API header bind exercised with real libc symbols (getpid/atoi/strlen/abs), variadic/fnptr skip, `-Wall -Werror`, cross-target run
 
-## Known limits / guardrails
-- Native aggregate return by value (struct/enum) is currently diagnosed on native backend with a clear error; C backend supports it (verified).
-- Native aggregate ABI is simplified for Relic-to-Relic calls (works for verified cases).
-- Bind mapping is best-effort for complex C APIs/macros/variadics/function-pointer callbacks (unsupported cases are skipped/commented).
+## Known limits / notes
+- Native aggregate ABI is simplified (sret-style lowering for aggregate returns / pointer-based aggregate passing). Verified on covered cases.
+- Bind mapping is best-effort for complex C APIs/macros/variadics (unsupported cases are skipped/commented).
+- Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`). Function-pointer returns/complex callback signatures may still be skipped.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).

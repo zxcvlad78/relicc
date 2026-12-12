@@ -109,7 +109,29 @@ static void emit_block(FILE *out, Block *b, int ind, bool as_func_body, TypeRef 
 
 static void emit_match_expr(FILE *out, Expr *e) {
     /* GNU statement expression (works with gcc/clang) */
-    fprintf(out, "({ __typeof__(0) __relic_match_res = 0; ");
+    /* pick a type exemplar arm value that doesn't reference pattern bindings */
+    size_t type_arm = (size_t)-1;
+    for (size_t i=0;i<e->as.match.arms.count;i++) {
+        MatchArm *ta=&e->as.match.arms.items[i];
+        bool uses_binding = false;
+        if (ta->pat.kind==PAT_ENUM_VARIANT && ta->pat.has_binding) {
+            Expr *v = ta->value;
+            if (v->kind == EXPR_IDENT && v->as.ident.len==ta->pat.binding_len && memcmp(v->as.ident.name, ta->pat.binding, ta->pat.binding_len)==0) uses_binding = true;
+            if (v->kind == EXPR_FIELD && v->as.field.base->kind == EXPR_IDENT) {
+                Expr *b = v->as.field.base;
+                if (b->as.ident.len==ta->pat.binding_len && memcmp(b->as.ident.name, ta->pat.binding, ta->pat.binding_len)==0) uses_binding = true;
+            }
+            /* also handle call/match etc. that may reference binding: be conservative */
+            if (v->kind == EXPR_CALL || v->kind == EXPR_MATCH || v->kind == EXPR_BLOCK || v->kind == EXPR_BINARY || v->kind == EXPR_UNARY) uses_binding = true;
+        }
+        if (uses_binding) continue;
+        type_arm = i; break;
+    }
+    fprintf(out, "({ __typeof__(");
+    if (type_arm != (size_t)-1) emit_expr(out, e->as.match.arms.items[type_arm].value);
+    else if (e->as.match.arms.count > 0) emit_expr(out, e->as.match.arms.items[0].value);
+    else fprintf(out, "0");
+    fprintf(out, ") __relic_match_res = {0}; ");
     fprintf(out, "/* match */ ");
     /* We need to bind the matched expression */
     /* Simple lowering: compare against patterns */

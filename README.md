@@ -55,6 +55,39 @@ cat /tmp/api.rl
 
 Generated bindings are a starting point (variadic/complex C signatures/macros may require manual adjustment).
 
+### Workaround for unsupported signatures (verified)
+
+When bind skips variadic/function-pointer signatures, expose a plain C ABI wrapper and bind/use the wrapper:
+
+```c
+// edge_impl.c
+int wrap_apply_abs(int v) { return abs(v); } // hides callback/variadic details behind plain ABI
+```
+
+```bash
+./relicc bind edge_api.h -o edge_api.rl   # unsupported items are commented/skipped
+./relicc emit-c app.rl -o app.c
+cc -Wall -Werror -O2 -o app app.c edge_impl.c
+```
+
+This pattern is covered by automated smoke tests (`[7g]`).
+
+### Function-pointer callback auto-lowering (bind shim, verified)
+
+For function-pointer *parameters* (not fnptr returns), `relicc bind` can auto-generate:
+- a Relic extern wrapper using an opaque callback pointer (`*mut u8`)
+- a C shim (`<output>.shim.c`) that casts and calls the original C function
+
+```bash
+./relicc bind cb_api.h -o cb_api.rl
+# generates: cb_api.rl and cb_api.rl.shim.c (when needed)
+
+./relicc emit-c app.rl -o app.c
+cc -Wall -Werror -O2 -o app app.c cb_impl.c cb_api.rl.shim.c
+```
+
+This is covered by automated smoke tests (`[7h]`, cross-target, `-Wall -Werror`).
+
 ## Tests
 
 ```bash

@@ -196,37 +196,6 @@ static bool cu_load(CompileUnit *cu, const char *path) {
 static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
 static int cmd_emit_ir(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) ir_print(stdout,&cu.irgen.ir); cu_free(&cu); return ok?0:1; }
 
-static bool has_unsupported_aggregate_return(Program *prog, const char *path) {
-    for (size_t i=0;i<prog->funcs.count;i++) {
-        FuncDecl *fn = prog->funcs.items[i];
-        if (fn->ret_type.is_ptr) continue;
-        if (!fn->ret_type.name) continue;
-        /* skip builtins */
-        const char *n=fn->ret_type.name; size_t nl=fn->ret_type.name_len;
-        bool builtin = (nl==4&&memcmp(n,"void",4)==0)||(nl==4&&memcmp(n,"bool",4)==0)||(nl==4&&memcmp(n,"char",4)==0)||
-            (nl==2&&memcmp(n,"i8",2)==0)||(nl==3&&memcmp(n,"i16",3)==0)||(nl==3&&memcmp(n,"i32",3)==0)||(nl==3&&memcmp(n,"i64",3)==0)||
-            (nl==2&&memcmp(n,"u8",2)==0)||(nl==3&&memcmp(n,"u16",3)==0)||(nl==3&&memcmp(n,"u32",3)==0)||(nl==3&&memcmp(n,"u64",3)==0)||
-            (nl==5&&memcmp(n,"isize",5)==0)||(nl==5&&memcmp(n,"usize",5)==0);
-        if (builtin) continue;
-        /* struct or enum return? */
-        for (size_t j=0;j<prog->structs.count;j++) {
-            StructDecl *sd=prog->structs.items[j];
-            if (sd->name_len==nl && memcmp(sd->name,n,nl)==0) {
-                fprintf(stderr, "%s:%zu:%zu: error: native backend: struct return values not supported yet; use --target c\n", fn->loc.file?fn->loc.file:path, fn->loc.line, fn->loc.col);
-                return true;
-            }
-        }
-        for (size_t j=0;j<prog->enums.count;j++) {
-            EnumDecl *ed=prog->enums.items[j];
-            if (ed->name_len==nl && memcmp(ed->name,n,nl)==0) {
-                fprintf(stderr, "%s:%zu:%zu: error: native backend: enum return values not supported yet; use --target c\n", fn->loc.file?fn->loc.file:path, fn->loc.line, fn->loc.col);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 static int write_asm(CompileUnit *cu, const char *out_path) {
     FILE *f=fopen(out_path,"w"); if(!f){ diag_errorf(&cu->diag, "cannot open output file: %s", out_path); return 1; }
     bool ok=codegen_x64_emit(f,&cu->irgen.ir); fclose(f); return ok?0:1;
@@ -236,7 +205,7 @@ static int write_c(CompileUnit *cu, const char *out_path) {
     bool ok=codegen_c_emit(f,&cu->prog,&cu->sema); fclose(f); return ok?0:1;
 }
 
-static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_aggregate_return(&cu.prog, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
+static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
 static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
 static int run_process(char *const argv[]) {
@@ -266,7 +235,6 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
-            if (has_unsupported_aggregate_return(&cu.prog, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);
@@ -333,7 +301,18 @@ static int cmd_bind(const char *header, const char *out_path) {
     if (buf) buf[len]=0;
     int prc = pclose(p);
     FILE *out = stdout;
+    FILE *shim = NULL;
+    char shim_path[4096]; shim_path[0]=0;
     if (out_path) { out = fopen(out_path, "w"); if(!out){ fprintf(stderr,"relicc: error: cannot open %s\n", out_path); free(buf); return 1; } }
+    if (out_path) {
+        snprintf(shim_path, sizeof(shim_path), "%s.shim.c", out_path);
+        shim = fopen(shim_path, "w");
+        if (shim) {
+            fprintf(shim, "/* Auto shim for function-pointer callback lowering */\n");
+            fprintf(shim, "#include \"%s\"\n#include <stdint.h>\n#include <stddef.h>\n\n", header);
+        }
+    }
+    bool shim_used = false;
     fprintf(out, "// Auto-bound from %s\n", header);
     fprintf(out, "// NOTE: best-effort bindings. Review before production use.\n\n");
     if (!buf) { if(out_path) fclose(out); return prc==0?0:1; }
@@ -362,9 +341,6 @@ static int cmd_bind(const char *header, const char *out_path) {
             for (size_t i=0;i<emitted_count && !dup;i++) { if (strcmp(emitted[i], name)==0) dup=true; }
             if (dup || skip_builtin) {
                 /* silently skip duplicates/builtins */
-            } else if (has_fnptr) {
-                fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
-                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
             } else {
                 char retbuf[256]={0}; char argsbuf[1024]={0};
                 bool skip=false;
@@ -372,8 +348,22 @@ static int cmd_bind(const char *header, const char *out_path) {
                 size_t rl = (size_t)(paren - qual);
                 while (rl>0 && qual[rl-1]==' ') rl--;
                 char retc[256]={0}; if (rl>=sizeof(retc)) rl=sizeof(retc)-1; memcpy(retc, qual, rl); retc[rl]=0;
+                const char *first_fnptr = strstr(qual, "(*");
+                bool ret_fnptr = (first_fnptr != NULL && first_fnptr <= paren);
+                if (has_fnptr && ret_fnptr) {
+                    /* function-pointer return is too complex for auto shim */
+                    fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
+                    if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                    cur = cur + 22;
+                    continue;
+                }
                 map_c_type(retc, retbuf, sizeof(retbuf));
                 char *ae = strrchr(paren, ')');
+                /* collect args; for fnptr params generate opaque *mut u8 + shim */
+                char shim_params[2048]={0};
+                char shim_call[2048]={0};
+                char shim_decl_params[2048]={0};
+                bool needs_shim = false;
                 if (ae && ae > paren+1) {
                     char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
                     if (strstr(inner, "...")) {
@@ -386,28 +376,76 @@ static int cmd_bind(const char *header, const char *out_path) {
                             while(*tok==' ') tok++;
                             char tcopy[256]; strncpy(tcopy,tok,sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
                             size_t tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
-                            char *lastsp = strrchr(tcopy,' ');
-                            if (lastsp && lastsp[1] && lastsp[1]!='*') {
-                                char *last = lastsp + 1;
-                                bool last_is_type_kw = (strcmp(last,"int")==0||strcmp(last,"char")==0||strcmp(last,"void")==0||strcmp(last,"long")==0||strcmp(last,"short")==0||strcmp(last,"unsigned")==0||strcmp(last,"signed")==0||strcmp(last,"double")==0||strcmp(last,"float")==0||strcmp(last,"const")==0||strcmp(last,"struct")==0||strcmp(last,"union")==0||strcmp(last,"enum")==0||strcmp(last,"__restrict")==0||strcmp(last,"restrict")==0);
-                                char before[256]={0}; size_t bl=(size_t)(lastsp-tcopy); memcpy(before,tcopy,bl); before[bl]=0;
-                                /* strip only if last token looks like a param name (not a type keyword) */
-                                if (!last_is_type_kw) {
-                                    bool before_is_type = (strchr(before,' ')!=NULL) || strchr(before,'*')!=NULL ||
-                                        strcmp(before,"int")==0||strcmp(before,"char")==0||strcmp(before,"void")==0||strcmp(before,"long")==0||strcmp(before,"short")==0||strcmp(before,"unsigned")==0||strcmp(before,"signed")==0||strcmp(before,"double")==0||strcmp(before,"float")==0||strcmp(before,"const")==0||strcmp(before,"struct")==0||strcmp(before,"union")==0||strcmp(before,"enum")==0;
-                                    if (before_is_type) tcopy[bl]=0;
+                            char rawparam[256]; strncpy(rawparam,tcopy,sizeof(rawparam)-1); rawparam[sizeof(rawparam)-1]=0;
+                            bool param_fnptr = (strstr(tcopy, "(*") != NULL);
+                            char mapped[64];
+                            if (param_fnptr) {
+                                /* opaque callback pointer for Relic side */
+                                snprintf(mapped, sizeof(mapped), "*mut u8");
+                                needs_shim = true;
+                                char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%svoid* a%d", shim_decl_params[0]?", ":"", idx);
+                                strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
+                                /* build cast: strip param name from fnptr type if present */
+                                char castbuf[300]; strncpy(castbuf, rawparam, sizeof(castbuf)-1); castbuf[sizeof(castbuf)-1]=0;
+                                char *starparen = strstr(castbuf, "(*");
+                                if (starparen) {
+                                    char *pname = starparen + 2;
+                                    while (*pname==' ') pname++;
+                                    if (*pname && *pname != ')') {
+                                        char *endname = pname;
+                                        while (*endname && *endname != ')' && *endname != '(' && *endname!=' ' && *endname!='\t') endname++;
+                                        memmove(pname, endname, strlen(endname)+1);
+                                    }
                                 }
+                                char callpiece[320];
+                                snprintf(callpiece, sizeof(callpiece), "%s((%s)a%d)", shim_call[0]?", ":"", castbuf, idx);
+                                strncat(shim_call, callpiece, sizeof(shim_call)-strlen(shim_call)-1);
+                            } else {
+                                char *lastsp = strrchr(tcopy,' ');
+                                if (lastsp && lastsp[1] && lastsp[1]!='*') {
+                                    char *last = lastsp + 1;
+                                    bool last_is_type_kw = (strcmp(last,"int")==0||strcmp(last,"char")==0||strcmp(last,"void")==0||strcmp(last,"long")==0||strcmp(last,"short")==0||strcmp(last,"unsigned")==0||strcmp(last,"signed")==0||strcmp(last,"double")==0||strcmp(last,"float")==0||strcmp(last,"const")==0||strcmp(last,"struct")==0||strcmp(last,"union")==0||strcmp(last,"enum")==0||strcmp(last,"__restrict")==0||strcmp(last,"restrict")==0);
+                                    char before[256]={0}; size_t bl=(size_t)(lastsp-tcopy); memcpy(before,tcopy,bl); before[bl]=0;
+                                    if (!last_is_type_kw) {
+                                        bool before_is_type = (strchr(before,' ')!=NULL) || strchr(before,'*')!=NULL ||
+                                            strcmp(before,"int")==0||strcmp(before,"char")==0||strcmp(before,"void")==0||strcmp(before,"long")==0||strcmp(before,"short")==0||strcmp(before,"unsigned")==0||strcmp(before,"signed")==0||strcmp(before,"double")==0||strcmp(before,"float")==0||strcmp(before,"const")==0||strcmp(before,"struct")==0||strcmp(before,"union")==0||strcmp(before,"enum")==0;
+                                        if (before_is_type) tcopy[bl]=0;
+                                    }
+                                }
+                                tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
+                                map_c_type(tcopy, mapped, sizeof(mapped));
+                                char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
+                                strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
+                                char callpiece[64]; snprintf(callpiece,sizeof(callpiece), "%sa%d", shim_call[0]?", ":"", idx);
+                                strncat(shim_call, callpiece, sizeof(shim_call)-strlen(shim_call)-1);
                             }
-                            tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
-                            char mapped[64]; map_c_type(tcopy, mapped, sizeof(mapped));
                             char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf[0]?", ":"", mapped, idx);
                             strncat(argsbuf, piece, sizeof(argsbuf)-strlen(argsbuf)-1);
                             idx++; tok=strtok_r(NULL,",", &saveptr);
                         }
                     }
                 }
+                if (has_fnptr && !needs_shim) {
+                    fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
+                    if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                    cur = cur + 22;
+                    continue;
+                }
                 if (!skip && retbuf[0]) {
-                    fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, name, argsbuf);
+                    if (needs_shim && shim) {
+                        /* emit wrapper */
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
+                        fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf);
+                        /* shim */
+                        fprintf(shim, "%s %s(%s) {\n", retc, wname, shim_decl_params[0]?shim_decl_params:"void");
+                        if (strcmp(retc, "void") == 0)
+                            fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call);
+                        else
+                            fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call);
+                        shim_used = true;
+                    } else {
+                        fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, name, argsbuf);
+                    }
                 } else if (skip) {
                     fprintf(out, "// skipped variadic: %s %s\n", name, qual);
                 } else {
@@ -419,8 +457,10 @@ static int cmd_bind(const char *header, const char *out_path) {
         cur = cur + 22;
     }
     free(buf);
+    if (shim) { fclose(shim); if (!shim_used && shim_path[0]) remove(shim_path); }
     if (out_path) fclose(out);
     if (prc != 0) fprintf(stderr, "relicc: warning: clang bind exited with code %d (bindings may be incomplete)\n", prc);
+    if (shim_used && out_path) fprintf(stderr, "relicc: note: generated callback shim: %s\n", shim_path);
     return 0;
 }
 

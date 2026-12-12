@@ -125,6 +125,14 @@ set +e; ./build/modffi_n; rc=$?; set -e
 set +e; ./build/modffi_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[6m2] module + aggregate returns + ffi (native+c)"
+"$BIN" build examples/modules/main_agg.rl -o build/modagg_n
+set +e; ./build/modagg_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/modules/main_agg.rl -o build/modagg_c --target c
+set +e; ./build/modagg_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 echo "[6n] stress mix (struct+ptr+enum payload+ffi, native+c)"
 "$BIN" build examples/stress_mix.rl -o build/smix_n
 set +e; ./build/smix_n; rc=$?; set -e
@@ -133,25 +141,75 @@ set +e; ./build/smix_n; rc=$?; set -e
 set +e; ./build/smix_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[6o] aggregate return (C works, native diagnostic)"
+echo "[6o] aggregate return (native+c)"
+"$BIN" build examples/ret_struct.rl -o build/ret_struct_n
+set +e; ./build/ret_struct_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 "$BIN" build examples/ret_struct.rl -o build/ret_struct_c --target c
 set +e; ./build/ret_struct_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
-set +e
-"$BIN" build examples/ret_struct.rl -o build/ret_struct_n >build/ret_struct_n.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "struct return values not supported yet" build/ret_struct_n.out
+"$BIN" build examples/ret_enum.rl -o build/ret_enum_n
+set +e; ./build/ret_enum_n; rc=$?; set -e
+[ "$rc" -eq 7 ]
 "$BIN" build examples/ret_enum.rl -o build/ret_enum_c --target c
 set +e; ./build/ret_enum_c; rc=$?; set -e
 [ "$rc" -eq 7 ]
-set +e
-"$BIN" build examples/ret_enum.rl -o build/ret_enum_n >build/ret_enum_n.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "enum return values not supported yet" build/ret_enum_n.out
+
+echo "[6p] aggregate return in call chains/args (native+c)"
+"$BIN" build examples/agg_return_chain.rl -o build/aggchain_n
+set +e; ./build/aggchain_n; rc=$?; set -e
+[ "$rc" -eq 39 ]
+"$BIN" build examples/agg_return_chain.rl -o build/aggchain_c --target c
+set +e; ./build/aggchain_c; rc=$?; set -e
+[ "$rc" -eq 39 ]
+
+echo "[6q] struct-payload enum return + match/calls (native+c)"
+"$BIN" build examples/ret_struct_payload_enum.rl -o build/rspe_n
+set +e; ./build/rspe_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/ret_struct_payload_enum.rl -o build/rspe_c --target c
+set +e; ./build/rspe_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6r] nested aggregate return/call chains (native+c)"
+"$BIN" build examples/agg_return_nested.rl -o build/aggret_n
+set +e; ./build/aggret_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/agg_return_nested.rl -o build/aggret_c --target c
+set +e; ./build/aggret_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6s] match on aggregate-returning call (native+c)"
+"$BIN" build examples/match_call_scrutinee.rl -o build/mcs_n
+set +e; ./build/mcs_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/match_call_scrutinee.rl -o build/mcs_c --target c
+set +e; ./build/mcs_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6t] aggregate assignment (struct+payload enum, native+c)"
+"$BIN" build examples/agg_assign.rl -o build/aggassign_n
+set +e; ./build/aggassign_n; rc=$?; set -e
+[ "$rc" -eq 195 ]
+"$BIN" build examples/agg_assign.rl -o build/aggassign_c --target c
+set +e; ./build/aggassign_c; rc=$?; set -e
+[ "$rc" -eq 195 ]
+
+echo "[6u] aggregate in conditionals/loops/calls (native+c)"
+"$BIN" build examples/agg_conditional.rl -o build/aggcond_n
+set +e; ./build/aggcond_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/agg_conditional.rl -o build/aggcond_c --target c
+set +e; ./build/aggcond_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6v] aggregate stress (struct copy/match-return/loop, native+c)"
+"$BIN" build examples/agg_stress2.rl -o build/aggstress2_n
+set +e; ./build/aggstress2_n; rc=$?; set -e
+[ "$rc" -eq 35 ]
+"$BIN" build examples/agg_stress2.rl -o build/aggstress2_c --target c
+set +e; ./build/aggstress2_c; rc=$?; set -e
+[ "$rc" -eq 35 ]
 
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
@@ -230,7 +288,8 @@ grep -q 'extern "C" u64 id_u64(u64 a0);' build/broad.rl
 grep -q 'cstrlen' build/broad.rl
 grep -q 'cmemcpy' build/broad.rl
 grep -q 'skipped variadic: printf' build/broad.rl
-grep -q 'skipped function-pointer signature: takes_cb' build/broad.rl
+grep -F -q 'extern "C" i32 takes_cb__cb(*mut u8 a0);' build/broad.rl
+[ -f build/broad.rl.shim.c ]
 cat > build/use_broad.rl << 'RL'
 import "broad.rl";
 
@@ -256,6 +315,144 @@ set +e; ./build/use_broad_c; rc=$?; set -e
 cc -no-pie -O2 -o build/use_broad_n build/use_broad.s build/broad_impl.c
 set +e; ./build/use_broad_n; rc=$?; set -e
 [ "$rc" -eq 44 ]
+
+echo "[7e] bind real libc-like header subset (abs/atoi/strlen/memcpy/memset/printf skip, -Werror + native)"
+cat > build/libc2.h << 'H'
+int abs(int x);
+int atoi(const char *nptr);
+unsigned long strlen(const char *s);
+void *memset(void *s, int c, unsigned long n);
+void *memcpy(void *dst, const void *src, unsigned long n);
+int printf(const char *fmt, ...);
+H
+"$BIN" bind build/libc2.h -o build/libc2.rl
+grep -F -q 'extern "C" i32 atoi(*char a0);' build/libc2.rl
+grep -q 'memset' build/libc2.rl
+grep -q 'skipped variadic: printf' build/libc2.rl
+cat > build/use_libc2.rl << 'RL'
+import "libc2.rl";
+i32 main() {
+    mut i32 a = abs(0 - 10);
+    mut i32 b = atoi("7");
+    mut usize n = strlen("hello");
+    a + b + (n as i32)
+}
+RL
+"$BIN" emit-c build/use_libc2.rl -o build/use_libc2.c
+cc -Wall -Werror -O2 -o build/use_libc2_c build/use_libc2.c
+set +e; ./build/use_libc2_c; rc=$?; set -e
+[ "$rc" -eq 22 ]
+"$BIN" build build/use_libc2.rl -o build/use_libc2_n
+set +e; ./build/use_libc2_n; rc=$?; set -e
+[ "$rc" -eq 22 ]
+
+echo "[7f] bind real libc API header (real symbols, fnptr+variadic skip, -Werror + native)"
+cat > build/real_api.h << 'H'
+int abs(int x);
+int atoi(const char *nptr);
+unsigned long strlen(const char *s);
+int getpid(void);
+int memcmp(const void *s1, const void *s2, unsigned long n);
+int printf(const char *fmt, ...);
+void (*signal(int sig, void (*func)(int)))(int);
+H
+"$BIN" bind build/real_api.h -o build/real_api.rl
+grep -F -q 'extern "C" i32 getpid();' build/real_api.rl
+grep -q 'skipped variadic: printf' build/real_api.rl
+grep -q 'skipped function-pointer signature: signal' build/real_api.rl
+cat > build/use_real_api.rl << 'RL'
+import "real_api.rl";
+i32 main() {
+    mut i32 p = getpid();
+    abs(p - p) + atoi("7") + (strlen("abc") as i32)
+}
+RL
+"$BIN" emit-c build/use_real_api.rl -o build/use_real_api.c
+cc -Wall -Werror -O2 -o build/use_real_api_c build/use_real_api.c
+set +e; ./build/use_real_api_c; rc=$?; set -e
+[ "$rc" -eq 10 ]
+"$BIN" build build/use_real_api.rl -o build/use_real_api_n
+set +e; ./build/use_real_api_n; rc=$?; set -e
+[ "$rc" -eq 10 ]
+
+echo "[7g] bind edge constructs (variadic/fnptr-return skip + fnptr-param auto-lowered) (-Werror + cross-target)"
+cat > build/edge_api.h << 'H'
+/* normal */
+int add2(int a, int b);
+/* unsupported edge constructs */
+int printf_like(const char *fmt, ...);
+void (*signal_like(int sig, void (*func)(int)))(int);
+/* fnptr-param (auto-lowered by bind shim) */
+int apply_cb(int (*cb)(int), int v);
+/* workaround wrappers (plain C ABI) */
+int wrap_apply_abs(int v);
+int wrap_format_answer(void);
+H
+"$BIN" bind build/edge_api.h -o build/edge_api.rl
+grep -q 'skipped variadic: printf_like' build/edge_api.rl
+grep -q 'skipped function-pointer signature: signal_like' build/edge_api.rl
+grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/edge_api.rl
+grep -F -q 'extern "C" i32 wrap_apply_abs(i32 a0);' build/edge_api.rl
+[ -f build/edge_api.rl.shim.c ]
+cat > build/edge_impl.c << 'C'
+#include <stdlib.h>
+#include <stdio.h>
+int add2(int a, int b) { return a + b; }
+int apply_cb(int (*cb)(int), int v) { return cb(v); }
+int printf_like(const char *fmt, ...) { (void)fmt; return 0; }
+int wrap_apply_abs(int v) { return apply_cb(abs, v); }
+int wrap_format_answer(void) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%d", 42);
+    return n > 0 ? 42 : 0;
+}
+C
+cat > build/use_edge.rl << 'RL'
+import "edge_api.rl";
+i32 main() {
+    add2(wrap_apply_abs(0 - 20), 22) + (wrap_format_answer() - 42)
+}
+RL
+"$BIN" emit-c build/use_edge.rl -o build/use_edge.c
+cc -Wall -Werror -O2 -o build/use_edge_c build/use_edge.c build/edge_impl.c
+set +e; ./build/use_edge_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_edge.rl -o build/use_edge.s
+cc -no-pie -O2 -o build/use_edge_n build/use_edge.s build/edge_impl.c
+set +e; ./build/use_edge_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7h] bind fnptr-callback auto-lowering (shim, -Werror + cross-target)"
+cat > build/cb_api.h << 'H'
+int apply_cb(int (*cb)(int), int v);
+int add2(int a, int b);
+void *get_abs_cb(void);
+H
+"$BIN" bind build/cb_api.h -o build/cb_api.rl
+grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/cb_api.rl
+[ -f build/cb_api.rl.shim.c ]
+grep -q 'apply_cb(((int (*)(int))a0), a1)' build/cb_api.rl.shim.c
+cat > build/cb_impl.c << 'C'
+#include <stdlib.h>
+int apply_cb(int (*cb)(int), int v) { return cb(v); }
+int add2(int a, int b) { return a + b; }
+void *get_abs_cb(void) { return (void*)abs; }
+C
+cat > build/use_cb.rl << 'RL'
+import "cb_api.rl";
+i32 main() {
+    mut *mut u8 cb = get_abs_cb();
+    add2(apply_cb__cb(cb, 0 - 20), 22)
+}
+RL
+"$BIN" emit-c build/use_cb.rl -o build/use_cb.c
+cc -Wall -Werror -O2 -o build/use_cb_c build/use_cb.c build/cb_impl.c build/cb_api.rl.shim.c
+set +e; ./build/use_cb_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_cb.rl -o build/use_cb.s
+cc -no-pie -O2 -o build/use_cb_n build/use_cb.s build/cb_impl.c build/cb_api.rl.shim.c
+set +e; ./build/use_cb_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
