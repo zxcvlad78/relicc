@@ -1,0 +1,72 @@
+#include "token.h"
+
+const char *token_kind_name(TokenKind k) {
+    switch (k) {
+        case TOK_EOF: return "eof";
+        case TOK_IDENT: return "identifier";
+        case TOK_INT: return "integer";
+        case TOK_STRING: return "string";
+        case TOK_CHAR: return "char";
+        case TOK_MUT: return "mut";
+        case TOK_IF: return "if";
+        case TOK_ELSE: return "else";
+        case TOK_WHILE: return "while";
+        case TOK_FOR: return "for";
+        case TOK_BREAK: return "break";
+        case TOK_CONTINUE: return "continue";
+        case TOK_RETURN: return "return";
+        case TOK_TRUE: return "true";
+        case TOK_FALSE: return "false";
+        case TOK_STRUCT: return "struct";
+        case TOK_ENUM: return "enum";
+        case TOK_MATCH: return "match";
+        case TOK_IMPORT: return "import";
+        case TOK_PUB: return "pub";
+        case TOK_EXTERN: return "extern";
+        case TOK_AS: return "as";
+        case TOK_SIZEOF: return "sizeof";
+        case TOK_ALIGNOF: return "alignof";
+        case TOK_I8: return "i8";
+        case TOK_I16: return "i16";
+        case TOK_I32: return "i32";
+        case TOK_I64: return "i64";
+        case TOK_U8: return "u8";
+        case TOK_U16: return "u16";
+        case TOK_U32: return "u32";
+        case TOK_U64: return "u64";
+        case TOK_ISIZE: return "isize";
+        case TOK_USIZE: return "usize";
+        case TOK_BOOL: return "bool";
+        case TOK_CHAR_KW: return "char";
+        case TOK_VOID: return "void";
+        case TOK_LPAREN: return "(";
+        case TOK_RPAREN: return ")";
+        case TOK_LBRACE: return "{";
+        case TOK_RBRACE: return "}";
+        case TOK_LBRACKET: return "[";
+        case TOK_RBRACKET: return "]";
+        case TOK_COMMA: return ",";
+        case TOK_SEMI: return ";";
+        case TOK_COLON: return ":";
+        case TOK_COLONCOLON: return "::";
+        case TOK_ARROW: return "->";
+        case TOK_DOT: return ".";
+        case TOK_AMP: return "&";
+        case TOK_PLUS: return "+";
+        case TOK_MINUS: return "-";
+        case TOK_STAR: return "*";
+        case TOK_SLASH: return "/";
+        case TOK_PERCENT: return "%";
+        case TOK_BANG: return "!";
+        case TOK_ASSIGN: return "=";
+        case TOK_EQ: return "==";
+        case TOK_NE: return "!=";
+        case TOK_LT: return "<";
+        case TOK_GT: return ">";
+        case TOK_LE: return "<=";
+        case TOK_GE: return ">=";
+        case TOK_ANDAND: return "&&";
+        case TOK_OROR: return "||";
+        default: return "?";
+    }
+}

@@ -1,0 +1,582 @@
+#include "sema.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    const char *name;
+    size_t name_len;
+    Type type;
+    bool is_mut;
+    bool used;
+} VarSym;
+
+typedef struct Scope {
+    struct Scope *parent;
+    VarSym *vars;
+    size_t count;
+    size_t cap;
+} Scope;
+
+typedef struct {
+    Arena *arena;
+    Diag *diag;
+    Sema *sema;
+    Scope *scope;
+    FuncDecl *cur_func;
+    FuncInstance *cur_inst;
+    Type *type_args;
+    size_t type_arg_count;
+} Ctx;
+
+static void push_scope(Ctx *c) {
+    Scope *s = (Scope *)arena_alloc(c->arena, sizeof(Scope), sizeof(void *));
+    s->parent = c->scope;
+    c->scope = s;
+}
+
+static void pop_scope(Ctx *c) {
+    if (c->scope) c->scope = c->scope->parent;
+}
+
+static bool name_eq(const char *a, size_t al, const char *b, size_t bl) {
+    return al == bl && memcmp(a, b, al) == 0;
+}
+
+static VarSym *scope_find(Scope *s, const char *name, size_t len) {
+    for (Scope *sc = s; sc; sc = sc->parent) {
+        for (size_t i = 0; i < sc->count; i++) {
+            if (name_eq(sc->vars[i].name, sc->vars[i].name_len, name, len)) return &sc->vars[i];
+        }
+    }
+    return NULL;
+}
+
+static void scope_add(Ctx *c, const char *name, size_t len, Type type, bool is_mut, SrcLoc loc) {
+    Scope *s = c->scope;
+    for (size_t i = 0; i < s->count; i++) {
+        if (name_eq(s->vars[i].name, s->vars[i].name_len, name, len)) {
+            diag_error(c->diag, loc, "redefinition of '%.*s'", (int)len, name);
+            return;
+        }
+    }
+    if (s->count + 1 > s->cap) {
+        size_t ncap = s->cap ? s->cap * 2 : 8;
+        VarSym *nv = (VarSym *)arena_alloc(c->arena, ncap * sizeof(VarSym), sizeof(void *));
+        if (s->vars) memcpy(nv, s->vars, s->count * sizeof(VarSym));
+        s->vars = nv;
+        s->cap = ncap;
+    }
+    s->vars[s->count].name = name;
+    s->vars[s->count].name_len = len;
+    s->vars[s->count].type = type;
+    s->vars[s->count].is_mut = is_mut;
+    s->vars[s->count].used = false;
+    s->count++;
+}
+
+static Type resolve_type(Ctx *c, TypeRef ref) {
+    // check generic params binding
+    if (c->cur_func && c->cur_func->generic_params.count > 0) {
+        for (size_t i = 0; i < c->cur_func->generic_params.count; i++) {
+            GenericParam *gp = &c->cur_func->generic_params.items[i];
+            if (name_eq(gp->name, gp->name_len, ref.name, ref.name_len)) {
+                if (c->type_args && i < c->type_arg_count) return c->type_args[i];
+                return type_param(ref.name, ref.name_len);
+            }
+        }
+    }
+    // builtins
+    if (ref.name_len == 4 && memcmp(ref.name, "void", 4) == 0) return type_void();
+    if (ref.name_len == 4 && memcmp(ref.name, "bool", 4) == 0) return type_bool();
+    if (ref.name_len == 3 && memcmp(ref.name, "i32", 3) == 0) return type_i32();
+    if (ref.name_len == 3 && memcmp(ref.name, "i64", 3) == 0) return type_i64();
+    char buf[128];
+    const char *n = type_name((Type){.kind=TY_PARAM,.name=ref.name,.name_len=ref.name_len}, buf, sizeof(buf));
+    diag_error(c->diag, ref.loc, "unknown type '%s'", n);
+    return type_i32();
+}
+
+static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args, size_t arg_count) {
+    // name$$i32$bool
+    size_t cap = name_len + 1;
+    for (size_t i = 0; i < arg_count; i++) cap += 8;
+    char *buf = (char *)arena_alloc(a, cap, 1);
+    size_t pos = 0;
+    memcpy(buf + pos, name, name_len); pos += name_len;
+    for (size_t i = 0; i < arg_count; i++) {
+        buf[pos++] = '$'; buf[pos++] = '$';
+        const char *tn = "T";
+        switch (args[i].kind) {
+            case TY_I32: tn = "i32"; break;
+            case TY_I64: tn = "i64"; break;
+            case TY_BOOL: tn = "bool"; break;
+            case TY_VOID: tn = "void"; break;
+            case TY_PARAM: tn = "param"; break;
+        }
+        size_t l = strlen(tn);
+        memcpy(buf + pos, tn, l); pos += l;
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
+static FuncDecl *find_func_decl(Sema *s, const char *name, size_t len) {
+    for (size_t i = 0; i < s->prog->funcs.count; i++) {
+        FuncDecl *f = s->prog->funcs.items[i];
+        if (name_eq(f->name, f->name_len, name, len)) return f;
+    }
+    return NULL;
+}
+
+static FuncInstance *add_instance(Sema *s, FuncDecl *decl, Type *args, size_t arg_count, char *mangled) {
+    if (s->instances.count + 1 > s->instances.cap) {
+        size_t ncap = s->instances.cap ? s->instances.cap * 2 : 8;
+        FuncInstance *ni = (FuncInstance *)arena_alloc(s->arena, ncap * sizeof(FuncInstance), sizeof(void *));
+        if (s->instances.items) memcpy(ni, s->instances.items, s->instances.count * sizeof(FuncInstance));
+        s->instances.items = ni;
+        s->instances.cap = ncap;
+    }
+    FuncInstance *inst = &s->instances.items[s->instances.count++];
+    memset(inst, 0, sizeof(*inst));
+    inst->name = decl->name;
+    inst->name_len = decl->name_len;
+    inst->args = args;
+    inst->arg_count = arg_count;
+    inst->decl = decl;
+    inst->mangled = mangled;
+    inst->is_generic_inst = decl->is_generic;
+    return inst;
+}
+
+FuncInstance *sema_find_instance(Sema *s, const char *name, size_t name_len, Type *args, size_t arg_count) {
+    for (size_t i = 0; i < s->instances.count; i++) {
+        FuncInstance *it = &s->instances.items[i];
+        if (!name_eq(it->name, it->name_len, name, name_len)) continue;
+        if (it->arg_count != arg_count) continue;
+        bool ok = true;
+        for (size_t j = 0; j < arg_count; j++) { if (!type_eq(it->args[j], args[j])) { ok = false; break; } }
+        if (ok) return it;
+    }
+    return NULL;
+}
+
+static Type check_expr(Ctx *c, Expr *e);
+
+static Type check_call(Ctx *c, Expr *e) {
+    if (e->as.call.callee->kind != EXPR_IDENT) {
+        diag_error(c->diag, e->loc, "callee must be a function name");
+        return type_i32();
+    }
+    const char *name = e->as.call.callee->as.ident.name;
+    size_t name_len = e->as.call.callee->as.ident.len;
+    FuncDecl *decl = find_func_decl(c->sema, name, name_len);
+    if (!decl) {
+        diag_error(c->diag, e->loc, "unknown function '%.*s'", (int)name_len, name);
+        // still check args
+        for (size_t i = 0; i < e->as.call.args.count; i++) check_expr(c, e->as.call.args.items[i]);
+        return type_i32();
+    }
+
+    Type type_args_buf[8];
+    Type *type_args = NULL;
+    size_t type_arg_count = 0;
+
+    if (decl->is_generic) {
+        if (e->as.call.type_args.count != decl->generic_params.count) {
+            diag_error(c->diag, e->loc, "generic function '%.*s' expects %zu type arguments, got %zu",
+                (int)name_len, name, decl->generic_params.count, e->as.call.type_args.count);
+        }
+        type_arg_count = e->as.call.type_args.count;
+        if (type_arg_count > 8) type_arg_count = 8;
+        for (size_t i = 0; i < type_arg_count; i++) {
+            type_args_buf[i] = resolve_type(c, e->as.call.type_args.items[i]);
+            if (type_args_buf[i].kind == TY_PARAM) {
+                // may be unresolved actual param; allow only concrete builtins
+                diag_error(c->diag, e->as.call.type_args.items[i].loc, "unknown concrete type '%.*s'",
+                    (int)e->as.call.type_args.items[i].name_len, e->as.call.type_args.items[i].name);
+                type_args_buf[i] = type_i32();
+            }
+        }
+        type_args = type_args_buf;
+    } else {
+        if (e->as.call.type_args.count > 0) {
+            diag_error(c->diag, e->loc, "function '%.*s' is not generic", (int)name_len, name);
+        }
+    }
+
+    // check args
+    if (e->as.call.args.count != decl->params.count) {
+        diag_error(c->diag, e->loc, "function '%.*s' expects %zu arguments, got %zu",
+            (int)name_len, name, decl->params.count, e->as.call.args.count);
+    }
+    size_t n = e->as.call.args.count < decl->params.count ? e->as.call.args.count : decl->params.count;
+    // build temp ctx for param type resolution
+    Ctx tmp = *c;
+    tmp.cur_func = decl;
+    tmp.type_args = type_args;
+    tmp.type_arg_count = type_arg_count;
+    for (size_t i = 0; i < n; i++) {
+        Type at = check_expr(c, e->as.call.args.items[i]);
+        Type pt = resolve_type(&tmp, decl->params.items[i].type);
+        if (!type_eq(at, pt)) {
+            char ab[64], pb[64];
+            diag_error(c->diag, e->as.call.args.items[i]->loc, "argument %zu type mismatch: expected %s, got %s",
+                i + 1, type_name(pt, pb, sizeof(pb)), type_name(at, ab, sizeof(ab)));
+        }
+    }
+    for (size_t i = n; i < e->as.call.args.count; i++) check_expr(c, e->as.call.args.items[i]);
+
+    // ensure instance exists
+    if (decl->is_generic) {
+        Type *stored_args = (Type *)arena_alloc(c->arena, type_arg_count * sizeof(Type), sizeof(void *));
+        memcpy(stored_args, type_args, type_arg_count * sizeof(Type));
+        FuncInstance *inst = sema_find_instance(c->sema, name, name_len, stored_args, type_arg_count);
+        if (!inst) {
+            char *mangled = mangle_name(c->arena, name, name_len, stored_args, type_arg_count);
+            inst = add_instance(c->sema, decl, stored_args, type_arg_count, mangled);
+        }
+        e->as.call.callee->as.ident.name = inst->mangled; // rewrite to mangled name for IR/codegen
+        e->as.call.callee->as.ident.len = strlen(inst->mangled);
+        // return resolved ret type
+        Ctx rctx = *c; rctx.cur_func = decl; rctx.type_args = stored_args; rctx.type_arg_count = type_arg_count;
+        return resolve_type(&rctx, decl->ret_type);
+    } else {
+        return resolve_type(&tmp, decl->ret_type);
+    }
+}
+
+static Type check_expr(Ctx *c, Expr *e) {
+    switch (e->kind) {
+        case EXPR_INT: return type_i32();
+        case EXPR_BOOL: return type_bool();
+        case EXPR_IDENT: {
+            VarSym *v = scope_find(c->scope, e->as.ident.name, e->as.ident.len);
+            if (!v) {
+                diag_error(c->diag, e->loc, "undefined variable '%.*s'", (int)e->as.ident.len, e->as.ident.name);
+                return type_i32();
+            }
+            return v->type;
+        }
+        case EXPR_GROUP: return check_expr(c, e->as.group);
+        case EXPR_UNARY: {
+            Type rt = check_expr(c, e->as.unary.right);
+            if (e->as.unary.op.kind == TOK_BANG) {
+                if (rt.kind != TY_BOOL) diag_error(c->diag, e->loc, "logical '!' expects bool");
+                return type_bool();
+            }
+            if (e->as.unary.op.kind == TOK_MINUS) {
+                if (!type_is_int(rt)) diag_error(c->diag, e->loc, "unary '-' expects integer");
+                return rt;
+            }
+            return rt;
+        }
+        case EXPR_BINARY: {
+            Type lt = check_expr(c, e->as.binary.left);
+            Type rt = check_expr(c, e->as.binary.right);
+            TokenKind op = e->as.binary.op.kind;
+            if (op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == TOK_SLASH || op == TOK_PERCENT) {
+                if (!type_is_int(lt) || !type_is_int(rt) || !type_eq(lt, rt))
+                    diag_error(c->diag, e->loc, "arithmetic operands must be same integer types");
+                return lt;
+            }
+            if (op == TOK_LT || op == TOK_GT || op == TOK_LE || op == TOK_GE) {
+                if (!type_is_int(lt) || !type_is_int(rt) || !type_eq(lt, rt))
+                    diag_error(c->diag, e->loc, "comparison operands must be same integer types");
+                return type_bool();
+            }
+            if (op == TOK_EQ || op == TOK_NE) {
+                if (!type_eq(lt, rt)) diag_error(c->diag, e->loc, "equality operands must have same type");
+                return type_bool();
+            }
+            if (op == TOK_ANDAND || op == TOK_OROR) {
+                if (lt.kind != TY_BOOL || rt.kind != TY_BOOL) diag_error(c->diag, e->loc, "logical operators expect bool");
+                return type_bool();
+            }
+            return lt;
+        }
+        case EXPR_ASSIGN: {
+            if (e->as.assign.left->kind != EXPR_IDENT) {
+                diag_error(c->diag, e->loc, "left side of assignment must be identifier");
+                check_expr(c, e->as.assign.value);
+                return type_i32();
+            }
+            VarSym *v = scope_find(c->scope, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
+            if (!v) {
+                diag_error(c->diag, e->loc, "undefined variable '%.*s'",
+                    (int)e->as.assign.left->as.ident.len, e->as.assign.left->as.ident.name);
+                check_expr(c, e->as.assign.value);
+                return type_i32();
+            }
+            if (!v->is_mut) {
+                diag_error(c->diag, e->loc, "cannot assign to immutable variable '%.*s'",
+                    (int)v->name_len, v->name);
+            }
+            Type vt = check_expr(c, e->as.assign.value);
+            if (!type_eq(v->type, vt)) {
+                char eb[64], vb[64];
+                diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
+                    type_name(v->type, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
+            }
+            return v->type;
+        }
+        case EXPR_CALL:
+            return check_call(c, e);
+        case EXPR_CHAR:
+            return type_i32();
+        case EXPR_STRING:
+            // treat as *u8 / *char pointer-like in MVP
+            return type_i64();
+        case EXPR_ADDR: {
+            Type inner = check_expr(c, e->as.addr);
+            (void)inner;
+            return type_i64();
+        }
+        case EXPR_DEREF: {
+            Type inner = check_expr(c, e->as.deref);
+            (void)inner;
+            return type_i64();
+        }
+        case EXPR_FIELD: {
+            check_expr(c, e->as.field.base);
+            return type_i64();
+        }
+        case EXPR_INDEX: {
+            check_expr(c, e->as.index.base);
+            check_expr(c, e->as.index.index);
+            return type_i64();
+        }
+        case EXPR_STRUCT_LIT: {
+            for (size_t i=0;i<e->as.struct_lit.fields.count;i++) check_expr(c, e->as.struct_lit.fields.items[i].value);
+            return type_i64();
+        }
+        case EXPR_CAST: {
+            check_expr(c, e->as.cast.expr);
+            Type t = resolve_type(c, e->as.cast.type);
+            return t;
+        }
+        case EXPR_SIZEOF:
+            return type_i64();
+        case EXPR_MATCH: {
+            check_expr(c, e->as.match.expr);
+            Type rt = type_void();
+            for (size_t i=0;i<e->as.match.arms.count;i++) {
+                MatchArm *a = &e->as.match.arms.items[i];
+                if (a->pat.kind == PAT_IDENT && a->pat.name && !(a->pat.name_len==1 && a->pat.name[0]=='_')) {
+                    // bind as i64 placeholder in a scope
+                    push_scope(c);
+                    scope_add(c, a->pat.name, a->pat.name_len, type_i64(), false, a->pat.loc);
+                    rt = check_expr(c, a->value);
+                    pop_scope(c);
+                } else if (a->pat.kind == PAT_ENUM_VARIANT && a->pat.has_binding) {
+                    push_scope(c);
+                    scope_add(c, a->pat.binding, a->pat.binding_len, type_i64(), false, a->pat.loc);
+                    rt = check_expr(c, a->value);
+                    pop_scope(c);
+                } else {
+                    rt = check_expr(c, a->value);
+                }
+            }
+            return rt;
+        }
+        case EXPR_BLOCK:
+        case EXPR_IF:
+            diag_error(c->diag, e->loc, "unsupported expression form");
+            return type_i32();
+    }
+    return type_i32();
+}
+
+static void check_stmt(Ctx *c, Stmt *s);
+
+static Type check_block(Ctx *c, Block *b, Type expected_tail) {
+    push_scope(c);
+    for (size_t i = 0; i < b->count; i++) check_stmt(c, b->items[i]);
+    Type tail_t = type_void();
+    if (b->tail) {
+        tail_t = check_expr(c, b->tail);
+        if (expected_tail.kind != TY_VOID && !type_eq(tail_t, expected_tail)) {
+            char eb[64], gb[64];
+            diag_error(c->diag, b->tail->loc, "tail expression type mismatch: expected %s, got %s",
+                type_name(expected_tail, eb, sizeof(eb)), type_name(tail_t, gb, sizeof(gb)));
+        }
+    }
+    pop_scope(c);
+    return tail_t;
+}
+
+static void check_stmt(Ctx *c, Stmt *s) {
+    switch (s->kind) {
+        case STMT_LET: {
+            Type decl_t = resolve_type(c, s->as.let.type);
+            if (decl_t.kind == TY_VOID) diag_error(c->diag, s->loc, "variable cannot have void type");
+            if (s->as.let.init) {
+                Type it = check_expr(c, s->as.let.init);
+                if (!type_eq(decl_t, it)) {
+                    char db[64], ib[64];
+                    diag_error(c->diag, s->loc, "initializer type mismatch: expected %s, got %s",
+                        type_name(decl_t, db, sizeof(db)), type_name(it, ib, sizeof(ib)));
+                }
+            } else {
+                diag_error(c->diag, s->loc, "variable '%.*s' must be initialized", (int)s->as.let.name_len, s->as.let.name);
+            }
+            scope_add(c, s->as.let.name, s->as.let.name_len, decl_t, s->as.let.is_mut, s->loc);
+            break;
+        }
+        case STMT_EXPR:
+            check_expr(c, s->as.expr);
+            break;
+        case STMT_RETURN: {
+            Type rt = type_void();
+            if (s->as.ret) rt = check_expr(c, s->as.ret);
+            Type expected = resolve_type(c, c->cur_func->ret_type);
+            if (!type_eq(rt, expected)) {
+                char eb[64], gb[64];
+                diag_error(c->diag, s->loc, "return type mismatch: expected %s, got %s",
+                    type_name(expected, eb, sizeof(eb)), type_name(rt, gb, sizeof(gb)));
+            }
+            break;
+        }
+        case STMT_IF: {
+            Type ct = check_expr(c, s->as.ifs.cond);
+            if (ct.kind != TY_BOOL) diag_error(c->diag, s->as.ifs.cond->loc, "if condition must be bool");
+            push_scope(c);
+            for (size_t i = 0; i < s->as.ifs.then_block.count; i++) check_stmt(c, s->as.ifs.then_block.items[i]);
+            if (s->as.ifs.then_block.tail) {
+                // tail in if-statement block is not allowed as value; treat as error for MVP
+                diag_error(c->diag, s->as.ifs.then_block.tail->loc, "tail expression is not allowed in if statement block (use return or assignment)");
+            }
+            pop_scope(c);
+            if (s->as.ifs.has_else) {
+                push_scope(c);
+                for (size_t i = 0; i < s->as.ifs.else_block.count; i++) check_stmt(c, s->as.ifs.else_block.items[i]);
+                if (s->as.ifs.else_block.tail) {
+                    diag_error(c->diag, s->as.ifs.else_block.tail->loc, "tail expression is not allowed in if statement block (use return or assignment)");
+                }
+                pop_scope(c);
+            }
+            break;
+        }
+        case STMT_WHILE: {
+            Type ct = check_expr(c, s->as.wh.cond);
+            if (ct.kind != TY_BOOL) diag_error(c->diag, s->as.wh.cond->loc, "while condition must be bool");
+            push_scope(c);
+            for (size_t i = 0; i < s->as.wh.body.count; i++) check_stmt(c, s->as.wh.body.items[i]);
+            if (s->as.wh.body.tail) {
+                diag_error(c->diag, s->as.wh.body.tail->loc, "tail expression is not allowed in while body (use return or assignment)");
+            }
+            pop_scope(c);
+            break;
+        }
+        case STMT_BLOCK: {
+            check_block(c, &s->as.block, type_void());
+            break;
+        }
+        case STMT_BREAK:
+        case STMT_CONTINUE:
+            break;
+    }
+}
+
+static void check_func_instance(Sema *s, FuncInstance *inst) {
+    if (inst->decl->is_extern || !inst->decl->has_body) return;
+    Ctx c;
+    memset(&c, 0, sizeof(c));
+    c.arena = s->arena;
+    c.diag = s->diag;
+    c.sema = s;
+    c.cur_func = inst->decl;
+    c.cur_inst = inst;
+    c.type_args = inst->args;
+    c.type_arg_count = inst->arg_count;
+    push_scope(&c);
+
+    // params
+    for (size_t i = 0; i < inst->decl->params.count; i++) {
+        Param *p = &inst->decl->params.items[i];
+        Type pt = resolve_type(&c, p->type);
+        if (pt.kind == TY_VOID) diag_error(c.diag, p->loc, "parameter '%.*s' cannot be void", (int)p->name_len, p->name);
+        scope_add(&c, p->name, p->name_len, pt, false, p->loc); // params immutable in MVP
+    }
+
+    Type ret_t = resolve_type(&c, inst->decl->ret_type);
+
+    // body
+    for (size_t i = 0; i < inst->decl->body.count; i++) check_stmt(&c, inst->decl->body.items[i]);
+    if (inst->decl->body.tail) {
+        Type tt = check_expr(&c, inst->decl->body.tail);
+        if (ret_t.kind == TY_VOID) {
+            if (tt.kind != TY_VOID) diag_error(c.diag, inst->decl->body.tail->loc, "void function cannot return a value");
+        } else if (!type_eq(tt, ret_t)) {
+            char eb[64], gb[64];
+            diag_error(c.diag, inst->decl->body.tail->loc, "tail expression type mismatch: expected %s, got %s",
+                type_name(ret_t, eb, sizeof(eb)), type_name(tt, gb, sizeof(gb)));
+        }
+    } else {
+        // no tail: for non-void function, require returns (simple check: allow if void)
+        if (ret_t.kind != TY_VOID) {
+            // basic check: see if last stmt is return
+            bool ends_with_return = false;
+            if (inst->decl->body.count > 0) {
+                Stmt *last = inst->decl->body.items[inst->decl->body.count - 1];
+                ends_with_return = (last->kind == STMT_RETURN);
+            }
+            if (!ends_with_return) {
+                diag_error(c.diag, inst->decl->loc, "non-void function '%.*s' must end with a tail expression or return",
+                    (int)inst->decl->name_len, inst->decl->name);
+            }
+        }
+    }
+
+    pop_scope(&c);
+}
+
+void sema_init(Sema *s, Arena *arena, Diag *diag, Program *prog) {
+    memset(s, 0, sizeof(*s));
+    s->arena = arena;
+    s->diag = diag;
+    s->prog = prog;
+}
+
+bool sema_analyze(Sema *s) {
+    // collect non-generic functions as instances
+    bool has_main = false;
+    for (size_t i = 0; i < s->prog->funcs.count; i++) {
+        FuncDecl *f = s->prog->funcs.items[i];
+        // check duplicate names (simple)
+        for (size_t j = 0; j < i; j++) {
+            FuncDecl *o = s->prog->funcs.items[j];
+            if (name_eq(f->name, f->name_len, o->name, o->name_len)) {
+                diag_error(s->diag, f->loc, "duplicate function '%.*s'", (int)f->name_len, f->name);
+            }
+        }
+        if (name_eq(f->name, f->name_len, "main", 4)) has_main = true;
+        if (!f->is_generic && !f->is_extern) {
+            char *mangled = arena_strdup(s->arena, f->name, f->name_len);
+            add_instance(s, f, NULL, 0, mangled);
+        }
+    }
+    if (!has_main) {
+        diag_errorf(s->diag, "no 'main' function found");
+    }
+
+    // check instances; generic instantiations may be appended while checking
+    for (size_t i = 0; i < s->instances.count; i++) {
+        check_func_instance(s, &s->instances.items[i]);
+    }
+
+    // basic main signature check
+    for (size_t i = 0; i < s->instances.count; i++) {
+        FuncInstance *it = &s->instances.items[i];
+        if (name_eq(it->name, it->name_len, "main", 4) && !it->is_generic_inst) {
+            if (it->decl->params.count != 0) diag_error(s->diag, it->decl->loc, "'main' must take no parameters");
+            // allow i32 or void
+            Type rt = type_from_ref(it->decl->ret_type, NULL);
+            if (!(rt.kind == TY_I32 || rt.kind == TY_VOID || rt.kind == TY_I64)) {
+                diag_error(s->diag, it->decl->loc, "'main' must return i32 or void");
+            }
+        }
+    }
+
+    return !diag_has_errors(s->diag);
+}

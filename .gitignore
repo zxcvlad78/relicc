@@ -1,0 +1,6 @@
+relicc
+*.o
+build/
+*.s
+/tmp/
+.DS_Store

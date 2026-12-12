@@ -1,0 +1,193 @@
+#ifndef RELIC_AST_H
+#define RELIC_AST_H
+
+#include <stddef.h>
+#include <stdbool.h>
+#include "token.h"
+#include "arena.h"
+
+typedef struct TypeRef {
+    SrcLoc loc;
+    const char *name;
+    size_t name_len;
+    // for future: type args, but MVP only named types / type params
+} TypeRef;
+
+typedef enum {
+    EXPR_INT,
+    EXPR_BOOL,
+    EXPR_IDENT,
+    EXPR_UNARY,
+    EXPR_BINARY,
+    EXPR_CALL,
+    EXPR_ASSIGN,
+    EXPR_GROUP,
+    EXPR_BLOCK,
+    EXPR_IF, // not used as expr in MVP but reserved
+} ExprKind;
+
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
+typedef struct Block Block;
+
+typedef struct {
+    Expr **items;
+    size_t count;
+    size_t cap;
+} ExprList;
+
+typedef struct {
+    TypeRef *items;
+    size_t count;
+    size_t cap;
+} TypeRefList;
+
+typedef struct {
+    Token op;
+    Expr *right;
+} UnaryExpr;
+
+typedef struct {
+    Expr *left;
+    Token op;
+    Expr *right;
+} BinaryExpr;
+
+typedef struct {
+    Expr *callee; // IDENT expr
+    TypeRefList type_args; // generic call name<...>
+    ExprList args;
+} CallExpr;
+
+typedef struct {
+    Expr *left; // IDENT
+    Expr *value;
+} AssignExpr;
+
+struct Block {
+    SrcLoc loc;
+    Stmt **items;
+    size_t count;
+    size_t cap;
+    Expr *tail; // optional tail expression (no semicolon)
+};
+
+struct Expr {
+    ExprKind kind;
+    SrcLoc loc;
+    union {
+        long long int_lit;
+        bool bool_lit;
+        struct { const char *name; size_t len; } ident;
+        UnaryExpr unary;
+        BinaryExpr binary;
+        CallExpr call;
+        AssignExpr assign;
+        Expr *group;
+        Block block;
+    } as;
+};
+
+typedef enum {
+    STMT_LET,
+    STMT_EXPR,
+    STMT_RETURN,
+    STMT_IF,
+    STMT_WHILE,
+    STMT_BLOCK,
+} StmtKind;
+
+typedef struct {
+    bool is_mut;
+    TypeRef type;
+    const char *name;
+    size_t name_len;
+    Expr *init;
+    SrcLoc loc;
+} LetStmt;
+
+typedef struct {
+    Expr *cond;
+    Block then_block;
+    bool has_else;
+    Block else_block;
+} IfStmt;
+
+typedef struct {
+    Expr *cond;
+    Block body;
+} WhileStmt;
+
+struct Stmt {
+    StmtKind kind;
+    SrcLoc loc;
+    union {
+        LetStmt let;
+        Expr *expr; // expr stmt
+        Expr *ret;  // may be NULL for void
+        IfStmt ifs;
+        WhileStmt wh;
+        Block block;
+    } as;
+};
+
+typedef struct {
+    TypeRef type;
+    const char *name;
+    size_t name_len;
+    SrcLoc loc;
+} Param;
+
+typedef struct {
+    Param *items;
+    size_t count;
+    size_t cap;
+} ParamList;
+
+typedef struct {
+    const char *name;
+    size_t name_len;
+    SrcLoc loc;
+} GenericParam;
+
+typedef struct {
+    GenericParam *items;
+    size_t count;
+    size_t cap;
+} GenericParamList;
+
+typedef struct {
+    SrcLoc loc;
+    TypeRef ret_type;
+    const char *name;
+    size_t name_len;
+    GenericParamList generic_params;
+    ParamList params;
+    Block body;
+    bool is_generic;
+    // filled by sema
+    struct FuncSymbol *symbol;
+} FuncDecl;
+
+typedef struct {
+    FuncDecl **items;
+    size_t count;
+    size_t cap;
+} FuncList;
+
+typedef struct {
+    FuncList funcs;
+} Program;
+
+/* helpers */
+void exprlist_push(Arena *a, ExprList *l, Expr *e);
+void typereflist_push(Arena *a, TypeRefList *l, TypeRef t);
+void paramlist_push(Arena *a, ParamList *l, Param p);
+void genericparamlist_push(Arena *a, GenericParamList *l, GenericParam p);
+void stmtlist_push(Arena *a, Block *b, Stmt *s);
+void funclist_push(Arena *a, FuncList *l, FuncDecl *f);
+
+Expr *ast_new_expr(Arena *a, ExprKind kind, SrcLoc loc);
+Stmt *ast_new_stmt(Arena *a, StmtKind kind, SrcLoc loc);
+
+#endif

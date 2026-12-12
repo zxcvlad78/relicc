@@ -1,0 +1,88 @@
+#ifndef RELIC_IR_H
+#define RELIC_IR_H
+
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include "ast.h"
+#include "sema.h"
+#include "types.h"
+
+typedef enum {
+    IR_OP_IMM,
+    IR_OP_MOV,
+    IR_OP_NEG,
+    IR_OP_NOT,
+    IR_OP_ADD,
+    IR_OP_SUB,
+    IR_OP_MUL,
+    IR_OP_DIV,
+    IR_OP_MOD,
+    IR_OP_EQ,
+    IR_OP_NE,
+    IR_OP_LT,
+    IR_OP_GT,
+    IR_OP_LE,
+    IR_OP_GE,
+    IR_OP_LABEL,
+    IR_OP_JMP,
+    IR_OP_BRZ,      // if cond == 0 jump label
+    IR_OP_BRNZ,     // if cond != 0 jump label
+    IR_OP_PARAM,    // load param i into dst
+    IR_OP_CALL,
+    IR_OP_RET,
+    IR_OP_STORE_LOCAL,
+    IR_OP_LOAD_LOCAL,
+} IROp;
+
+typedef struct {
+    IROp op;
+    int dst;
+    int a;
+    int b;
+    long long imm;
+    const char *label;
+    const char *call_name;
+    int *args;
+    size_t arg_count;
+} IRInst;
+
+typedef struct {
+    IRInst *items;
+    size_t count;
+    size_t cap;
+} IRInstList;
+
+typedef struct {
+    char *name;      // mangled
+    FuncDecl *decl;
+    FuncInstance *inst;
+    IRInstList code;
+    int temp_count;
+    int local_count;
+    Type ret_type;
+} IRFunc;
+
+typedef struct {
+    IRFunc *items;
+    size_t count;
+    size_t cap;
+} IRFuncList;
+
+typedef struct {
+    IRFuncList funcs;
+} IRProgram;
+
+typedef struct {
+    Arena *arena;
+    Diag *diag;
+    Program *prog;
+    Sema *sema;
+    IRProgram ir;
+} IRGen;
+
+void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema);
+bool irgen_build(IRGen *g);
+void ir_print(FILE *out, IRProgram *p);
+
+#endif
