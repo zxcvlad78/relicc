@@ -333,6 +333,44 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     snprintf(out,outsz,"i64");
 }
 
+typedef struct { char type[256]; char name[128]; } BindParam;
+
+static int bind_extract_params(const char *block, const char *end, BindParam *out, int max_out) {
+    int n = 0;
+    const char *cur = block;
+    while (cur < end && n < max_out) {
+        const char *pd = strstr(cur, "\"kind\": \"ParmVarDecl\"");
+        if (!pd || pd >= end) break;
+        const char *next_pd = strstr(pd + 20, "\"kind\": \"ParmVarDecl\"");
+        const char *pd_end = next_pd && next_pd < end ? next_pd : end;
+        /* name */
+        const char *nm = strstr(pd, "\"name\": \"");
+        if (nm && nm < pd_end) {
+            nm += 9;
+            const char *nm_end = strchr(nm, '"');
+            if (nm_end) {
+                size_t l = (size_t)(nm_end - nm);
+                if (l >= sizeof(out[n].name)) l = sizeof(out[n].name)-1;
+                memcpy(out[n].name, nm, l); out[n].name[l]=0;
+            }
+        }
+        /* qualType: look for "type": { "qualType": "..." } */
+        const char *qt = strstr(pd, "\"qualType\": \"");
+        if (qt && qt < pd_end) {
+            qt += 13;
+            const char *qt_end = strchr(qt, '"');
+            if (qt_end) {
+                size_t l = (size_t)(qt_end - qt);
+                if (l >= sizeof(out[n].type)) l = sizeof(out[n].type)-1;
+                memcpy(out[n].type, qt, l); out[n].type[l]=0;
+            }
+        }
+        if (out[n].type[0]) { if (!out[n].name[0]) snprintf(out[n].name, sizeof(out[n].name), "a%d", n); n++; }
+        cur = pd_end;
+    }
+    return n;
+}
+
 static int cmd_bind(const char *header, const char *out_path) {
     char cmd[4096];
     snprintf(cmd, sizeof(cmd), "clang -Xclang -ast-dump=json -fsyntax-only \"%s\" 2>/dev/null", header);
@@ -453,6 +491,35 @@ static int cmd_bind(const char *header, const char *out_path) {
                         if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
                         cur = cur + 22;
                         continue;
+                    }
+                    /* Broader safe lowering: fnptr-return, no fnptr params, normal args parsed from ParmVarDecls */
+                    if (fnptr_count2 == 1 && shim) {
+                        BindParam bps[16]; int bpn = bind_extract_params(cur, end, bps, 16);
+                        bool any_fnptr_param = false;
+                        for (int bi=0; bi<bpn; bi++) if (strstr(bps[bi].type, "(*")) any_fnptr_param = true;
+                        if (!any_fnptr_param) {
+                            char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
+                            char argsbuf2[1024]={0}; char shim_decl2[1024]={0}; char shim_call2[1024]={0};
+                            bool okp = true;
+                            for (int bi=0; bi<bpn && okp; bi++) {
+                                char mapped[64]; map_c_type(bps[bi].type, mapped, sizeof(mapped));
+                                if (!mapped[0] || strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                                char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                                strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                                char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bps[bi].type, bi);
+                                strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                                char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", bi);
+                                strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                            }
+                            if (okp) {
+                                fprintf(out, "extern \"C\" *mut u8 %s(%s);\n", wname, argsbuf2);
+                                fprintf(shim, "void* %s(%s) { return (void*)%s(%s); }\n\n", wname, shim_decl2[0]?shim_decl2:"void", name, shim_call2);
+                                shim_used = true;
+                                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                                cur = cur + 22;
+                                continue;
+                            }
+                        }
                     }
                     /* function-pointer return is too complex for auto shim */
                     fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);

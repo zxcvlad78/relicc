@@ -44,9 +44,9 @@
 - Multi-aggregate args / mixed arg+aggregate calls verified (native+C); x64 codegen saves SysV arg regs on entry to avoid clobber (fixed).
 - Bind mapping is best-effort for complex C APIs/macros/variadics (unsupported cases are skipped/commented).
 - Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`).
-- Narrow fnptr-return case (void-arg function returning function pointer) is auto-lowered via shim returning opaque `void*` (verified cross-target, `-Wall -Werror`).
+- Fnptr-return (when return is fnptr and params are normal/non-fnptr, incl. non-void-arg) is auto-lowered via shim returning opaque `void*` (verified cross-target, `-Wall -Werror`).
 - Variadic functions: explicit fixed-arity wrapper spec (`<header>.varargs`) generates Relic extern + C shim (verified cross-target, `-Wall -Werror`). Without spec, variadics are skipped/commented.
-- Complex/non-void-arg fnptr-return and macro-heavy/ambiguous signatures may still be skipped or require manual wrappers.
+- Complex fnptr-return+fnptr-param combos and macro-heavy/ambiguous signatures may still be skipped or require manual wrappers.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
 
 

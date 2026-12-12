@@ -56,9 +56,9 @@ cat /tmp/api.rl
 ### Verified bind scope (automated)
 - Normal C functions/prototypes: generated `extern "C"` bindings (cross-target verified).
 - Function-pointer *parameters*: auto-lowered to opaque callback wrapper + C shim (`<out>.shim.c`) (`[7h]`).
-- Narrow fnptr-return (void-arg): auto-lowered to opaque `void*` wrapper + C shim (`[7i]`).
+- Fnptr-return (return is fnptr, params are normal/non-fnptr; incl. non-void-arg): auto-lowered to opaque `void*` wrapper + C shim (`[7i]`,`[7j]`).
 - Variadic functions: explicit fixed-arity spec (`<header>.varargs`) generates wrapper + C shim (`[7k]`); without spec variadics are skipped.
-- Complex/non-void-arg fnptr-return, macro-heavy/ambiguous signatures: skipped/commented (manual wrapper required).
+- Complex fnptr-return+fnptr-param combos, macro-heavy/ambiguous signatures: skipped/commented (manual wrapper required).
 
 Generated bindings are a starting point (variadic/complex C signatures/macros may require manual adjustment).
 
@@ -95,7 +95,7 @@ cc -Wall -Werror -O2 -o app app.c cb_impl.c cb_api.rl.shim.c
 
 This is covered by automated smoke tests (`[7h]`, cross-target, `-Wall -Werror`).
 
-Narrow fnptr-return (void-arg) is also auto-lowered via shim (`[7i]`, cross-target, `-Wall -Werror`).
+Fnptr-return (normal params, incl. non-void-arg) is also auto-lowered via shim (`[7i]`,`[7j]`, cross-target, `-Wall -Werror`).
 
 Variadic C functions can be bound via explicit fixed-arity spec (`<header>.varargs`, no guessing): bind emits Relic extern + C shim wrapper (`[7k]`, cross-target, `-Wall -Werror`).
 

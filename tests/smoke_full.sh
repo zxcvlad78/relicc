@@ -524,12 +524,37 @@ cc -no-pie -O2 -o build/use_fret_n build/use_fret.s build/fret_impl.c build/fret
 set +e; ./build/use_fret_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[7j] bind unsupported complex fnptr-return (non-void-arg) is skipped safely"
+echo "[7j] bind fnptr-return (non-void-arg) auto-lowering (shim, -Werror + cross-target)"
 cat > build/fret2.h << 'H'
 int (*get_cb2(int))(int);
+int apply_cb(int (*cb)(int), int v);
 H
 "$BIN" bind build/fret2.h -o build/fret2.rl
-grep -q 'skipped function-pointer signature: get_cb2' build/fret2.rl
+grep -F -q 'extern "C" *mut u8 get_cb2__cb(i32 a0);' build/fret2.rl
+grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/fret2.rl
+[ -f build/fret2.rl.shim.c ]
+grep -F -q 'void* get_cb2__cb(int a0) { return (void*)get_cb2(a0); }' build/fret2.rl.shim.c
+cat > build/fret2_impl.c << 'C'
+static int add1(int x){ return x+1; }
+static int add2fn(int x){ return x+2; }
+int (*get_cb2(int which))(int) { return which == 1 ? add1 : add2fn; }
+int apply_cb(int (*cb)(int), int v) { return cb(v); }
+C
+cat > build/use_fret2.rl << 'RL'
+import "fret2.rl";
+i32 main() {
+    mut *mut u8 cb = get_cb2__cb(1);
+    apply_cb__cb(cb, 40)
+}
+RL
+"$BIN" emit-c build/use_fret2.rl -o build/use_fret2.c
+cc -Wall -Werror -O2 -o build/use_fret2_c build/use_fret2.c build/fret2_impl.c build/fret2.rl.shim.c
+set +e; ./build/use_fret2_c; rc=$?; set -e
+[ "$rc" -eq 41 ]
+"$BIN" emit-asm build/use_fret2.rl -o build/use_fret2.s
+cc -no-pie -O2 -o build/use_fret2_n build/use_fret2.s build/fret2_impl.c build/fret2.rl.shim.c
+set +e; ./build/use_fret2_n; rc=$?; set -e
+[ "$rc" -eq 41 ]
 
 echo "[7k] bind variadic fixed-arity wrapper spec (shim, -Werror + cross-target)"
 cat > build/var_api.h << 'H'
