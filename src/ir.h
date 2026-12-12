@@ -37,6 +37,9 @@ typedef enum {
     IR_OP_LOAD_PTR,     // dst = *addr(a)
     IR_OP_STORE_PTR,    // *addr(a) = value(b)
     IR_OP_STR,          // dst = &string_table[imm]
+    IR_OP_FIMM,         // dst = f64 bits(imm)
+    IR_OP_FADD, IR_OP_FSUB, IR_OP_FMUL, IR_OP_FDIV,
+    IR_OP_FEQ, IR_OP_FNE, IR_OP_FLT, IR_OP_FGT, IR_OP_FLE, IR_OP_FGE,
 } IROp;
 
 typedef struct {
@@ -49,6 +52,9 @@ typedef struct {
     const char *call_name;
     int *args;
     size_t arg_count;
+    bool is_variadic_call;
+    TypeKind *arg_type_kinds; /* per-arg type kind (for ABI lowering) */
+    TypeKind call_ret_kind;
 } IRInst;
 
 typedef struct {

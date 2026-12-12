@@ -26,6 +26,8 @@ static void emit_type(FILE *out, TypeRef t) {
     if (t.name_len == 4 && memcmp(t.name, "bool", 4) == 0) { fprintf(out, "bool"); return; }
     if (t.name_len == 4 && memcmp(t.name, "char", 4) == 0) { fprintf(out, "char"); return; }
     if (t.name_len == 4 && memcmp(t.name, "void", 4) == 0) { fprintf(out, "void"); return; }
+    if (t.name_len == 3 && memcmp(t.name, "f32", 3) == 0) { fprintf(out, "float"); return; }
+    if (t.name_len == 3 && memcmp(t.name, "f64", 3) == 0) { fprintf(out, "double"); return; }
     fprintf(out, "%.*s", (int)t.name_len, t.name);
 }
 
@@ -185,6 +187,7 @@ static void emit_match_expr(FILE *out, Expr *e) {
 static void emit_expr(FILE *out, Expr *e) {
     switch (e->kind) {
         case EXPR_INT: fprintf(out, "%lld", e->as.int_lit); break;
+        case EXPR_FLOAT: fprintf(out, "%.17g", e->as.float_lit); break;
         case EXPR_BOOL: fprintf(out, "%s", e->as.bool_lit ? "true" : "false"); break;
         case EXPR_CHAR: fprintf(out, "'%c'", (char)e->as.int_lit); break;
         case EXPR_STRING: fprintf(out, "%.*s", (int)e->as.str.len, e->as.str.value); break;
@@ -331,6 +334,7 @@ bool codegen_c_emit(FILE *out, Program *prog, Sema *sema) {
         if (f->is_extern) {
             fprintf(out, "extern "); emit_type(out, f->ret_type); fprintf(out, " %.*s(", (int)f->name_len, f->name);
             for (size_t j=0;j<f->params.count;j++){ if(j) fprintf(out,", "); emit_type(out,f->params.items[j].type); fprintf(out," %.*s",(int)f->params.items[j].name_len,f->params.items[j].name); }
+            if (f->is_variadic) { fprintf(out, "%s...", f->params.count ? ", " : ""); }
             fprintf(out, ");\n");
         }
     }

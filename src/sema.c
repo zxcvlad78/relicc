@@ -94,6 +94,8 @@ static Type resolve_type(Ctx *c, TypeRef ref) {
     if (name_is2(ref.name,ref.name_len,"void")) return type_void();
     if (name_is2(ref.name,ref.name_len,"bool")) return type_bool();
     if (name_is2(ref.name,ref.name_len,"char")) return type_char();
+    if (name_is2(ref.name,ref.name_len,"f32")) return type_f32();
+    if (name_is2(ref.name,ref.name_len,"f64")) return type_f64();
     if (name_is2(ref.name,ref.name_len,"i8")) return type_int_signed(8);
     if (name_is2(ref.name,ref.name_len,"i16")) return type_int_signed(16);
     if (name_is2(ref.name,ref.name_len,"i32")) return type_int_signed(32);
@@ -132,6 +134,7 @@ static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args
             case TY_ISIZE: tn="isize"; break; case TY_USIZE: tn="usize"; break;
             case TY_BOOL: tn="bool"; break; case TY_CHAR: tn="char"; break; case TY_VOID: tn="void"; break;
             case TY_PTR: tn="ptr"; break; case TY_STRUCT: tn="struct"; break; case TY_ENUM: tn="enum"; break;
+            case TY_F32: tn="f32"; break; case TY_F64: tn="f64"; break;
             case TY_PARAM: tn="param"; break; case TY_UNKNOWN: tn="unknown"; break;
         }
         size_t l = strlen(tn);
@@ -261,11 +264,17 @@ static Type check_call(Ctx *c, Expr *e) {
     }
 
     // check args
-    if (e->as.call.args.count != decl->params.count) {
+    if (decl->is_variadic) {
+        if (e->as.call.args.count < decl->params.count) {
+            diag_error(c->diag, e->loc, "variadic function '%.*s' expects at least %zu arguments, got %zu",
+                (int)name_len, name, decl->params.count, e->as.call.args.count);
+        }
+    } else if (e->as.call.args.count != decl->params.count) {
         diag_error(c->diag, e->loc, "function '%.*s' expects %zu arguments, got %zu",
             (int)name_len, name, decl->params.count, e->as.call.args.count);
     }
-    size_t n = e->as.call.args.count < decl->params.count ? e->as.call.args.count : decl->params.count;
+    size_t fixed_n = decl->params.count;
+    size_t n = e->as.call.args.count < fixed_n ? e->as.call.args.count : fixed_n;
     // build temp ctx for param type resolution
     Ctx tmp = *c;
     tmp.cur_func = decl;
@@ -279,6 +288,10 @@ static Type check_call(Ctx *c, Expr *e) {
             diag_error(c->diag, e->as.call.args.items[i]->loc, "argument %zu type mismatch: expected %s, got %s",
                 i + 1, type_name(pt, pb, sizeof(pb)), type_name(at, ab, sizeof(ab)));
         }
+    }
+    /* variadic extra args: type-check expressions but do not enforce target type */
+    for (size_t i = fixed_n; i < e->as.call.args.count; i++) {
+        (void)check_expr(c, e->as.call.args.items[i]);
     }
     for (size_t i = n; i < e->as.call.args.count; i++) check_expr(c, e->as.call.args.items[i]);
 
@@ -304,6 +317,7 @@ static Type check_call(Ctx *c, Expr *e) {
 static Type check_expr(Ctx *c, Expr *e) {
     switch (e->kind) {
         case EXPR_INT: return type_i32();
+        case EXPR_FLOAT: return type_f64();
         case EXPR_BOOL: return type_bool();
         case EXPR_IDENT: {
             VarSym *v = scope_find(c->scope, e->as.ident.name, e->as.ident.len);
@@ -321,7 +335,7 @@ static Type check_expr(Ctx *c, Expr *e) {
                 return type_bool();
             }
             if (e->as.unary.op.kind == TOK_MINUS) {
-                if (!type_is_int(rt)) diag_error(c->diag, e->loc, "unary '-' expects integer");
+                if (!type_is_numeric(rt)) diag_error(c->diag, e->loc, "unary '-' expects numeric type");
                 return rt;
             }
             return rt;
@@ -331,13 +345,18 @@ static Type check_expr(Ctx *c, Expr *e) {
             Type rt = check_expr(c, e->as.binary.right);
             TokenKind op = e->as.binary.op.kind;
             if (op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == TOK_SLASH || op == TOK_PERCENT) {
+                if (type_is_float(lt) && type_is_float(rt) && type_eq(lt, rt)) {
+                    if (op == TOK_PERCENT) diag_error(c->diag, e->loc, "modulo is not supported for floats");
+                    return lt;
+                }
                 if (!type_is_int(lt) || !type_is_int(rt) || !type_eq(lt, rt))
-                    diag_error(c->diag, e->loc, "arithmetic operands must be same integer types");
+                    diag_error(c->diag, e->loc, "arithmetic operands must be same numeric types");
                 return lt;
             }
             if (op == TOK_LT || op == TOK_GT || op == TOK_LE || op == TOK_GE) {
+                if (type_is_float(lt) && type_is_float(rt) && type_eq(lt, rt)) return type_bool();
                 if (!type_is_int(lt) || !type_is_int(rt) || !type_eq(lt, rt))
-                    diag_error(c->diag, e->loc, "comparison operands must be same integer types");
+                    diag_error(c->diag, e->loc, "comparison operands must be same numeric types");
                 return type_bool();
             }
             if (op == TOK_EQ || op == TOK_NE) {
@@ -366,6 +385,7 @@ static Type check_expr(Ctx *c, Expr *e) {
                 Type vt = check_expr(c, e->as.assign.value);
                 if (!type_eq(v->type, vt) && !(v->type.kind==TY_I64 && vt.kind==TY_I64)) {
                     char eb[64], vb[64];
+                    fprintf(stderr, "DBG kinds %d %d names %.*s %.*s\\n", (int)v->type.kind, (int)vt.kind, (int)v->type.name_len, v->type.name, (int)vt.name_len, vt.name);
                     diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
                         type_name(v->type, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
                 }

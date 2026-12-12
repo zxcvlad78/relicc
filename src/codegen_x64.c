@@ -42,6 +42,24 @@ static void emit_asm_string(FILE *out, const char *s) {
     fputc('"', out);
 }
 
+static bool is_float_kind(TypeKind k) { return k == TY_F32 || k == TY_F64; }
+static TypeKind param_kind(IRFunc *f, size_t i) {
+    if (!f->decl || i >= f->decl->params.count) return TY_UNKNOWN;
+    TypeRef tr = f->decl->params.items[i].type;
+    if (tr.is_ptr || !tr.name) return TY_UNKNOWN;
+    if (tr.name_len==3 && memcmp(tr.name,"f32",3)==0) return TY_F32;
+    if (tr.name_len==3 && memcmp(tr.name,"f64",3)==0) return TY_F64;
+    return TY_UNKNOWN;
+}
+static TypeKind ret_kind(IRFunc *f) {
+    if (!f->decl) return TY_UNKNOWN;
+    TypeRef tr = f->decl->ret_type;
+    if (tr.is_ptr || !tr.name) return TY_UNKNOWN;
+    if (tr.name_len==3 && memcmp(tr.name,"f32",3)==0) return TY_F32;
+    if (tr.name_len==3 && memcmp(tr.name,"f64",3)==0) return TY_F64;
+    return TY_UNKNOWN;
+}
+
 static void emit_func(FILE *out, IRFunc *f) {
     fprintf(out, ".globl %s\n", f->name);
     fprintf(out, ".type %s, @function\n", f->name);
@@ -50,14 +68,31 @@ static void emit_func(FILE *out, IRFunc *f) {
     fprintf(out, "    movq %%rsp, %%rbp\n");
 
     int total_slots = f->local_count + f->temp_count;
-    int frame_slots = total_slots + 6; /* reserve slots for arg regs */
+    /* reserve slots: GPR arg regs (6) + XMM arg regs (8) */
+    int gpr_base = total_slots;
+    int xmm_base = total_slots + 6;
+    int frame_slots = total_slots + 14;
     int frame = frame_slots * 8;
     // align to 16
     if (frame % 16 != 0) frame += 16 - (frame % 16);
     if (frame > 0) fprintf(out, "    subq $%d, %%rsp\n", frame);
-    /* save arg regs to reserved slots so PARAM can read them after rcx/r8/r9 are clobbered */
+    /* save arg regs */
     for (int i = 0; i < 6; i++) {
-        emit_store_slot(out, arg_regs[i], total_slots + i);
+        emit_store_slot(out, arg_regs[i], gpr_base + i);
+    }
+    for (int i = 0; i < 8; i++) {
+        /* store xmmN to slot */
+        fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", i, slot_offset(xmm_base + i, 0));
+    }
+
+    /* precompute param class indices */
+    int param_gp[64]; int param_fp[64]; int gp=0, fp=0;
+    size_t pc = f->decl ? f->decl->params.count : 0;
+    if (pc > 64) pc = 64;
+    for (size_t i=0;i<pc;i++) {
+        TypeKind k = param_kind(f, i);
+        if (is_float_kind(k)) { param_gp[i] = -1; param_fp[i] = fp++; }
+        else { param_gp[i] = gp++; param_fp[i] = -1; }
     }
 
     for (size_t i = 0; i < f->code.count; i++) {
@@ -68,6 +103,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_IMM:
                 fprintf(out, "    movq $%lld, %%rax\n", ins->imm);
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            case IR_OP_FIMM:
+                fprintf(out, "    movabsq $%lld, %%rax\n", ins->imm);
                 emit_store_temp(out, f, "%rax", ins->dst);
                 break;
             case IR_OP_MOV:
@@ -124,6 +163,39 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_store_temp(out, f, "%rax", ins->dst);
                 break;
             }
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV: {
+                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->a), 0));
+                fprintf(out, "    movsd %d(%%rbp), %%xmm1\n", slot_offset(temp_slot(f, ins->b), 0));
+                if (ins->op == IR_OP_FADD) fprintf(out, "    addsd %%xmm1, %%xmm0\n");
+                else if (ins->op == IR_OP_FSUB) fprintf(out, "    subsd %%xmm1, %%xmm0\n");
+                else if (ins->op == IR_OP_FMUL) fprintf(out, "    mulsd %%xmm1, %%xmm0\n");
+                else fprintf(out, "    divsd %%xmm1, %%xmm0\n");
+                fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
+                break;
+            }
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE: {
+                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->a), 0));
+                fprintf(out, "    movsd %d(%%rbp), %%xmm1\n", slot_offset(temp_slot(f, ins->b), 0));
+                fprintf(out, "    ucomisd %%xmm1, %%xmm0\n");
+                const char *set = "sete";
+                switch (ins->op) {
+                    case IR_OP_FEQ: set = "sete"; break;
+                    case IR_OP_FNE: set = "setne"; break;
+                    case IR_OP_FLT: set = "setb"; break;
+                    case IR_OP_FGT: set = "seta"; break;
+                    case IR_OP_FLE: set = "setbe"; break;
+                    case IR_OP_FGE: set = "setae"; break;
+                    default: break;
+                }
+                fprintf(out, "    %s %%al\n", set);
+                fprintf(out, "    movzbq %%al, %%rax\n");
+                /* unordered NaN handling: for NE true on unordered, for EQ false etc. Minimal: accept ucomisd parity behavior */
+                if (ins->op == IR_OP_FNE) {
+                    /* setne sets on not-equal but also on unordered (PF=1) ucomisd sets ZF,PF,CF; setne is fine */
+                }
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            }
             case IR_OP_JMP:
                 fprintf(out, "    jmp %s\n", ins->label);
                 break;
@@ -139,32 +211,73 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_PARAM: {
                 long long idx = ins->imm;
-                int total_slots = f->local_count + f->temp_count;
-                if (idx >= 0 && idx < 6) {
-                    emit_load_slot(out, total_slots + (int)idx, "%rax");
+                if (idx >= 0 && (size_t)idx < pc && param_fp[idx] >= 0) {
+                    int fpidx = param_fp[idx];
+                    if (fpidx < 8) {
+                        fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                        fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
+                    } else {
+                        fprintf(out, "    movq $0, %%rax\n");
+                        emit_store_temp(out, f, "%rax", ins->dst);
+                    }
+                } else if (idx >= 0 && (size_t)idx < pc && param_gp[idx] >= 0) {
+                    int gpidx = param_gp[idx];
+                    if (gpidx < 6) {
+                        emit_load_slot(out, gpr_base + gpidx, "%rax");
+                        emit_store_temp(out, f, "%rax", ins->dst);
+                    } else {
+                        fprintf(out, "    movq $0, %%rax\n");
+                        emit_store_temp(out, f, "%rax", ins->dst);
+                    }
+                } else if (idx >= 0 && idx < 6) {
+                    /* fallback */
+                    emit_load_slot(out, gpr_base + (int)idx, "%rax");
                     emit_store_temp(out, f, "%rax", ins->dst);
                 } else {
-                    // stack args not supported in MVP (more than 6)
                     fprintf(out, "    movq $0, %%rax\n");
                     emit_store_temp(out, f, "%rax", ins->dst);
                 }
                 break;
             }
             case IR_OP_CALL: {
-                // SysV: up to 6 args in registers
                 size_t n = ins->arg_count;
-                // For simplicity, don't support >6
-                for (size_t k = 0; k < n && k < 6; k++) {
-                    emit_load_temp(out, f, ins->args[k], "%rax");
-                    fprintf(out, "    movq %%rax, %s\n", arg_regs[k]);
+                int gp_n = 0, fp_n = 0;
+                /* SysV: pass args by class */
+                for (size_t k = 0; k < n; k++) {
+                    bool isf = ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k]);
+                    if (isf) {
+                        if (fp_n < 8) {
+                            /* load double bits into xmm */
+                            fprintf(out, "    movsd %d(%%rbp), %%xmm%d\n", slot_offset(temp_slot(f, ins->args[k]), 0), fp_n);
+                        }
+                        fp_n++;
+                    } else {
+                        if (gp_n < 6) {
+                            emit_load_temp(out, f, ins->args[k], "%rax");
+                            fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
+                        }
+                        gp_n++;
+                    }
+                }
+                if (ins->is_variadic_call) {
+                    /* SysV ABI: AL = number of vector registers used for varargs */
+                    fprintf(out, "    movl $%d, %%eax\n", fp_n < 8 ? fp_n : 8);
                 }
                 fprintf(out, "    call %s\n", ins->call_name);
-                emit_store_temp(out, f, "%rax", ins->dst);
+                if (is_float_kind(ins->call_ret_kind)) {
+                    fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
+                } else {
+                    emit_store_temp(out, f, "%rax", ins->dst);
+                }
                 break;
             }
             case IR_OP_RET:
                 if (ins->a >= 0) {
-                    emit_load_temp(out, f, ins->a, "%rax");
+                    if (is_float_kind(ret_kind(f))) {
+                        fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->a), 0));
+                    } else {
+                        emit_load_temp(out, f, ins->a, "%rax");
+                    }
                 } else {
                     fprintf(out, "    movq $0, %%rax\n");
                 }

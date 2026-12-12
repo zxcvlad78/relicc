@@ -45,13 +45,13 @@
 - Bind mapping is best-effort for complex C APIs/macros/variadics (unsupported cases are skipped/commented).
 - Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`).
 - Fnptr-return (when return is fnptr and params are normal/non-fnptr, incl. non-void-arg) is auto-lowered via shim returning opaque `void*` (verified cross-target, `-Wall -Werror`).
-- Variadic functions: explicit fixed-arity wrapper spec (`<header>.varargs`) generates Relic extern + C shim (verified cross-target, `-Wall -Werror`). Without spec, variadics are skipped/commented.
-- Complex fnptr-return+fnptr-param combos and macro-heavy/ambiguous signatures may still be skipped or require manual wrappers.
+- Variadic functions: bind emits native `extern "C" ...(... )` decls; direct variadic calls supported (native+C, integer/pointer args, SysV AL=0) and explicit fixed-arity wrapper spec (`<header>.varargs`) also supported (verified cross-target, `-Wall -Werror`).
+- Fnptr-return+fnptr-param combos are auto-lowered via shim (opaque `void*` return/params as needed) (verified cross-target, `-Wall -Werror`). Macro-heavy/ambiguous signatures may still be skipped or require manual wrappers.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
 
 
 ## Prod-ready contract (verified subset)
 - Status: **prod-ready for the verified supported subset** (not claimed for every C ABI/signature/macro).
 - Verification: `make clean && make` and `bash tests/smoke_full.sh` (PASS).
-- Supported/verified: dual backend (native x86_64 Linux + C), C-like syntax/FFI, structs/enums/match/generics/modules/imports, aggregate workflows (incl. nested structs) on covered cases, bind auto-lowering for fnptr-param and narrow void-arg fnptr-return, variadic via explicit `<header>.varargs` fixed-arity shim, stdlib math/core/str.
-- Explicit limits: true native varargs ABI not supported; complex/non-void-arg fnptr-return and macro-heavy/ambiguous C signatures skipped/manual wrapper; native >6 args/params diagnosed (C path available); native aggregate ABI is simplified sret/pointer-based (covered-case proof).
+- Supported/verified: dual backend (native x86_64 Linux + C), C-like syntax/FFI, structs/enums/match/generics/modules/imports, aggregate workflows (incl. nested structs) on covered cases, bind auto-lowering for fnptr-param, fnptr-return (normal params), and fnptr-return+fnptr-param combos, variadic extern/calls (native+C, integer/pointer args, SysV AL=0) plus explicit `<header>.varargs` fixed-arity shim, f32/f64 type/bind + C/native ABI pass-through (params/returns/calls) and SysV float varargs for double-typed args (AL/XMM), stdlib math/core/str.
+- Explicit limits: float support is ABI/pass-through slice (f32/f64 types, bind mapping, C codegen, native SysV XMM arg/return/call pass-through; float varargs verified for double args inferable as float). No float literals/arithmetic in Relic source yet. Macro-heavy/ambiguous C signatures may be skipped/manual wrapper; native >6 args/params diagnosed (C path available); native aggregate ABI is simplified sret/pointer-based (covered-case proof).

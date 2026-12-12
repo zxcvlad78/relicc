@@ -12,6 +12,7 @@ typedef enum {
     TY_U8, TY_U16, TY_U32, TY_U64,
     TY_ISIZE, TY_USIZE,
     TY_CHAR,
+    TY_F32, TY_F64,
     TY_PTR,
     TY_STRUCT,
     TY_ENUM,
@@ -32,6 +33,8 @@ Type type_bool(void);
 Type type_i32(void);
 Type type_i64(void);
 Type type_char(void);
+Type type_f32(void);
+Type type_f64(void);
 Type type_int_signed(int bits);
 Type type_int_unsigned(int bits);
 Type type_ptr(Type *inner, bool mut);
@@ -43,6 +46,7 @@ Type type_unknown(void);
 bool type_eq(Type a, Type b);
 bool type_is_int(Type t);
 bool type_is_numeric(Type t);
+bool type_is_float(Type t);
 bool type_is_ptr(Type t);
 const char *type_name(Type t, char *buf, size_t buf_sz);
 Type type_from_ref(TypeRef ref, const GenericParamList *gparams, Arena *arena);

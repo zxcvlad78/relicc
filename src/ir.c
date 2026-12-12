@@ -264,6 +264,36 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
     ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
     ins.args = args;
     ins.arg_count = n+1;
+    {
+        FuncDecl *fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        if (fd && fd->is_variadic) ins.is_variadic_call = true;
+        if (fd) {
+            if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
+            else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
+        }
+        ins.arg_type_kinds = (TypeKind*)arena_alloc(c->arena, (n+1) * sizeof(TypeKind), sizeof(void*));
+        ins.arg_type_kinds[0] = TY_PTR; /* sret */
+        for (size_t i=0;i<n;i++) {
+            TypeKind k = TY_UNKNOWN;
+            if (fd && i < fd->params.count) {
+                TypeRef tr = fd->params.items[i].type;
+                if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
+                else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
+            } else {
+                Expr *a = e->as.call.args.items[i];
+                if (a && a->kind == EXPR_CALL && a->as.call.callee && a->as.call.callee->kind == EXPR_IDENT) {
+                    FuncDecl *fd2 = find_func(c->prog, a->as.call.callee->as.ident.name, a->as.call.callee->as.ident.len);
+                    if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
+                    else if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f64",3)==0) k = TY_F64;
+                } else if (a && a->kind == EXPR_IDENT) {
+                    Local *lc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k = TY_F32;
+                    else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k = TY_F64;
+                }
+            }
+            ins.arg_type_kinds[i+1] = k;
+        }
+    }
     emit(c, ins);
 }
 
@@ -383,6 +413,38 @@ static int gen_call(IRCtx *c, Expr *e) {
     ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
     ins.args = args;
     ins.arg_count = n;
+    {
+        FuncDecl *fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        if (fd && fd->is_variadic) ins.is_variadic_call = true;
+        if (fd) {
+            if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
+            else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
+        }
+        if (n > 0) {
+            ins.arg_type_kinds = (TypeKind*)arena_alloc(c->arena, n * sizeof(TypeKind), sizeof(void*));
+            for (size_t i=0;i<n;i++) {
+                TypeKind k = TY_UNKNOWN;
+                if (fd && i < fd->params.count) {
+                    TypeRef tr = fd->params.items[i].type;
+                    if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
+                    else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
+                } else {
+                    Expr *a = e->as.call.args.items[i];
+                    if (a && a->kind == EXPR_FLOAT) { k = TY_F64; }
+                    else if (a && a->kind == EXPR_CALL && a->as.call.callee && a->as.call.callee->kind == EXPR_IDENT) {
+                        FuncDecl *fd2 = find_func(c->prog, a->as.call.callee->as.ident.name, a->as.call.callee->as.ident.len);
+                        if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
+                        else if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f64",3)==0) k = TY_F64;
+                    } else if (a && a->kind == EXPR_IDENT) {
+                        Local *lc = find_local(c, a->as.ident.name, a->as.ident.len);
+                        if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k = TY_F32;
+                        else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k = TY_F64;
+                    } else if (expr_is_float(c, a)) { k = TY_F64; }
+                }
+                ins.arg_type_kinds[i] = k;
+            }
+        }
+    }
     emit(c, ins);
     return dst;
 }
@@ -662,11 +724,44 @@ static int add_string(IRGen *g, const char *data, size_t len) {
     return (int)sl->count++;
 }
 
+static bool expr_is_float(IRCtx *c, Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EXPR_FLOAT: return true;
+        case EXPR_IDENT: {
+            Local *loc = find_local(c, e->as.ident.name, e->as.ident.len);
+            if (loc && loc->type_name_len==3 && memcmp(loc->type_name,"f32",3)==0) return true;
+            if (loc && loc->type_name_len==3 && memcmp(loc->type_name,"f64",3)==0) return true;
+            return false;
+        }
+        case EXPR_GROUP: return expr_is_float(c, e->as.group);
+        case EXPR_UNARY: return expr_is_float(c, e->as.unary.right);
+        case EXPR_BINARY: return expr_is_float(c, e->as.binary.left) || expr_is_float(c, e->as.binary.right);
+        case EXPR_CALL:
+            if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT) {
+                FuncDecl *fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+                if (fd && !fd->ret_type.is_ptr && fd->ret_type.name_len==3 && (memcmp(fd->ret_type.name,"f32",3)==0 || memcmp(fd->ret_type.name,"f64",3)==0)) return true;
+            }
+            return false;
+        case EXPR_CAST:
+            return (!e->as.cast.type.is_ptr && e->as.cast.type.name_len==3 && (memcmp(e->as.cast.type.name,"f32",3)==0 || memcmp(e->as.cast.type.name,"f64",3)==0));
+        default: return false;
+    }
+}
+
 static int gen_expr(IRCtx *c, Expr *e) {
     switch (e->kind) {
         case EXPR_INT: {
             int t = new_temp(c);
             IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=e->as.int_lit;
+            emit(c, ins); return t;
+        }
+        case EXPR_FLOAT: {
+            int t = new_temp(c);
+            IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_FIMM; ins.dst=t;
+            /* store f64 bits in imm */
+            union { double d; long long i; } u; u.i = 0; u.d = e->as.float_lit;
+            ins.imm = u.i;
             emit(c, ins); return t;
         }
         case EXPR_BOOL: {
@@ -685,6 +780,13 @@ static int gen_expr(IRCtx *c, Expr *e) {
         case EXPR_GROUP:
             return gen_expr(c, e->as.group);
         case EXPR_UNARY: {
+            if (e->as.unary.op.kind == TOK_MINUS && expr_is_float(c, e->as.unary.right)) {
+                int r = gen_expr(c, e->as.unary.right);
+                int z = new_temp(c);
+                IRInst zi; memset(&zi,0,sizeof(zi)); zi.op=IR_OP_FIMM; zi.dst=z; zi.imm=0; emit(c,zi);
+                int t = new_temp(c);
+                IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_FSUB; ins.dst=t; ins.a=z; ins.b=r; emit(c,ins); return t;
+            }
             int r = gen_expr(c, e->as.unary.right);
             int t = new_temp(c);
             IRInst ins; memset(&ins,0,sizeof(ins));
@@ -725,6 +827,26 @@ static int gen_expr(IRCtx *c, Expr *e) {
                 IRInst one; memset(&one,0,sizeof(one)); one.op=IR_OP_IMM; one.dst=res; one.imm=1; emit(c,one);
                 IRInst labe; memset(&labe,0,sizeof(labe)); labe.op=IR_OP_LABEL; labe.label=endL; emit(c,labe);
                 return res;
+            }
+            if (expr_is_float(c, e->as.binary.left) || expr_is_float(c, e->as.binary.right)) {
+                int l = gen_expr(c, e->as.binary.left);
+                int r = gen_expr(c, e->as.binary.right);
+                int t = new_temp(c);
+                IRInst ins; memset(&ins,0,sizeof(ins)); ins.dst=t; ins.a=l; ins.b=r;
+                switch (op) {
+                    case TOK_PLUS: ins.op=IR_OP_FADD; break;
+                    case TOK_MINUS: ins.op=IR_OP_FSUB; break;
+                    case TOK_STAR: ins.op=IR_OP_FMUL; break;
+                    case TOK_SLASH: ins.op=IR_OP_FDIV; break;
+                    case TOK_EQ: ins.op=IR_OP_FEQ; break;
+                    case TOK_NE: ins.op=IR_OP_FNE; break;
+                    case TOK_LT: ins.op=IR_OP_FLT; break;
+                    case TOK_GT: ins.op=IR_OP_FGT; break;
+                    case TOK_LE: ins.op=IR_OP_FLE; break;
+                    case TOK_GE: ins.op=IR_OP_FGE; break;
+                    default: ins.op=IR_OP_FADD; break;
+                }
+                emit(c, ins); return t;
             }
             int l = gen_expr(c, e->as.binary.left);
             int r = gen_expr(c, e->as.binary.right);

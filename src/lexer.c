@@ -181,6 +181,25 @@ Token lexer_next(Lexer *l) {
 
     if (isdigit((unsigned char)c)) {
         while (isdigit((unsigned char)peek(l))) advance(l);
+        /* float literal: digits '.' digits */
+        if (peek(l) == '.' && isdigit((unsigned char)peek2(l))) {
+            advance(l); /* consume '.' */
+            while (isdigit((unsigned char)peek(l))) advance(l);
+            size_t len = (size_t)((l->src + l->pos) - start);
+            Token t = make_token(l, TOK_FLOAT, start, len, line, col);
+            /* parse simple decimal float */
+            double v = 0.0;
+            size_t i = 0;
+            while (i < len && start[i] >= '0' && start[i] <= '9') { v = v * 10.0 + (start[i]-'0'); i++; }
+            if (i < len && start[i] == '.') {
+                i++;
+                double base = 0.1;
+                while (i < len && start[i] >= '0' && start[i] <= '9') { v += (start[i]-'0') * base; base *= 0.1; i++; }
+            }
+            t.float_value = v;
+            t.int_value = 0;
+            return t;
+        }
         size_t len = (size_t)((l->src + l->pos) - start);
         Token t = make_token(l, TOK_INT, start, len, line, col);
         long long v = 0;
@@ -201,7 +220,9 @@ Token lexer_next(Lexer *l) {
         case ']': return make_token(l, TOK_RBRACKET, start, 1, line, col);
         case ',': return make_token(l, TOK_COMMA, start, 1, line, col);
         case ';': return make_token(l, TOK_SEMI, start, 1, line, col);
-        case '.': return make_token(l, TOK_DOT, start, 1, line, col);
+        case '.':
+            if (peek(l) == '.' && peek2(l) == '.') { advance(l); advance(l); return make_token(l, TOK_ELLIPSIS, start, 3, line, col); }
+            return make_token(l, TOK_DOT, start, 1, line, col);
         case '+': return make_token(l, TOK_PLUS, start, 1, line, col);
         case '*': return make_token(l, TOK_STAR, start, 1, line, col);
         case '%': return make_token(l, TOK_PERCENT, start, 1, line, col);

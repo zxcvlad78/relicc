@@ -288,6 +288,7 @@ static Expr *parse_match(Parser *p) {
 
 static Expr *parse_primary(Parser *p) {
     if (match_p(p, TOK_INT)) { Expr *e=ast_new_expr(p->arena, EXPR_INT, p->prev.loc); e->as.int_lit=p->prev.int_value; return e; }
+    if (match_p(p, TOK_FLOAT)) { Expr *e=ast_new_expr(p->arena, EXPR_FLOAT, p->prev.loc); e->as.float_lit=p->prev.float_value; return e; }
     if (match_p(p, TOK_CHAR)) { Expr *e=ast_new_expr(p->arena, EXPR_CHAR, p->prev.loc); e->as.int_lit=p->prev.int_value; return e; }
     if (match_p(p, TOK_TRUE)) { Expr *e=ast_new_expr(p->arena, EXPR_BOOL, p->prev.loc); e->as.bool_lit=true; return e; }
     if (match_p(p, TOK_FALSE)) { Expr *e=ast_new_expr(p->arena, EXPR_BOOL, p->prev.loc); e->as.bool_lit=false; return e; }
@@ -472,12 +473,21 @@ static FuncDecl *parse_func(Parser *p, bool is_pub, bool is_extern, Token extern
     consume(p, TOK_LPAREN, "expected '(' after function name");
     if (!check(p, TOK_RPAREN)) {
         do {
+            if (match_p(p, TOK_ELLIPSIS)) {
+                fn->is_variadic = true;
+                break;
+            }
             Param param; memset(&param,0,sizeof(param));
             param.type=parse_type(p);
             // allow unnamed params for extern decls? require name for now
             Token pn = consume(p, TOK_IDENT, "expected parameter name");
             param.name=pn.start; param.name_len=pn.len; param.loc=pn.loc; paramlist_push(p->arena,&fn->params,param);
-        } while (match_p(p, TOK_COMMA));
+            if (match_p(p, TOK_COMMA)) {
+                if (check(p, TOK_ELLIPSIS)) { /* handled next iteration */ }
+                continue;
+            }
+            break;
+        } while (true);
     }
     consume(p, TOK_RPAREN, "expected ')' after parameters");
     if (is_extern) {

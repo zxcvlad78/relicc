@@ -264,7 +264,7 @@ H
 "$BIN" bind build/bind_api.h -o build/bind_api.rl
 grep -q 'extern "C" i32 add(i32 a0, i32 a1);' build/bind_api.rl
 grep -q 'greet' build/bind_api.rl
-grep -q 'skipped variadic: printf' build/bind_api.rl
+grep -F -q 'extern "C" i32 printf(*char a0, ...);' build/bind_api.rl
 cat > build/use_bind.rl << 'RL'
 import "bind_api.rl";
 
@@ -326,7 +326,7 @@ grep -q 'extern "C" i32 add_i32(i32 a0, i32 a1);' build/broad.rl
 grep -q 'extern "C" u64 id_u64(u64 a0);' build/broad.rl
 grep -q 'cstrlen' build/broad.rl
 grep -q 'cmemcpy' build/broad.rl
-grep -q 'skipped variadic: printf' build/broad.rl
+grep -F -q 'extern "C" i32 printf(*char a0, ...);' build/broad.rl
 grep -F -q 'extern "C" i32 takes_cb__cb(*mut u8 a0);' build/broad.rl
 [ -f build/broad.rl.shim.c ]
 cat > build/use_broad.rl << 'RL'
@@ -355,7 +355,7 @@ cc -no-pie -O2 -o build/use_broad_n build/use_broad.s build/broad_impl.c
 set +e; ./build/use_broad_n; rc=$?; set -e
 [ "$rc" -eq 44 ]
 
-echo "[7e] bind real libc-like header subset (abs/atoi/strlen/memcpy/memset/printf skip, -Werror + native)"
+echo "[7e] bind real libc-like header subset (abs/atoi/strlen/memcpy/memset/printf variadic extern, -Werror + native)"
 cat > build/libc2.h << 'H'
 int abs(int x);
 int atoi(const char *nptr);
@@ -367,7 +367,8 @@ H
 "$BIN" bind build/libc2.h -o build/libc2.rl
 grep -F -q 'extern "C" i32 atoi(*char a0);' build/libc2.rl
 grep -q 'memset' build/libc2.rl
-grep -q 'skipped variadic: printf' build/libc2.rl
+grep -F -q 'printf' build/libc2.rl
+grep -F -q '...' build/libc2.rl
 cat > build/use_libc2.rl << 'RL'
 import "libc2.rl";
 i32 main() {
@@ -385,7 +386,7 @@ set +e; ./build/use_libc2_c; rc=$?; set -e
 set +e; ./build/use_libc2_n; rc=$?; set -e
 [ "$rc" -eq 22 ]
 
-echo "[7f] bind real libc API header (real symbols, fnptr+variadic skip, -Werror + native)"
+echo "[7f] bind real libc API header (real symbols, variadic skip, fnptr combo auto-lowered, -Werror + native)"
 cat > build/real_api.h << 'H'
 int abs(int x);
 int atoi(const char *nptr);
@@ -397,8 +398,8 @@ void (*signal(int sig, void (*func)(int)))(int);
 H
 "$BIN" bind build/real_api.h -o build/real_api.rl
 grep -F -q 'extern "C" i32 getpid();' build/real_api.rl
-grep -q 'skipped variadic: printf' build/real_api.rl
-grep -q 'skipped function-pointer signature: signal' build/real_api.rl
+grep -F -q 'extern "C" i32 printf(*char a0, ...);' build/real_api.rl
+grep -F -q 'extern "C" *mut u8 signal__cb(i32 a0, *mut u8 a1);' build/real_api.rl
 cat > build/use_real_api.rl << 'RL'
 import "real_api.rl";
 i32 main() {
@@ -414,12 +415,13 @@ set +e; ./build/use_real_api_c; rc=$?; set -e
 set +e; ./build/use_real_api_n; rc=$?; set -e
 [ "$rc" -eq 10 ]
 
-echo "[7g] bind edge constructs (variadic/fnptr-return skip + fnptr-param auto-lowered) (-Werror + cross-target)"
+echo "[7g] bind edge constructs (variadic extern + fnptr-param/return-combo auto-lowered) (-Werror + cross-target)"
 cat > build/edge_api.h << 'H'
 /* normal */
 int add2(int a, int b);
 /* unsupported edge constructs */
 int printf_like(const char *fmt, ...);
+/* fnptr-return + fnptr-param combo (auto-lowered by bind shim) */
 void (*signal_like(int sig, void (*func)(int)))(int);
 /* fnptr-param (auto-lowered by bind shim) */
 int apply_cb(int (*cb)(int), int v);
@@ -428,8 +430,9 @@ int wrap_apply_abs(int v);
 int wrap_format_answer(void);
 H
 "$BIN" bind build/edge_api.h -o build/edge_api.rl
-grep -q 'skipped variadic: printf_like' build/edge_api.rl
-grep -q 'skipped function-pointer signature: signal_like' build/edge_api.rl
+grep -F -q 'printf_like' build/edge_api.rl
+grep -F -q '...' build/edge_api.rl
+grep -F -q 'extern "C" *mut u8 signal_like__cb(i32 a0, *mut u8 a1);' build/edge_api.rl
 grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/edge_api.rl
 grep -F -q 'extern "C" i32 wrap_apply_abs(i32 a0);' build/edge_api.rl
 [ -f build/edge_api.rl.shim.c ]
@@ -567,7 +570,7 @@ sumv|sumv2_i32|i32|i32 a0, i32 a1, i32 a2|int a0, int a1, int a2|a0, a1, a2
 S
 "$BIN" bind build/var_api.h -o build/var_api.rl
 grep -F -q 'extern "C" i32 sumv2_i32(i32 a0, i32 a1, i32 a2);' build/var_api.rl
-grep -q 'skipped variadic: sumv' build/var_api.rl
+grep -F -q 'extern "C" i32 sumv(i32 a0, ...);' build/var_api.rl
 [ -f build/var_api.rl.shim.c ]
 grep -q 'sumv2_i32' build/var_api.rl.shim.c
 cat > build/var_impl.c << 'C'
@@ -597,6 +600,96 @@ cc -no-pie -O2 -o build/use_var_n build/use_var.s build/var_impl.c build/var_api
 set +e; ./build/use_var_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[7m] native variadic extern call (integer/pointer args, SysV, cross-target)"
+cat > build/use_var_direct.rl << 'RL'
+extern "C" i32 sumv(i32 count, ...);
+i32 main() {
+    sumv(3, 10, 20, 12)
+}
+RL
+"$BIN" emit-c build/use_var_direct.rl -o build/use_var_direct.c
+cc -Wall -Werror -O2 -o build/use_var_direct_c build/use_var_direct.c build/var_impl.c
+set +e; ./build/use_var_direct_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_var_direct.rl -o build/use_var_direct.s
+cc -no-pie -O2 -o build/use_var_direct_n build/use_var_direct.s build/var_impl.c
+set +e; ./build/use_var_direct_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# mixed pointer+integer varargs
+cat > build/var_mix_impl.c << 'C'
+#include <stdarg.h>
+#include <string.h>
+int sum_mix(int count, ...) {
+    va_list ap; va_start(ap, count);
+    int s = 0;
+    for (int i=0;i<count;i++) {
+        if (i == 0) { const char *p = va_arg(ap, const char*); s += (int)strlen(p); }
+        else { s += va_arg(ap, int); }
+    }
+    va_end(ap); return s;
+}
+C
+cat > build/use_var_mix.rl << 'RL'
+extern "C" i32 sum_mix(i32 count, ...);
+i32 main() {
+    sum_mix(3, "hello", 20, 17)
+}
+RL
+"$BIN" emit-c build/use_var_mix.rl -o build/use_var_mix.c
+cc -Wall -Werror -O2 -o build/use_var_mix_c build/use_var_mix.c build/var_mix_impl.c
+set +e; ./build/use_var_mix_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_var_mix.rl -o build/use_var_mix.s
+cc -no-pie -O2 -o build/use_var_mix_n build/use_var_mix.s build/var_mix_impl.c
+set +e; ./build/use_var_mix_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7l] bind fnptr-return+fnptr-param combo auto-lowering (shim, -Werror + cross-target)"
+cat > build/combo_api.h << 'H'
+void (*signal_like(int sig, void (*func)(int)))(int);
+int apply_cb(int (*cb)(int), int v);
+void *get_handler42(void);
+void *get_add1(void);
+H
+"$BIN" bind build/combo_api.h -o build/combo_api.rl
+grep -F -q 'extern "C" *mut u8 signal_like__cb(i32 a0, *mut u8 a1);' build/combo_api.rl
+grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/combo_api.rl
+[ -f build/combo_api.rl.shim.c ]
+grep -q 'signal_like__cb' build/combo_api.rl.shim.c
+cat > build/combo_impl.c << 'C'
+static void (*stored)(int) = 0;
+static void handler42(int x) { (void)x; }
+void (*signal_like(int sig, void (*func)(int)))(int) {
+    (void)sig;
+    void (*prev)(int) = stored;
+    stored = func;
+    return prev;
+}
+int apply_cb(int (*cb)(int), int v) { return cb(v); }
+static int add1(int x) { return x + 1; }
+void *get_add1(void) { return (void*)add1; }
+void *get_handler42(void) { return (void*)handler42; }
+C
+cat > build/use_combo.rl << 'RL'
+import "combo_api.rl";
+i32 main() {
+    mut *mut u8 h = get_handler42();
+    mut *mut u8 prev = signal_like__cb(1, h);
+    mut *mut u8 cb = get_add1();
+    mut i32 r = apply_cb__cb(cb, 41);
+    if ((prev as i64) == (0 as i64)) { return r; }
+    r
+}
+RL
+"$BIN" emit-c build/use_combo.rl -o build/use_combo.c
+cc -Wall -Werror -O2 -o build/use_combo_c build/use_combo.c build/combo_impl.c build/combo_api.rl.shim.c
+set +e; ./build/use_combo_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_combo.rl -o build/use_combo.s
+cc -no-pie -O2 -o build/use_combo_n build/use_combo.s build/combo_impl.c build/combo_api.rl.shim.c
+set +e; ./build/use_combo_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
@@ -617,5 +710,68 @@ set +e; ./build/stdstr_c; rc=$?; set -e
 "$BIN" build examples/std_str.rl -o build/stdstr_n
 set +e; ./build/stdstr_n; rc=$?; set -e
 [ "$rc" -eq 5 ]
+
+echo "[9] float types slice (C backend + native ABI pass-through)"
+cat > build/fp_api.h << 'H'
+double add_d(double a, double b);
+float add_f(float a, float b);
+int fp_ok(void);
+H
+"$BIN" bind build/fp_api.h -o build/fp_api.rl
+grep -F -q 'extern "C" f64 add_d(f64 a0, f64 a1);' build/fp_api.rl
+grep -F -q 'extern "C" f32 add_f(f32 a0, f32 a1);' build/fp_api.rl
+cat > build/fp_impl.c << 'C'
+double add_d(double a, double b) { return a + b; }
+float add_f(float a, float b) { return a + b; }
+int fp_ok(void) {
+    double d = add_d(20.0, 22.0);
+    float f = add_f(1.0f, 2.0f);
+    return (d > 41.9 && d < 42.1 && f > 2.9f && f < 3.1f) ? 42 : 0;
+}
+C
+cat > build/use_fp.rl << 'RL'
+import "fp_api.rl";
+i32 main() { fp_ok() }
+RL
+"$BIN" emit-c build/use_fp.rl -o build/use_fp.c
+cc -Wall -Werror -O2 -o build/use_fp_c build/use_fp.c build/fp_impl.c
+set +e; ./build/use_fp_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_fp.rl -o build/use_fp.s
+cc -no-pie -O2 -o build/use_fp_n build/use_fp.s build/fp_impl.c
+set +e; ./build/use_fp_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[9b] float varargs (SysV XMM/AL, cross-target)"
+cat > build/vf_impl.c << 'C'
+#include <stdarg.h>
+double sumd(int count, ...) {
+    va_list ap; va_start(ap, count);
+    double s = 0.0;
+    for (int i=0;i<count;i++) s += va_arg(ap, double);
+    va_end(ap); return s;
+}
+double d20(void){ return 20.0; }
+double d22(void){ return 22.0; }
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+cat > build/use_vf.rl << 'RL'
+extern "C" f64 sumd(i32 count, ...);
+extern "C" f64 d20();
+extern "C" f64 d22();
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut f64 v = sumd(2, d20(), d22());
+    d_ok(v)
+}
+RL
+"$BIN" emit-c build/use_vf.rl -o build/use_vf.c
+cc -Wall -Werror -O2 -o build/use_vf_c build/use_vf.c build/vf_impl.c
+set +e; ./build/use_vf_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_vf.rl -o build/use_vf.s
+cc -no-pie -O2 -o build/use_vf_n build/use_vf.s build/vf_impl.c
+set +e; ./build/use_vf_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 
 echo "ALL FULL TESTS PASSED"

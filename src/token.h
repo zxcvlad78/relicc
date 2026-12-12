@@ -8,6 +8,7 @@ typedef enum {
     TOK_EOF = 0,
     TOK_IDENT,
     TOK_INT,
+    TOK_FLOAT,
     TOK_STRING,
     TOK_CHAR,
     // keywords
@@ -49,6 +50,7 @@ typedef enum {
     TOK_ARROW,
     TOK_FATARROW,
     TOK_DOT,
+    TOK_ELLIPSIS,
     TOK_AMP,
     TOK_PLUS,
     TOK_MINUS,
@@ -73,6 +75,7 @@ typedef struct {
     size_t len;
     SrcLoc loc;
     long long int_value; // for TOK_INT / TOK_CHAR
+    double float_value;  // for TOK_FLOAT
 } Token;
 
 const char *token_kind_name(TokenKind k);

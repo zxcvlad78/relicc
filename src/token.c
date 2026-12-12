@@ -52,6 +52,7 @@ const char *token_kind_name(TokenKind k) {
         case TOK_ARROW: return "->";
         case TOK_FATARROW: return "=>";
         case TOK_DOT: return ".";
+        case TOK_ELLIPSIS: return "...";
         case TOK_AMP: return "&";
         case TOK_PLUS: return "+";
         case TOK_MINUS: return "-";

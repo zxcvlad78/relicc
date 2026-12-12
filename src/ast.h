@@ -17,6 +17,7 @@ typedef struct TypeRef {
 
 typedef enum {
     EXPR_INT,
+    EXPR_FLOAT,
     EXPR_BOOL,
     EXPR_CHAR,
     EXPR_STRING,
@@ -113,6 +114,7 @@ struct Expr {
     SrcLoc loc;
     union {
         long long int_lit;
+        double float_lit;
         bool bool_lit;
         struct { const char *name; size_t len; } ident;
         struct { const char *value; size_t len; } str;
@@ -188,6 +190,7 @@ struct FuncDecl {
     SrcLoc loc;
     bool is_pub;
     bool is_extern;
+    bool is_variadic;
     const char *extern_abi; size_t extern_abi_len;
     TypeRef ret_type;
     const char *name;

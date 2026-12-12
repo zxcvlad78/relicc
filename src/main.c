@@ -316,6 +316,8 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     if (strcmp(c, "unsigned short") == 0) { snprintf(out,outsz,"u16"); return; }
     if (strcmp(c, "char") == 0 || strcmp(c, "signed char") == 0) { snprintf(out,outsz,"i8"); return; }
     if (strcmp(c, "unsigned char") == 0) { snprintf(out,outsz,"u8"); return; }
+    if (strcmp(c, "float") == 0) { snprintf(out,outsz,"f32"); return; }
+    if (strcmp(c, "double") == 0) { snprintf(out,outsz,"f64"); return; }
     if (strcmp(c, "_Bool") == 0 || strcmp(c, "bool") == 0) { snprintf(out,outsz,"bool"); return; }
     if (strcmp(c, "float") == 0) { snprintf(out,outsz,"f32"); return; }
     if (strcmp(c, "double") == 0) { snprintf(out,outsz,"f64"); return; }
@@ -492,33 +494,51 @@ static int cmd_bind(const char *header, const char *out_path) {
                         cur = cur + 22;
                         continue;
                     }
-                    /* Broader safe lowering: fnptr-return, no fnptr params, normal args parsed from ParmVarDecls */
-                    if (fnptr_count2 == 1 && shim) {
+                    /* Broader safe lowering: fnptr-return, normal and/or fnptr params parsed from ParmVarDecls */
+                    if (fnptr_count2 >= 1 && shim) {
                         BindParam bps[16]; int bpn = bind_extract_params(cur, end, bps, 16);
-                        bool any_fnptr_param = false;
-                        for (int bi=0; bi<bpn; bi++) if (strstr(bps[bi].type, "(*")) any_fnptr_param = true;
-                        if (!any_fnptr_param) {
-                            char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
-                            char argsbuf2[1024]={0}; char shim_decl2[1024]={0}; char shim_call2[1024]={0};
-                            bool okp = true;
-                            for (int bi=0; bi<bpn && okp; bi++) {
-                                char mapped[64]; map_c_type(bps[bi].type, mapped, sizeof(mapped));
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
+                        char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
+                        bool okp = true;
+                        for (int bi=0; bi<bpn && okp; bi++) {
+                            char mapped[64]; map_c_type(bps[bi].type, mapped, sizeof(mapped));
+                            bool param_fnptr = (strstr(bps[bi].type, "(*") != NULL);
+                            if (param_fnptr) {
+                                /* opaque callback in Relic, void* in shim decl, cast in call */
+                                snprintf(mapped, sizeof(mapped), "*mut u8");
+                                char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%svoid* a%d", shim_decl2[0]?", ":"", bi);
+                                strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                                /* build cast by stripping param name from fnptr type */
+                                char castbuf[300]; strncpy(castbuf, bps[bi].type, sizeof(castbuf)-1); castbuf[sizeof(castbuf)-1]=0;
+                                char *starparen = strstr(castbuf, "(*");
+                                if (starparen) {
+                                    char *pname = starparen + 2;
+                                    while (*pname==' ') pname++;
+                                    if (*pname && *pname != ')') {
+                                        char *endname = pname;
+                                        while (*endname && *endname != ')' && *endname != '(' && *endname!=' ' && *endname!='\t') endname++;
+                                        memmove(pname, endname, strlen(endname)+1);
+                                    }
+                                }
+                                char cpiece[320]; snprintf(cpiece,sizeof(cpiece), "%s((%s)a%d)", shim_call2[0]?", ":"", castbuf, bi);
+                                strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                            } else {
                                 if (!mapped[0] || strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
-                                char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
-                                strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bps[bi].type, bi);
                                 strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
                                 char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", bi);
                                 strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
                             }
-                            if (okp) {
-                                fprintf(out, "extern \"C\" *mut u8 %s(%s);\n", wname, argsbuf2);
-                                fprintf(shim, "void* %s(%s) { return (void*)%s(%s); }\n\n", wname, shim_decl2[0]?shim_decl2:"void", name, shim_call2);
-                                shim_used = true;
-                                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
-                                cur = cur + 22;
-                                continue;
-                            }
+                            char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                            strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                        }
+                        if (okp) {
+                            fprintf(out, "extern \"C\" *mut u8 %s(%s);\n", wname, argsbuf2);
+                            fprintf(shim, "void* %s(%s) { return (void*)%s(%s); }\n\n", wname, shim_decl2[0]?shim_decl2:"void", name, shim_call2);
+                            shim_used = true;
+                            if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                            cur = cur + 22;
+                            continue;
                         }
                     }
                     /* function-pointer return is too complex for auto shim */
@@ -533,11 +553,19 @@ static int cmd_bind(const char *header, const char *out_path) {
                 char shim_call[2048]={0};
                 char shim_decl_params[2048]={0};
                 bool needs_shim = false;
+                bool is_variadic = false;
                 if (ae && ae > paren+1) {
                     char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
                     if (strstr(inner, "...")) {
-                        skip = true; /* variadic not representable in Relic extern syntax yet */
-                    } else if (!(strcmp(inner, "void")==0 || inner[0]==0)) {
+                        is_variadic = true;
+                        /* parse fixed args before ... */
+                        char *dots = strstr(inner, "...");
+                        if (dots) *dots = 0;
+                        /* trim trailing comma/space */
+                        size_t il2 = strlen(inner);
+                        while (il2>0 && (inner[il2-1]==' '||inner[il2-1]==',')) inner[--il2]=0;
+                    }
+                    if (!(strcmp(inner, "void")==0 || inner[0]==0)) {
                         char tmp[1024]; strncpy(tmp, inner, sizeof(tmp)-1); tmp[sizeof(tmp)-1]=0;
                         char *saveptr=NULL; char *tok = strtok_r(tmp, ",", &saveptr);
                         int idx=0;
@@ -601,7 +629,9 @@ static int cmd_bind(const char *header, const char *out_path) {
                     continue;
                 }
                 if (!skip && retbuf[0]) {
-                    if (needs_shim && shim) {
+                    if (is_variadic && !needs_shim) {
+                        fprintf(out, "extern \"C\" %s %s(%s%s...);\n", retbuf, name, argsbuf, argsbuf[0] ? ", " : "");
+                    } else if (needs_shim && shim) {
                         /* emit wrapper */
                         char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
                         fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf);

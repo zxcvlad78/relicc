@@ -9,6 +9,9 @@ Type type_bool(void) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_BOOL; t.name="b
 Type type_i32(void)  { Type t; memset(&t,0,sizeof(t)); t.kind=TY_I32;  t.name="i32";  t.name_len=3; return t; }
 Type type_i64(void)  { Type t; memset(&t,0,sizeof(t)); t.kind=TY_I64;  t.name="i64";  t.name_len=3; return t; }
 Type type_char(void) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_CHAR; t.name="char"; t.name_len=4; return t; }
+
+Type type_f32(void) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_F32; t.name="f32"; t.name_len=3; return t; }
+Type type_f64(void) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_F64; t.name="f64"; t.name_len=3; return t; }
 Type type_unknown(void){ Type t; memset(&t,0,sizeof(t)); t.kind=TY_UNKNOWN; t.name="unknown"; t.name_len=7; return t; }
 
 Type type_int_signed(int bits) {
@@ -32,7 +35,8 @@ bool type_is_int(Type t) {
     return t.kind==TY_I8||t.kind==TY_I16||t.kind==TY_I32||t.kind==TY_I64||
            t.kind==TY_U8||t.kind==TY_U16||t.kind==TY_U32||t.kind==TY_U64||t.kind==TY_ISIZE||t.kind==TY_USIZE||t.kind==TY_CHAR;
 }
-bool type_is_numeric(Type t) { return type_is_int(t); }
+bool type_is_float(Type t) { return t.kind == TY_F32 || t.kind == TY_F64; }
+bool type_is_numeric(Type t) { return type_is_int(t) || type_is_float(t); }
 bool type_is_ptr(Type t) { return t.kind==TY_PTR; }
 
 bool type_eq(Type a, Type b) {
@@ -56,6 +60,8 @@ const char *type_name(Type t, char *buf, size_t buf_sz) {
         case TY_U8: return "u8"; case TY_U16: return "u16"; case TY_U32: return "u32"; case TY_U64: return "u64";
         case TY_ISIZE: return "isize"; case TY_USIZE: return "usize";
         case TY_CHAR: return "char";
+        case TY_F32: return "f32";
+        case TY_F64: return "f64";
         case TY_PTR: {
             if (buf && buf_sz>8 && t.inner) {
                 char inner[64]; const char *in = type_name(*t.inner, inner, sizeof(inner));
@@ -84,6 +90,8 @@ Type type_from_ref(TypeRef ref, const GenericParamList *gparams, Arena *arena) {
     if (name_is(ref.name,ref.name_len,"void")) return type_void();
     if (name_is(ref.name,ref.name_len,"bool")) return type_bool();
     if (name_is(ref.name,ref.name_len,"char")) return type_char();
+    if (name_is(ref.name,ref.name_len,"f32")) return type_f32();
+    if (name_is(ref.name,ref.name_len,"f64")) return type_f64();
     if (name_is(ref.name,ref.name_len,"i8")) return type_int_signed(8);
     if (name_is(ref.name,ref.name_len,"i16")) return type_int_signed(16);
     if (name_is(ref.name,ref.name_len,"i32")) return type_int_signed(32);
