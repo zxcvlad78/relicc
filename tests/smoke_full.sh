@@ -227,6 +227,29 @@ set +e; ./build/agg_nested_stress_n; rc=$?; set -e
 set +e; ./build/agg_nested_stress_c; rc=$?; set -e
 [ "$rc" -eq 23 ]
 
+echo "[6y] multi-aggregate args / 4th-param reg save (native+c)"
+"$BIN" build examples/agg_multiarg.rl -o build/agg_multiarg_n
+set +e; ./build/agg_multiarg_n; rc=$?; set -e
+[ "$rc" -eq 21 ]
+"$BIN" build examples/agg_multiarg.rl -o build/agg_multiarg_c --target c
+set +e; ./build/agg_multiarg_c; rc=$?; set -e
+[ "$rc" -eq 21 ]
+
+echo "[6z] native >6 args diagnostic (C supported)"
+cat > build/manyargs.rl << 'RL'
+i32 add7(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f, i32 g) { a+b+c+d+e+f+g }
+i32 main() { add7(1,2,3,4,5,6,7) }
+RL
+"$BIN" build build/manyargs.rl -o build/manyargs_c --target c
+set +e; ./build/manyargs_c; rc=$?; set -e
+[ "$rc" -eq 28 ]
+set +e
+"$BIN" build build/manyargs.rl -o build/manyargs_n >build/manyargs_n.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "calls with >6 args not supported yet" build/manyargs_n.out || grep -q "functions with >6 params not supported yet" build/manyargs_n.out
+
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
 [ -f build/stdio_bind.rl ]
@@ -470,6 +493,86 @@ cc -no-pie -O2 -o build/use_cb_n build/use_cb.s build/cb_impl.c build/cb_api.rl.
 set +e; ./build/use_cb_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[7i] bind fnptr-return (void-arg) auto-lowering (shim, -Werror + cross-target)"
+cat > build/fret_api.h << 'H'
+int (*get_cb(void))(int);
+int apply_cb(int (*cb)(int), int v);
+H
+"$BIN" bind build/fret_api.h -o build/fret_api.rl
+grep -F -q 'extern "C" *mut u8 get_cb__cb();' build/fret_api.rl
+grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/fret_api.rl
+[ -f build/fret_api.rl.shim.c ]
+grep -F -q 'void* get_cb__cb(void) { return (void*)get_cb(); }' build/fret_api.rl.shim.c
+cat > build/fret_impl.c << 'C'
+static int add1(int x) { return x + 1; }
+int (*get_cb(void))(int) { return add1; }
+int apply_cb(int (*cb)(int), int v) { return cb(v); }
+C
+cat > build/use_fret.rl << 'RL'
+import "fret_api.rl";
+i32 main() {
+    mut *mut u8 cb = get_cb__cb();
+    apply_cb__cb(cb, 41)
+}
+RL
+"$BIN" emit-c build/use_fret.rl -o build/use_fret.c
+cc -Wall -Werror -O2 -o build/use_fret_c build/use_fret.c build/fret_impl.c build/fret_api.rl.shim.c
+set +e; ./build/use_fret_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_fret.rl -o build/use_fret.s
+cc -no-pie -O2 -o build/use_fret_n build/use_fret.s build/fret_impl.c build/fret_api.rl.shim.c
+set +e; ./build/use_fret_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7j] bind unsupported complex fnptr-return (non-void-arg) is skipped safely"
+cat > build/fret2.h << 'H'
+int (*get_cb2(int))(int);
+H
+"$BIN" bind build/fret2.h -o build/fret2.rl
+grep -q 'skipped function-pointer signature: get_cb2' build/fret2.rl
+
+echo "[7k] bind variadic fixed-arity wrapper spec (shim, -Werror + cross-target)"
+cat > build/var_api.h << 'H'
+int sumv(int count, ...);
+int add2(int a, int b);
+H
+cat > build/var_api.h.varargs << 'S'
+# c_name|relic_name|relic_ret|relic_args|c_params|c_call_args
+sumv|sumv2_i32|i32|i32 a0, i32 a1, i32 a2|int a0, int a1, int a2|a0, a1, a2
+S
+"$BIN" bind build/var_api.h -o build/var_api.rl
+grep -F -q 'extern "C" i32 sumv2_i32(i32 a0, i32 a1, i32 a2);' build/var_api.rl
+grep -q 'skipped variadic: sumv' build/var_api.rl
+[ -f build/var_api.rl.shim.c ]
+grep -q 'sumv2_i32' build/var_api.rl.shim.c
+cat > build/var_impl.c << 'C'
+#include <stdarg.h>
+int sumv(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    int s = 0;
+    for (int i = 0; i < count; i++) s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+int add2(int a, int b) { return a + b; }
+C
+cat > build/use_var.rl << 'RL'
+import "var_api.rl";
+i32 main() {
+    sumv2_i32(2, 20, 22) + add2(0, 0)
+}
+RL
+"$BIN" emit-c build/use_var.rl -o build/use_var.c
+cc -Wall -Werror -O2 -o build/use_var_c build/use_var.c build/var_impl.c build/var_api.rl.shim.c
+set +e; ./build/use_var_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_var.rl -o build/use_var.s
+cc -no-pie -O2 -o build/use_var_n build/use_var.s build/var_impl.c build/var_api.rl.shim.c
+set +e; ./build/use_var_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
 set +e; ./build/stdtest; rc=$?; set -e
@@ -477,5 +580,17 @@ set +e; ./build/stdtest; rc=$?; set -e
 "$BIN" build examples/std_math.rl -o build/stdtest_n
 set +e; ./build/stdtest_n; rc=$?; set -e
 [ "$rc" -eq 20 ]
+"$BIN" build examples/std_core.rl -o build/stdcore_c --target c
+set +e; ./build/stdcore_c; rc=$?; set -e
+[ "$rc" -eq 19 ]
+"$BIN" build examples/std_core.rl -o build/stdcore_n
+set +e; ./build/stdcore_n; rc=$?; set -e
+[ "$rc" -eq 19 ]
+"$BIN" build examples/std_str.rl -o build/stdstr_c --target c
+set +e; ./build/stdstr_c; rc=$?; set -e
+[ "$rc" -eq 5 ]
+"$BIN" build examples/std_str.rl -o build/stdstr_n
+set +e; ./build/stdstr_n; rc=$?; set -e
+[ "$rc" -eq 5 ]
 
 echo "ALL FULL TESTS PASSED"

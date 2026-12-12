@@ -50,10 +50,15 @@ static void emit_func(FILE *out, IRFunc *f) {
     fprintf(out, "    movq %%rsp, %%rbp\n");
 
     int total_slots = f->local_count + f->temp_count;
-    int frame = total_slots * 8;
+    int frame_slots = total_slots + 6; /* reserve slots for arg regs */
+    int frame = frame_slots * 8;
     // align to 16
     if (frame % 16 != 0) frame += 16 - (frame % 16);
     if (frame > 0) fprintf(out, "    subq $%d, %%rsp\n", frame);
+    /* save arg regs to reserved slots so PARAM can read them after rcx/r8/r9 are clobbered */
+    for (int i = 0; i < 6; i++) {
+        emit_store_slot(out, arg_regs[i], total_slots + i);
+    }
 
     for (size_t i = 0; i < f->code.count; i++) {
         IRInst *ins = &f->code.items[i];
@@ -134,8 +139,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_PARAM: {
                 long long idx = ins->imm;
+                int total_slots = f->local_count + f->temp_count;
                 if (idx >= 0 && idx < 6) {
-                    fprintf(out, "    movq %s, %%rax\n", arg_regs[idx]);
+                    emit_load_slot(out, total_slots + (int)idx, "%rax");
                     emit_store_temp(out, f, "%rax", ins->dst);
                 } else {
                     // stack args not supported in MVP (more than 6)

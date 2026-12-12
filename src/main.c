@@ -196,6 +196,26 @@ static bool cu_load(CompileUnit *cu, const char *path) {
 static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
 static int cmd_emit_ir(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) ir_print(stdout,&cu.irgen.ir); cu_free(&cu); return ok?0:1; }
 
+static bool has_unsupported_native_call_arity(IRProgram *ir, const char *path) {
+    for (size_t i=0;i<ir->funcs.count;i++) {
+        IRFunc *f = &ir->funcs.items[i];
+        size_t param_count = 0;
+        for (size_t j=0;j<f->code.count;j++) {
+            IRInst *ins = &f->code.items[j];
+            if (ins->op == IR_OP_PARAM && ins->imm >= (long long)param_count) param_count = (size_t)ins->imm + 1;
+            if ((ins->op == IR_OP_CALL) && ins->arg_count > 6) {
+                fprintf(stderr, "%s:1:1: error: native backend: calls with >6 args not supported yet; use --target c\n", path);
+                return true;
+            }
+            if (ins->op == IR_OP_PARAM && ins->imm >= 6) {
+                fprintf(stderr, "%s:1:1: error: native backend: functions with >6 params not supported yet; use --target c\n", path);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool is_aggregate_name(Program *prog, const char *name, size_t len) {
     for (size_t i=0;i<prog->structs.count;i++) { StructDecl *sd=prog->structs.items[i]; if (sd->name_len==len && memcmp(sd->name,name,len)==0) return true; }
     for (size_t i=0;i<prog->enums.count;i++) { EnumDecl *ed=prog->enums.items[i]; if (ed->name_len==len && memcmp(ed->name,name,len)==0) return true; }
@@ -257,6 +277,7 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
+            if (has_unsupported_native_call_arity(&cu.irgen.ir, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);
@@ -339,11 +360,56 @@ static int cmd_bind(const char *header, const char *out_path) {
     bool shim_used = false;
     fprintf(out, "// Auto-bound from %s\n", header);
     fprintf(out, "// NOTE: best-effort bindings. Review before production use.\n\n");
-    if (!buf) { if(out_path) fclose(out); return prc==0?0:1; }
 
     /* track emitted names to avoid duplicates */
     char emitted[1024][256];
     size_t emitted_count = 0;
+
+    /* optional varargs fixed-arity wrapper spec: <header>.varargs
+       format per line: c_name|relic_name|relic_ret|relic_args|c_params|c_call_args
+       example: printf_like|printf_like_i32|i32|*char a0, i32 a1|const char* a0, int a1|a0, a1
+    */
+    {
+        char spec_path[4096]; snprintf(spec_path, sizeof(spec_path), "%s.varargs", header);
+        FILE *sf = fopen(spec_path, "r");
+        if (sf && shim) {
+            char line[2048];
+            while (fgets(line, sizeof(line), sf)) {
+                char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+                if (line[0]==0 || line[0]=='#') continue;
+                char *parts[6] = {0};
+                int pc=0; char *pcur=line;
+                parts[pc++] = pcur;
+                for (char *q=line; *q && pc<6; q++) { if (*q=='|') { *q=0; parts[pc++]=q+1; } }
+                if (pc < 6) continue;
+                const char *cname=parts[0], *rname=parts[1], *rret=parts[2], *rargs=parts[3], *cparams=parts[4], *ccall=parts[5];
+                fprintf(out, "extern \"C\" %s %s(%s);\n", rret, rname, rargs);
+                /* determine C return type from relic ret */
+                const char *cret = "int";
+                if (strcmp(rret, "void")==0) cret="void";
+                else if (strcmp(rret, "i64")==0) cret="long long";
+                else if (strcmp(rret, "u64")==0 || strcmp(rret,"usize")==0) cret="unsigned long long";
+                else if (strcmp(rret, "i32")==0) cret="int";
+                else if (strcmp(rret, "u32")==0) cret="unsigned int";
+                else if (strcmp(rret, "i16")==0) cret="short";
+                else if (strcmp(rret, "u16")==0) cret="unsigned short";
+                else if (strcmp(rret, "i8")==0) cret="signed char";
+                else if (strcmp(rret, "u8")==0) cret="unsigned char";
+                else if (strcmp(rret, "bool")==0) cret="int";
+                else if (strcmp(rret, "*mut u8")==0 || strcmp(rret,"*char")==0) cret="void*";
+                else if (strcmp(rret, "f64")==0) cret="double";
+                else if (strcmp(rret, "f32")==0) cret="float";
+                if (strcmp(cret, "void")==0)
+                    fprintf(shim, "void %s(%s) { %s(%s); }\n\n", rname, cparams, cname, ccall);
+                else
+                    fprintf(shim, "%s %s(%s) { return (%s)%s(%s); }\n\n", cret, rname, cparams, cret, cname, ccall);
+                shim_used = true;
+                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", rname); emitted_count++; }
+            }
+            fclose(sf);
+        } else if (sf) { fclose(sf); }
+    }
+    if (!buf) { if(out_path) fclose(out); return prc==0?0:1; }
 
     const char *cur = buf;
     while ((cur = strstr(cur, "\"kind\": \"FunctionDecl\"")) != NULL) {
@@ -374,7 +440,20 @@ static int cmd_bind(const char *header, const char *out_path) {
                 char retc[256]={0}; if (rl>=sizeof(retc)) rl=sizeof(retc)-1; memcpy(retc, qual, rl); retc[rl]=0;
                 const char *first_fnptr = strstr(qual, "(*");
                 bool ret_fnptr = (first_fnptr != NULL && first_fnptr <= paren);
+                /* count fnptr occurrences */
+                int fnptr_count2 = 0; for (const char *fc=qual; (fc=strstr(fc, "(*"))!=NULL; fc+=2) fnptr_count2++;
                 if (has_fnptr && ret_fnptr) {
+                    /* Narrow safe lowering: fnptr-return with void/no args, e.g. int (*(void))(int) */
+                    bool void_args = (strstr(qual, "(*(void))") != NULL) || (strstr(qual, "(*())") != NULL);
+                    if (fnptr_count2 == 1 && void_args && shim) {
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__cb", name);
+                        fprintf(out, "extern \"C\" *mut u8 %s();\n", wname);
+                        fprintf(shim, "void* %s(void) { return (void*)%s(); }\n\n", wname, name);
+                        shim_used = true;
+                        if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+                        cur = cur + 22;
+                        continue;
+                    }
                     /* function-pointer return is too complex for auto shim */
                     fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
                     if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }

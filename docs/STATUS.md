@@ -41,6 +41,17 @@
 ## Known limits / notes
 - Native aggregate ABI is simplified (sret-style lowering for aggregate returns / pointer-based aggregate passing). Verified on covered cases.
 - Nested aggregate struct fields (native + C, covered cases): nested struct literal/init, field access (`b.p.a`), nested-field arg passing (`f(b.p)`), param/return/copy paths verified.
+- Multi-aggregate args / mixed arg+aggregate calls verified (native+C); x64 codegen saves SysV arg regs on entry to avoid clobber (fixed).
 - Bind mapping is best-effort for complex C APIs/macros/variadics (unsupported cases are skipped/commented).
-- Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`). Function-pointer returns/complex callback signatures may still be skipped.
+- Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`).
+- Narrow fnptr-return case (void-arg function returning function pointer) is auto-lowered via shim returning opaque `void*` (verified cross-target, `-Wall -Werror`).
+- Variadic functions: explicit fixed-arity wrapper spec (`<header>.varargs`) generates Relic extern + C shim (verified cross-target, `-Wall -Werror`). Without spec, variadics are skipped/commented.
+- Complex/non-void-arg fnptr-return and macro-heavy/ambiguous signatures may still be skipped or require manual wrappers.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
+
+
+## Prod-ready contract (verified subset)
+- Status: **prod-ready for the verified supported subset** (not claimed for every C ABI/signature/macro).
+- Verification: `make clean && make` and `bash tests/smoke_full.sh` (PASS).
+- Supported/verified: dual backend (native x86_64 Linux + C), C-like syntax/FFI, structs/enums/match/generics/modules/imports, aggregate workflows (incl. nested structs) on covered cases, bind auto-lowering for fnptr-param and narrow void-arg fnptr-return, variadic via explicit `<header>.varargs` fixed-arity shim, stdlib math/core/str.
+- Explicit limits: true native varargs ABI not supported; complex/non-void-arg fnptr-return and macro-heavy/ambiguous C signatures skipped/manual wrapper; native >6 args/params diagnosed (C path available); native aggregate ABI is simplified sret/pointer-based (covered-case proof).
