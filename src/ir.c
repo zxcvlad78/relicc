@@ -123,6 +123,162 @@ static bool is_aggregate_type(Program *prog, TypeRef ref, TypeKind *out_kind, co
     return false;
 }
 
+/* Narrow SysV x86_64 case: struct of exactly 1 or 2 eightbyte scalars (INTEGER/SSE class each). */
+static int is_supported_agg_reg(Program *prog, TypeRef ref, TypeKind kinds[2]) {
+    if (ref.is_ptr || !ref.name) return 0;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 1 && sd->fields.count != 2) return 0;
+        for (size_t j=0;j<sd->fields.count;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr) { kinds[j]=TY_PTR; continue; }
+            if (!tr->name) return 0;
+            if (tr->name_len==3 && memcmp(tr->name,"i64",3)==0) { kinds[j]=TY_I64; continue; }
+            if (tr->name_len==3 && memcmp(tr->name,"u64",3)==0) { kinds[j]=TY_U64; continue; }
+            if (tr->name_len==3 && memcmp(tr->name,"f64",3)==0) { kinds[j]=TY_F64; continue; }
+            return 0;
+        }
+        return (int)sd->fields.count;
+    }
+    return 0;
+}
+static bool is_supported_agg2(Program *prog, TypeRef ref, TypeKind kinds[2]) {
+    return is_supported_agg_reg(prog, ref, kinds) == 2;
+}
+
+/* Narrow: 2x32-bit fields packed into one 8-byte INTEGER eightbyte (SysV x86_64 LE). */
+static bool is_packed_2x32_agg(Program *prog, TypeRef ref, TypeKind kinds[2]) {
+    if (ref.is_ptr || !ref.name) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 2) return false;
+        for (size_t j=0;j<2;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            if (tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { kinds[j]=TY_I32; continue; }
+            if (tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { kinds[j]=TY_U32; continue; }
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Narrow: 2xf32 packed into one 8-byte SSE eightbyte (SysV x86_64 LE). */
+static bool is_packed_2xf32_agg(Program *prog, TypeRef ref) {
+    if (ref.is_ptr || !ref.name) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 2) return false;
+        for (size_t j=0;j<2;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            if (!(tr->name_len==3 && memcmp(tr->name,"f32",3)==0)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* General narrow case: N small integer fields totaling <= 8 bytes (one INTEGER eightbyte, LE).
+ * Supports i8/u8/i16/u16/i32/u32 fields. Returns field count (1..8) or 0.
+ * Safety: requires C-like natural layout with NO padding and total size 8/16/32/64 bits. */
+static int is_packed_int8byte_agg(Program *prog, TypeRef ref, TypeKind kinds[8], int sizes[8]) {
+    if (ref.is_ptr || !ref.name) return 0;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count < 1 || sd->fields.count > 8) return 0;
+        int total = 0;
+        int off = 0;
+        for (size_t j=0;j<sd->fields.count;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return 0;
+            int sz = 0;
+            if (tr->name_len==2 && memcmp(tr->name,"i8",2)==0) { kinds[j]=TY_I8; sz=8; }
+            else if (tr->name_len==2 && memcmp(tr->name,"u8",2)==0) { kinds[j]=TY_U8; sz=8; }
+            else if (tr->name_len==3 && memcmp(tr->name,"i16",3)==0) { kinds[j]=TY_I16; sz=16; }
+            else if (tr->name_len==3 && memcmp(tr->name,"u16",3)==0) { kinds[j]=TY_U16; sz=16; }
+            else if (tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { kinds[j]=TY_I32; sz=32; }
+            else if (tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { kinds[j]=TY_U32; sz=32; }
+            else return 0;
+            int align = sz; /* natural alignment */
+            int pad = (align - (off % align)) % align;
+            if (pad != 0) return 0; /* no silent layout mismatch */
+            sizes[j]=sz;
+            off += sz;
+            total += sz;
+        }
+        if (off != total) return 0;
+        if (!(total == 64 || total == 32 || total == 16 || total == 8)) return 0;
+        return (int)sd->fields.count;
+    }
+    return 0;
+}
+
+/* Narrow: 8x8-bit fields packed into one 8-byte INTEGER eightbyte (SysV x86_64 LE). */
+static bool is_packed_8x8_agg(Program *prog, TypeRef ref, TypeKind kinds[8]) {
+    if (ref.is_ptr || !ref.name) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 8) return false;
+        for (size_t j=0;j<8;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            if (tr->name_len==2 && memcmp(tr->name,"i8",2)==0) { kinds[j]=TY_I8; continue; }
+            if (tr->name_len==2 && memcmp(tr->name,"u8",2)==0) { kinds[j]=TY_U8; continue; }
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Narrow: 4x16-bit fields packed into one 8-byte INTEGER eightbyte (SysV x86_64 LE). */
+static bool is_packed_4x16_agg(Program *prog, TypeRef ref, TypeKind kinds[4]) {
+    if (ref.is_ptr || !ref.name) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 4) return false;
+        for (size_t j=0;j<4;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            if (tr->name_len==3 && memcmp(tr->name,"i16",3)==0) { kinds[j]=TY_I16; continue; }
+            if (tr->name_len==3 && memcmp(tr->name,"u16",3)==0) { kinds[j]=TY_U16; continue; }
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* SysV MEMORY-class aggregate (by value): >=3 eightbyte scalar fields, all 8B.
+ * Returned as slot count (>0) when safe to pass by memory copy; 0 otherwise. */
+static int sysv_memory_agg_slots(Program *prog, TypeRef ref) {
+    if (ref.is_ptr || !ref.name) return 0;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count < 3) return 0;
+        int slots = 0;
+        for (size_t j=0;j<sd->fields.count;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr) { slots++; continue; }
+            if (!tr->name) return 0;
+            bool ok = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
+            if (!ok) return 0;
+            slots++;
+        }
+        return slots;
+    }
+    return 0;
+}
+
 static bool enum_has_payload(EnumDecl *ed) {
     if (!ed) return false;
     for(size_t i=0;i<ed->variants.count;i++) if (ed->variants.items[i].has_payload) return true;
@@ -158,8 +314,444 @@ static int enum_payload_slots(IRCtx *c, EnumDecl *ed);
 static void gen_store_aggregate_to_ptr(IRCtx *c, Expr *e, int ptr_temp, Type agg_type);
 
 static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
+    FuncDecl *fd = NULL;
+    if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT)
+        fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+    TypeKind ret_agg2[2];
+    int ret_agg_rc = (fd && fd->is_extern) ? is_supported_agg_reg(c->prog, fd->ret_type, ret_agg2) : 0;
+    bool use_agg2_ret = (ret_agg_rc > 0);
+    TypeKind pkret[2];
+    bool use_packed32_ret = (!use_agg2_ret && fd && fd->is_extern && is_packed_2x32_agg(c->prog, fd->ret_type, pkret));
+    TypeKind p4ret[4];
+    bool use_packed16_ret = (!use_agg2_ret && !use_packed32_ret && fd && fd->is_extern && is_packed_4x16_agg(c->prog, fd->ret_type, p4ret));
+    TypeKind p8ret[8];
+    bool use_packed8_ret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && fd && fd->is_extern && is_packed_8x8_agg(c->prog, fd->ret_type, p8ret));
+    TypeKind gkret[8]; int gszret[8];
+    int gnret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && !use_packed8_ret && fd && fd->is_extern) ? is_packed_int8byte_agg(c->prog, fd->ret_type, gkret, gszret) : 0;
+    bool use_packed_gen_ret = (gnret > 0);
+    bool use_packed_2xf32_ret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && !use_packed8_ret && !use_packed_gen_ret && fd && fd->is_extern && is_packed_2xf32_agg(c->prog, fd->ret_type));
     size_t n = e->as.call.args.count;
+
+    if (use_packed32_ret) {
+        /* extern SysV packed 2x32 in one INTEGER eightbyte (rax) */
+        /* build args (simple: scalars + packed/memory aggs) */
+        size_t n_exp = 0;
+        for (size_t i=0;i<n;i++) { TypeKind ak[2]; int rc = (i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak) : 0; if (rc>0) n_exp += (size_t)rc; else n_exp += 1; }
+        int *args = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n_exp ? (TypeKind*)arena_alloc(c->arena, n_exp*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n_exp; zi++) arg_mem[zi]=0;
+        size_t outi=0;
+        for (size_t i=0;i<n;i++) {
+            Expr *a = e->as.call.args.items[i];
+            TypeKind ak2[2]; int agg_rc = (fd && i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak2) : 0;
+            if (agg_rc > 0 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && (int)sd2->fields.count == agg_rc) {
+                        for (int fi2=0; fi2<agg_rc; fi2++) { args[outi]=emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2)); arg_kinds[outi]=ak2[fi2]; outi++; }
+                        continue;
+                    }
+                }
+            }
+            TypeKind pk2[2];
+            bool packed32 = (fd && i < fd->params.count && is_packed_2x32_agg(c->prog, fd->params.items[i].type, pk2));
+            if (packed32 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && sd2->fields.count == 2) {
+                        int f0 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 0));
+                        int f1 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 1));
+                        int mask = emit_imm(c, 0xFFFFFFFFLL);
+                        int lo = new_temp(c); IRInst i1; memset(&i1,0,sizeof(i1)); i1.op=IR_OP_AND; i1.dst=lo; i1.a=f0; i1.b=mask; emit(c,i1);
+                        int hi = new_temp(c); IRInst i2; memset(&i2,0,sizeof(i2)); i2.op=IR_OP_AND; i2.dst=hi; i2.a=f1; i2.b=mask; emit(c,i2);
+                        int sh = emit_imm(c, 32);
+                        int hi_sh = new_temp(c); IRInst i3; memset(&i3,0,sizeof(i3)); i3.op=IR_OP_SHL; i3.dst=hi_sh; i3.a=hi; i3.b=sh; emit(c,i3);
+                        int packed = new_temp(c); IRInst i4; memset(&i4,0,sizeof(i4)); i4.op=IR_OP_OR; i4.dst=packed; i4.a=lo; i4.b=hi_sh; emit(c,i4);
+                        args[outi]=packed; arg_kinds[outi]=TY_I64; outi++; continue;
+                    }
+                }
+            }
+            args[outi]=gen_expr(c,a);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) { TypeRef tr = fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+            arg_kinds[outi]=k; outi++;
+        }
+        int dst0 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=outi; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_kind = TY_I64;
+        emit(c, ins);
+        /* unpack into struct slots */
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && sd->fields.count==2) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int off0 = struct_field_offset(c->prog, sd, 0);
+            int off1 = struct_field_offset(c->prog, sd, 1);
+            int mask = emit_imm(c, 0xFFFFFFFFLL);
+            int sh32 = emit_imm(c, 32);
+            int lo_raw = new_temp(c); IRInst i1; memset(&i1,0,sizeof(i1)); i1.op=IR_OP_AND; i1.dst=lo_raw; i1.a=dst0; i1.b=mask; emit(c,i1);
+            int hi_raw = new_temp(c); IRInst i2; memset(&i2,0,sizeof(i2)); i2.op=IR_OP_SHR; i2.dst=hi_raw; i2.a=dst0; i2.b=sh32; emit(c,i2);
+            int hi_masked = new_temp(c); IRInst i3; memset(&i3,0,sizeof(i3)); i3.op=IR_OP_AND; i3.dst=hi_masked; i3.a=hi_raw; i3.b=mask; emit(c,i3);
+            /* sign-extend i32 fields */
+            int lo = lo_raw;
+            int hi = hi_masked;
+            if (pkret[0] == TY_I32) {
+                int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=lo_raw; s1.b=sh32; emit(c,s1);
+                lo = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=lo; s2.a=t1; s2.b=sh32; emit(c,s2);
+            }
+            if (pkret[1] == TY_I32) {
+                int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=hi_masked; s1.b=sh32; emit(c,s1);
+                hi = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=hi; s2.a=t1; s2.b=sh32; emit(c,s2);
+            }
+            int delta0 = (top - off0) * 8;
+            int delta1 = (top - off1) * 8;
+            int addr0 = sret_ptr; int addr1 = sret_ptr;
+            if (delta0 != 0) { addr0 = emit_add(c, sret_ptr, emit_imm(c, delta0)); }
+            if (delta1 != 0) { addr1 = emit_add(c, sret_ptr, emit_imm(c, delta1)); }
+            emit_store_ptr(c, addr0, lo);
+            emit_store_ptr(c, addr1, hi);
+        }
+        return;
+    }
+
+
+
+
+    if (use_packed_2xf32_ret) {
+        /* extern SysV packed 2xf32 in one SSE eightbyte */
+        size_t n_exp = 0;
+        for (size_t i=0;i<n;i++) { TypeKind ak[2]; int rc = (i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak) : 0; if (rc>0) n_exp += (size_t)rc; else n_exp += 1; }
+        int *args = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n_exp ? (TypeKind*)arena_alloc(c->arena, n_exp*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n_exp; zi++) arg_mem[zi]=0;
+        size_t outi=0;
+        for (size_t i=0;i<n;i++) {
+            Expr *a = e->as.call.args.items[i];
+            TypeKind ak2[2]; int agg_rc = (fd && i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak2) : 0;
+            if (agg_rc > 0 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && (int)sd2->fields.count == agg_rc) {
+                        for (int fi2=0; fi2<agg_rc; fi2++) { args[outi]=emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2)); arg_kinds[outi]=ak2[fi2]; outi++; }
+                        continue;
+                    }
+                }
+            }
+            if (fd && i < fd->params.count && is_packed_2xf32_agg(c->prog, fd->params.items[i].type) && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && sd2->fields.count == 2) {
+                        int f0 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 0));
+                        int f1 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 1));
+                        int b0 = new_temp(c); IRInst c0; memset(&c0,0,sizeof(c0)); c0.op=IR_OP_F64_TO_F32BITS; c0.dst=b0; c0.a=f0; emit(c,c0);
+                        int b1 = new_temp(c); IRInst c1; memset(&c1,0,sizeof(c1)); c1.op=IR_OP_F64_TO_F32BITS; c1.dst=b1; c1.a=f1; emit(c,c1);
+                        int sh = emit_imm(c, 32);
+                        int hi = new_temp(c); IRInst sh1; memset(&sh1,0,sizeof(sh1)); sh1.op=IR_OP_SHL; sh1.dst=hi; sh1.a=b1; sh1.b=sh; emit(c,sh1);
+                        int packed = new_temp(c); IRInst or1; memset(&or1,0,sizeof(or1)); or1.op=IR_OP_OR; or1.dst=packed; or1.a=b0; or1.b=hi; emit(c,or1);
+                        args[outi]=packed; arg_kinds[outi]=TY_F64; outi++; continue;
+                    }
+                }
+            }
+            if (fd && i < fd->params.count && is_packed_2xf32_agg(c->prog, fd->params.items[i].type) && a->kind == EXPR_STRUCT_LIT) {
+                StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                if (sd && sd->fields.count==2) {
+                    int vals[2] = {0,0};
+                    for (size_t si=0; si<2; si++) {
+                        Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                        vals[si] = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                    }
+                    int b0 = new_temp(c); IRInst c0; memset(&c0,0,sizeof(c0)); c0.op=IR_OP_F64_TO_F32BITS; c0.dst=b0; c0.a=vals[0]; emit(c,c0);
+                    int b1 = new_temp(c); IRInst c1; memset(&c1,0,sizeof(c1)); c1.op=IR_OP_F64_TO_F32BITS; c1.dst=b1; c1.a=vals[1]; emit(c,c1);
+                    int sh = emit_imm(c, 32);
+                    int hi = new_temp(c); IRInst sh1; memset(&sh1,0,sizeof(sh1)); sh1.op=IR_OP_SHL; sh1.dst=hi; sh1.a=b1; sh1.b=sh; emit(c,sh1);
+                    int packed = new_temp(c); IRInst or1; memset(&or1,0,sizeof(or1)); or1.op=IR_OP_OR; or1.dst=packed; or1.a=b0; or1.b=hi; emit(c,or1);
+                    args[outi]=packed; arg_kinds[outi]=TY_F64; outi++; continue;
+                }
+            }
+            args[outi]=gen_expr(c,a);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) { TypeRef tr = fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+            arg_kinds[outi]=k; outi++;
+        }
+        int dst0 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=outi; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_kind = TY_F64;
+        emit(c, ins);
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && sd->fields.count==2) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int off0 = struct_field_offset(c->prog, sd, 0);
+            int off1 = struct_field_offset(c->prog, sd, 1);
+            int bits = new_temp(c); IRInst mv; memset(&mv,0,sizeof(mv)); mv.op=IR_OP_MOV; mv.dst=bits; mv.a=dst0; emit(c,mv);
+            int mask32 = emit_imm(c, 0xFFFFFFFFLL);
+            int lo = new_temp(c); IRInst a0; memset(&a0,0,sizeof(a0)); a0.op=IR_OP_AND; a0.dst=lo; a0.a=bits; a0.b=mask32; emit(c,a0);
+            int sh32 = emit_imm(c, 32);
+            int hi = new_temp(c); IRInst shr; memset(&shr,0,sizeof(shr)); shr.op=IR_OP_SHR; shr.dst=hi; shr.a=bits; shr.b=sh32; emit(c,shr);
+            int hi32 = new_temp(c); IRInst a1; memset(&a1,0,sizeof(a1)); a1.op=IR_OP_AND; a1.dst=hi32; a1.a=hi; a1.b=mask32; emit(c,a1);
+            int f0 = new_temp(c); IRInst r0; memset(&r0,0,sizeof(r0)); r0.op=IR_OP_F32BITS_TO_F64; r0.dst=f0; r0.a=lo; emit(c,r0);
+            int f1 = new_temp(c); IRInst r1; memset(&r1,0,sizeof(r1)); r1.op=IR_OP_F32BITS_TO_F64; r1.dst=f1; r1.a=hi32; emit(c,r1);
+            int delta0 = (top - off0) * 8; int delta1 = (top - off1) * 8;
+            int addr0 = sret_ptr; int addr1 = sret_ptr;
+            if (delta0 != 0) { addr0 = emit_add(c, sret_ptr, emit_imm(c, delta0)); }
+            if (delta1 != 0) { addr1 = emit_add(c, sret_ptr, emit_imm(c, delta1)); }
+            emit_store_ptr(c, addr0, f0);
+            emit_store_ptr(c, addr1, f1);
+        }
+        return;
+    }
+    if (use_packed_gen_ret) {
+        int *args = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n ? (TypeKind*)arena_alloc(c->arena, n*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n; zi++) arg_mem[zi]=0;
+        for (size_t i=0;i<n;i++) { args[i]=gen_expr(c, e->as.call.args.items[i]); arg_kinds[i]=TY_UNKNOWN; }
+        int dst0 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=n; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_kind = TY_I64;
+        emit(c, ins);
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && (int)sd->fields.count==gnret) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int bitoff = 0;
+            for (int fi2=0; fi2<gnret; fi2++) {
+                int off = struct_field_offset(c->prog, sd, (size_t)fi2);
+                int delta = (top - off) * 8;
+                int addr = sret_ptr;
+                if (delta != 0) { addr = emit_add(c, sret_ptr, emit_imm(c, delta)); }
+                int shifted = dst0;
+                if (bitoff > 0) { int sh = emit_imm(c, bitoff); shifted = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHR; ish.dst=shifted; ish.a=dst0; ish.b=sh; emit(c,ish); }
+                long long maskv = (gszret[fi2]==8)?0xFFLL:(gszret[fi2]==16)?0xFFFFLL:0xFFFFFFFFLL;
+                int mask = emit_imm(c, maskv);
+                int raw = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=raw; im.a=shifted; im.b=mask; emit(c,im);
+                int val = raw;
+                if (gkret[fi2]==TY_I8 || gkret[fi2]==TY_I16 || gkret[fi2]==TY_I32) {
+                    int shamt = 64 - gszret[fi2];
+                    int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=raw; s1.b=emit_imm(c, shamt); emit(c,s1);
+                    val = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=val; s2.a=t1; s2.b=emit_imm(c, shamt); emit(c,s2);
+                }
+                emit_store_ptr(c, addr, val);
+                bitoff += gszret[fi2];
+            }
+        }
+        return;
+    }
+    if (use_packed8_ret) {
+        int *args = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n ? (TypeKind*)arena_alloc(c->arena, n*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n; zi++) arg_mem[zi]=0;
+        for (size_t i=0;i<n;i++) { args[i]=gen_expr(c, e->as.call.args.items[i]); arg_kinds[i]=TY_UNKNOWN; }
+        int dst0 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=n; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_kind = TY_I64;
+        emit(c, ins);
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && sd->fields.count==8) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int mask8 = emit_imm(c, 0xFFLL);
+            for (int fi2=0; fi2<8; fi2++) {
+                int off = struct_field_offset(c->prog, sd, (size_t)fi2);
+                int delta = (top - off) * 8;
+                int addr = sret_ptr;
+                if (delta != 0) { addr = emit_add(c, sret_ptr, emit_imm(c, delta)); }
+                int shifted = dst0;
+                if (fi2 > 0) { int sh = emit_imm(c, 8*fi2); shifted = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHR; ish.dst=shifted; ish.a=dst0; ish.b=sh; emit(c,ish); }
+                int raw = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=raw; im.a=shifted; im.b=mask8; emit(c,im);
+                int val = raw;
+                if (p8ret[fi2] == TY_I8) {
+                    int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=raw; s1.b=emit_imm(c,56); emit(c,s1);
+                    val = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=val; s2.a=t1; s2.b=emit_imm(c,56); emit(c,s2);
+                }
+                emit_store_ptr(c, addr, val);
+            }
+        }
+        return;
+    }
+    if (use_packed16_ret) {
+        /* extern SysV packed 4x16 in one INTEGER eightbyte (rax) */
+        size_t n_exp = 0;
+        for (size_t i=0;i<n;i++) { TypeKind ak[2]; int rc = (i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak) : 0; if (rc>0) n_exp += (size_t)rc; else n_exp += 1; }
+        int *args = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n_exp ? (TypeKind*)arena_alloc(c->arena, n_exp*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n_exp; zi++) arg_mem[zi]=0;
+        size_t outi=0;
+        for (size_t i=0;i<n;i++) {
+            Expr *a = e->as.call.args.items[i];
+            TypeKind p4[4];
+            bool packed16 = (fd && i < fd->params.count && is_packed_4x16_agg(c->prog, fd->params.items[i].type, p4));
+            if (packed16 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && sd2->fields.count == 4) {
+                        int mask = emit_imm(c, 0xFFFFLL);
+                        int packed = emit_imm(c, 0);
+                        for (int fi2=0; fi2<4; fi2++) {
+                            int fv = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2));
+                            int fv16 = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fv16; im.a=fv; im.b=mask; emit(c,im);
+                            int part = fv16;
+                            if (fi2 > 0) { int sh = emit_imm(c, 16 * fi2); part = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHL; ish.dst=part; ish.a=fv16; ish.b=sh; emit(c,ish); }
+                            int np = new_temp(c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_OR; io.dst=np; io.a=packed; io.b=part; emit(c,io);
+                            packed = np;
+                        }
+                        args[outi]=packed; arg_kinds[outi]=TY_I64; outi++; continue;
+                    }
+                }
+            }
+            args[outi]=gen_expr(c,a);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) { TypeRef tr = fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+            arg_kinds[outi]=k; outi++;
+        }
+        int dst0 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=outi; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_kind = TY_I64;
+        emit(c, ins);
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && sd->fields.count==4) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int mask16 = emit_imm(c, 0xFFFFLL);
+            int sh16 = emit_imm(c, 16);
+            int sh32 = emit_imm(c, 32);
+            for (int fi2=0; fi2<4; fi2++) {
+                int off = struct_field_offset(c->prog, sd, (size_t)fi2);
+                int delta = (top - off) * 8;
+                int addr = sret_ptr;
+                if (delta != 0) { addr = emit_add(c, sret_ptr, emit_imm(c, delta)); }
+                int shifted = dst0;
+                if (fi2 > 0) {
+                    int sh = emit_imm(c, 16*fi2);
+                    shifted = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHR; ish.dst=shifted; ish.a=dst0; ish.b=sh; emit(c,ish);
+                }
+                int raw = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=raw; im.a=shifted; im.b=mask16; emit(c,im);
+                int val = raw;
+                if (p4ret[fi2] == TY_I16) {
+                    int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=raw; s1.b=emit_imm(c,48); emit(c,s1);
+                    val = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=val; s2.a=t1; s2.b=emit_imm(c,48); emit(c,s2);
+                }
+                (void)sh16; (void)sh32;
+                emit_store_ptr(c, addr, val);
+            }
+        }
+        return;
+    }
+
+    if (use_agg2_ret) {
+        /* extern SysV 1-2x8B aggregate return: no sret; receive in regs */
+        /* build args (expand agg reg params same as gen_call) */
+        size_t n_exp = 0;
+        for (size_t i=0;i<n;i++) { TypeKind ak[2]; int rc = (i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak) : 0; if (rc>0) n_exp += (size_t)rc; else n_exp += 1; }
+        int *args = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        TypeKind *arg_kinds = n_exp ? (TypeKind*)arena_alloc(c->arena, n_exp*sizeof(TypeKind), sizeof(void*)) : NULL;
+        int *arg_mem = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+        if (arg_mem) for (size_t zi=0; zi<n_exp; zi++) arg_mem[zi]=0;
+        size_t outi=0;
+        for (size_t i=0;i<n;i++) {
+            Expr *a = e->as.call.args.items[i];
+            TypeKind ak2[2];
+            int agg_rc = (fd && i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak2) : 0;
+            bool expand_agg2 = (agg_rc > 0);
+            if (expand_agg2 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && (int)sd2->fields.count == agg_rc) {
+                        for (int fi2=0; fi2<agg_rc; fi2++) { args[outi]=emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2)); arg_kinds[outi]=ak2[fi2]; outi++; }
+                        continue;
+                    }
+                }
+            }
+            /* MEMORY-class aggregate by value */
+            if (fd && fd->is_extern && i < fd->params.count) {
+                int ms = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                if (ms > 0 && a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        int base_slot = loc->slot;
+                        if (sd2 && sd2->fields.count>0) base_slot = loc->slot + struct_slot_count(c->prog, sd2) - 1;
+                        args[outi] = emit_addr_local(c, base_slot);
+                        arg_kinds[outi] = TY_PTR;
+                        arg_mem[outi] = ms;
+                        outi++; continue;
+                    }
+                }
+            }
+            /* normal scalar arg */
+            args[outi]=gen_expr(c,a);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) {
+                TypeRef tr = fd->params.items[i].type;
+                if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32;
+                else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64;
+            } else if (a && a->kind==EXPR_IDENT) {
+                Local *lc=find_local(c,a->as.ident.name,a->as.ident.len);
+                if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k=TY_F32;
+                else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k=TY_F64;
+            } else if (a && a->kind==EXPR_FLOAT) { k = a->as.float_lit.is_f32?TY_F32:TY_F64; }
+            arg_kinds[outi]=k; outi++;
+        }
+        int dst0 = new_temp(c);
+        int dst1 = new_temp(c);
+        IRInst ins; memset(&ins,0,sizeof(ins));
+        ins.op=IR_OP_CALL; ins.dst=dst0; ins.b=dst1;
+        ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+        ins.args=args; ins.arg_count=outi; ins.arg_type_kinds=arg_kinds; ins.arg_mem_slots=arg_mem;
+        ins.call_ret_agg2 = ret_agg_rc;
+        for (int ri=0; ri<ret_agg_rc && ri<2; ri++) ins.call_ret_agg2_kinds[ri]=ret_agg2[ri];
+        emit(c, ins);
+        /* store returned regs into sret_ptr's struct slots */
+        StructDecl *sd = NULL;
+        for (size_t si=0; si<c->prog->structs.count; si++) { StructDecl *sdd=c->prog->structs.items[si]; if (name_eq(sdd->name,sdd->name_len, fd->ret_type.name, fd->ret_type.name_len)) { sd=sdd; break; } }
+        if (sd && (int)sd->fields.count==ret_agg_rc) {
+            int total_slots = struct_slot_count(c->prog, sd);
+            int top = total_slots - 1;
+            int dsts[2] = { dst0, dst1 };
+            for (int ri=0; ri<ret_agg_rc; ri++) {
+                int off = struct_field_offset(c->prog, sd, (size_t)ri);
+                int delta = (top - off) * 8;
+                int addr = sret_ptr;
+                if (delta != 0) { addr = emit_add(c, sret_ptr, emit_imm(c, delta)); }
+                emit_store_ptr(c, addr, dsts[ri]);
+            }
+        }
+        return;
+    }
+
     int *args = (int *)arena_alloc(c->arena, (n+1) * sizeof(int), sizeof(void *));
+    int *arg_mem = (int*)arena_alloc(c->arena, (n+1) * sizeof(int), sizeof(void*));
+    for (size_t zi=0; zi<n+1; zi++) arg_mem[zi]=0;
     args[0] = sret_ptr;
     for (size_t i = 0; i < n; i++) {
         Expr *a = e->as.call.args.items[i];
@@ -169,7 +761,9 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
                 StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
                 int base_slot = loc->slot;
                 if (sd2 && sd2->fields.count>0) base_slot = loc->slot + struct_slot_count(c->prog, sd2) - 1;
-                args[i+1] = emit_addr_local(c, base_slot); continue;
+                args[i+1] = emit_addr_local(c, base_slot);
+                if (fd && fd->is_extern && i < fd->params.count) arg_mem[i+1] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                continue;
             }
             if (loc && loc->type_name) {
                 EnumDecl *ed2 = find_enum(c->prog, loc->type_name, loc->type_name_len);
@@ -189,7 +783,9 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
                     int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
                     int tmp_ptr = emit_addr_local(c, tmp_base + total_slots - 1);
                     gen_call_into_sret(c, a, tmp_ptr);
-                    args[i+1] = tmp_ptr; continue;
+                    args[i+1] = tmp_ptr;
+                    if (fd && fd->is_extern && i < fd->params.count) arg_mem[i+1] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                    continue;
                 } else {
                     EnumDecl *ed = find_enum(c->prog, rn, rnl);
                     int ps = enum_payload_slots(c, ed);
@@ -258,43 +854,29 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
         }
         args[i+1] = gen_expr(c, a);
     }
-    int dst = new_temp(c);
     IRInst ins; memset(&ins, 0, sizeof(ins));
     ins.op = IR_OP_CALL;
-    ins.dst = dst;
+    ins.dst = new_temp(c);
     ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
     ins.args = args;
     ins.arg_count = n+1;
-    {
-        FuncDecl *fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
-        if (fd && fd->is_variadic) ins.is_variadic_call = true;
-        if (fd) {
-            if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
-            else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
-        }
-        ins.arg_type_kinds = (TypeKind*)arena_alloc(c->arena, (n+1) * sizeof(TypeKind), sizeof(void*));
-        ins.arg_type_kinds[0] = TY_PTR; /* sret */
-        for (size_t i=0;i<n;i++) {
-            TypeKind k = TY_UNKNOWN;
-            if (fd && i < fd->params.count) {
-                TypeRef tr = fd->params.items[i].type;
-                if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
-                else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
-            } else {
-                Expr *a = e->as.call.args.items[i];
-                if (a && a->kind == EXPR_CALL && a->as.call.callee && a->as.call.callee->kind == EXPR_IDENT) {
-                    FuncDecl *fd2 = find_func(c->prog, a->as.call.callee->as.ident.name, a->as.call.callee->as.ident.len);
-                    if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
-                    else if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f64",3)==0) k = TY_F64;
-                } else if (a && a->kind == EXPR_IDENT) {
-                    Local *lc = find_local(c, a->as.ident.name, a->as.ident.len);
-                    if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k = TY_F32;
-                    else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k = TY_F64;
-                }
-            }
-            ins.arg_type_kinds[i+1] = k;
-        }
+    if (fd && fd->is_variadic) ins.is_variadic_call = true;
+    if (fd) {
+        if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
+        else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
     }
+    ins.arg_type_kinds = (TypeKind*)arena_alloc(c->arena, (n+1) * sizeof(TypeKind), sizeof(void*));
+    ins.arg_type_kinds[0] = TY_PTR;
+    for (size_t i=0;i<n;i++) {
+        TypeKind k = TY_UNKNOWN;
+        if (fd && i < fd->params.count) {
+            TypeRef tr = fd->params.items[i].type;
+            if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
+            else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
+        }
+        ins.arg_type_kinds[i+1] = k;
+    }
+    ins.arg_mem_slots = arg_mem;
     emit(c, ins);
 }
 
@@ -302,25 +884,256 @@ static int gen_call(IRCtx *c, Expr *e) {
     // args
     size_t n = e->as.call.args.count;
     int *args = NULL;
-    if (n > 0) {
-        args = (int *)arena_alloc(c->arena, n * sizeof(int), sizeof(void *));
+    FuncDecl *fd = NULL;
+    if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT)
+        fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+
+    /* precompute expanded arg count for extern agg regpair params (1 or 2 eightbytes) */
+    size_t n_exp = n;
+    if (fd && fd->is_extern && n > 0) {
+        n_exp = 0;
+        for (size_t i=0;i<n;i++) {
+            TypeKind ak[2];
+            int rc = (i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak) : 0;
+            if (rc > 0) n_exp += (size_t)rc;
+            else n_exp += 1;
+        }
+    }
+
+    TypeKind *arg_kinds = NULL;
+    int *arg_mem_slots = NULL;
+    if (n_exp > 0) {
+        args = (int *)arena_alloc(c->arena, n_exp * sizeof(int), sizeof(void *));
+        arg_kinds = (TypeKind*)arena_alloc(c->arena, n_exp * sizeof(TypeKind), sizeof(void*));
+        arg_mem_slots = (int*)arena_alloc(c->arena, n_exp * sizeof(int), sizeof(void*));
+        for (size_t zi=0; zi<n_exp; zi++) arg_mem_slots[zi] = 0;
+        size_t outi = 0;
         for (size_t i = 0; i < n; i++) {
             Expr *a = e->as.call.args.items[i];
+            TypeKind ak2[2];
+            int agg_rc = (fd && fd->is_extern && i < fd->params.count) ? is_supported_agg_reg(c->prog, fd->params.items[i].type, ak2) : 0;
+            bool expand_agg2 = (agg_rc > 0);
+            if (expand_agg2 && a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd2 && (int)sd2->fields.count == agg_rc) {
+                        /* SysV: pass fields in order */
+                        for (int fi2=0; fi2<agg_rc; fi2++) {
+                            int off = struct_field_offset(c->prog, sd2, (size_t)fi2);
+                            args[outi] = emit_load_local(c, loc->slot + off);
+                            arg_kinds[outi] = ak2[fi2]; outi++;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if (expand_agg2) {
+                /* fallback for non-ident: materialize temp and load fields */
+                if (a->kind == EXPR_STRUCT_LIT) {
+                    StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                    if (sd && (int)sd->fields.count==agg_rc) {
+                        int total_slots = struct_slot_count(c->prog, sd);
+                        int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
+                        for (size_t si=0; si<sd->fields.count; si++) {
+                            Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                            int foff = struct_field_offset(c->prog, sd, si);
+                            int v = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff; st.b=v; emit(c,st);
+                        }
+                        for (int fi2=0; fi2<agg_rc; fi2++) {
+                            args[outi] = emit_load_local(c, tmp_base + struct_field_offset(c->prog, sd, (size_t)fi2));
+                            arg_kinds[outi]=ak2[fi2]; outi++;
+                        }
+                        continue;
+                    }
+                }
+                /* unsupported shape for this narrow path; fall back to old pointer behavior */
+            }
+
+            /* packed 2x32 (i32/u32) aggregate-by-value (1 eightbyte) */
+            {
+                TypeKind pk2[2];
+                bool packed32 = (fd && fd->is_extern && i < fd->params.count && is_packed_2x32_agg(c->prog, fd->params.items[i].type, pk2));
+                if (packed32 && a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd2 && sd2->fields.count == 2) {
+                            int f0 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 0));
+                            int f1 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 1));
+                            int mask = emit_imm(c, 0xFFFFFFFFLL);
+                            int lo = new_temp(c); IRInst i1; memset(&i1,0,sizeof(i1)); i1.op=IR_OP_AND; i1.dst=lo; i1.a=f0; i1.b=mask; emit(c,i1);
+                            int hi = new_temp(c); IRInst i2; memset(&i2,0,sizeof(i2)); i2.op=IR_OP_AND; i2.dst=hi; i2.a=f1; i2.b=mask; emit(c,i2);
+                            int sh = emit_imm(c, 32);
+                            int hi_sh = new_temp(c); IRInst i3; memset(&i3,0,sizeof(i3)); i3.op=IR_OP_SHL; i3.dst=hi_sh; i3.a=hi; i3.b=sh; emit(c,i3);
+                            int packed = new_temp(c); IRInst i4; memset(&i4,0,sizeof(i4)); i4.op=IR_OP_OR; i4.dst=packed; i4.a=lo; i4.b=hi_sh; emit(c,i4);
+                            args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
+                        }
+                    }
+                }
+                if (packed32 && a->kind == EXPR_STRUCT_LIT) {
+                    StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                    if (sd && sd->fields.count==2) {
+                        int vals[2] = {0,0};
+                        for (size_t si=0; si<2; si++) {
+                            Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                            vals[si] = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                        }
+                        int mask = emit_imm(c, 0xFFFFFFFFLL);
+                        int lo = new_temp(c); IRInst i1; memset(&i1,0,sizeof(i1)); i1.op=IR_OP_AND; i1.dst=lo; i1.a=vals[0]; i1.b=mask; emit(c,i1);
+                        int hi = new_temp(c); IRInst i2; memset(&i2,0,sizeof(i2)); i2.op=IR_OP_AND; i2.dst=hi; i2.a=vals[1]; i2.b=mask; emit(c,i2);
+                        int sh = emit_imm(c, 32);
+                        int hi_sh = new_temp(c); IRInst i3; memset(&i3,0,sizeof(i3)); i3.op=IR_OP_SHL; i3.dst=hi_sh; i3.a=hi; i3.b=sh; emit(c,i3);
+                        int packed = new_temp(c); IRInst i4; memset(&i4,0,sizeof(i4)); i4.op=IR_OP_OR; i4.dst=packed; i4.a=lo; i4.b=hi_sh; emit(c,i4);
+                        args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
+                    }
+                }
+                /* if packed32 but unsupported shape, fall through to normal (will likely be guarded/mismatch) */
+            }
+            /* packed 4x16 (i16/u16) aggregate-by-value (1 eightbyte) */
+            {
+                TypeKind p4[4];
+                bool packed16 = (fd && fd->is_extern && i < fd->params.count && is_packed_4x16_agg(c->prog, fd->params.items[i].type, p4));
+                if (packed16 && a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd2 && sd2->fields.count == 4) {
+                            int mask = emit_imm(c, 0xFFFFLL);
+                            int packed = emit_imm(c, 0);
+                            for (int fi2=0; fi2<4; fi2++) {
+                                int fv = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2));
+                                int fv16 = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fv16; im.a=fv; im.b=mask; emit(c,im);
+                                int part = fv16;
+                                if (fi2 > 0) {
+                                    int sh = emit_imm(c, 16 * fi2);
+                                    part = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHL; ish.dst=part; ish.a=fv16; ish.b=sh; emit(c,ish);
+                                }
+                                int np = new_temp(c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_OR; io.dst=np; io.a=packed; io.b=part; emit(c,io);
+                                packed = np;
+                            }
+                            args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
+                        }
+                    }
+                }
+            }
+            /* packed 8x8 (i8/u8) aggregate-by-value (1 eightbyte) */
+            {
+                TypeKind p8[8];
+                bool packed8 = (fd && fd->is_extern && i < fd->params.count && is_packed_8x8_agg(c->prog, fd->params.items[i].type, p8));
+                if (packed8 && a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd2 && sd2->fields.count == 8) {
+                            int mask = emit_imm(c, 0xFFLL);
+                            int packed = emit_imm(c, 0);
+                            for (int fi2=0; fi2<8; fi2++) {
+                                int fv = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2));
+                                int fv8 = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fv8; im.a=fv; im.b=mask; emit(c,im);
+                                int part = fv8;
+                                if (fi2 > 0) {
+                                    int sh = emit_imm(c, 8 * fi2);
+                                    part = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHL; ish.dst=part; ish.a=fv8; ish.b=sh; emit(c,ish);
+                                }
+                                int np = new_temp(c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_OR; io.dst=np; io.a=packed; io.b=part; emit(c,io);
+                                packed = np;
+                            }
+                            args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
+                        }
+                    }
+                }
+            }
+            /* packed 2xf32 (one SSE eightbyte) */
+            if (fd && fd->is_extern && i < fd->params.count && is_packed_2xf32_agg(c->prog, fd->params.items[i].type)) {
+                if (a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd2 && sd2->fields.count == 2) {
+                            int f0 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 0));
+                            int f1 = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, 1));
+                            int b0 = new_temp(c); IRInst c0; memset(&c0,0,sizeof(c0)); c0.op=IR_OP_F64_TO_F32BITS; c0.dst=b0; c0.a=f0; emit(c,c0);
+                            int b1 = new_temp(c); IRInst c1; memset(&c1,0,sizeof(c1)); c1.op=IR_OP_F64_TO_F32BITS; c1.dst=b1; c1.a=f1; emit(c,c1);
+                            int sh = emit_imm(c, 32);
+                            int hi = new_temp(c); IRInst sh1; memset(&sh1,0,sizeof(sh1)); sh1.op=IR_OP_SHL; sh1.dst=hi; sh1.a=b1; sh1.b=sh; emit(c,sh1);
+                            int packed = new_temp(c); IRInst or1; memset(&or1,0,sizeof(or1)); or1.op=IR_OP_OR; or1.dst=packed; or1.a=b0; or1.b=hi; emit(c,or1);
+                            args[outi] = packed; arg_kinds[outi] = TY_F64; outi++; continue;
+                        }
+                    }
+                }
+                if (a->kind == EXPR_STRUCT_LIT) {
+                    StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                    if (sd && sd->fields.count==2) {
+                        int vals[2] = {0,0};
+                        for (size_t si=0; si<2; si++) {
+                            Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                            vals[si] = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                        }
+                        int b0 = new_temp(c); IRInst c0; memset(&c0,0,sizeof(c0)); c0.op=IR_OP_F64_TO_F32BITS; c0.dst=b0; c0.a=vals[0]; emit(c,c0);
+                        int b1 = new_temp(c); IRInst c1; memset(&c1,0,sizeof(c1)); c1.op=IR_OP_F64_TO_F32BITS; c1.dst=b1; c1.a=vals[1]; emit(c,c1);
+                        int sh = emit_imm(c, 32);
+                        int hi = new_temp(c); IRInst sh1; memset(&sh1,0,sizeof(sh1)); sh1.op=IR_OP_SHL; sh1.dst=hi; sh1.a=b1; sh1.b=sh; emit(c,sh1);
+                        int packed = new_temp(c); IRInst or1; memset(&or1,0,sizeof(or1)); or1.op=IR_OP_OR; or1.dst=packed; or1.a=b0; or1.b=hi; emit(c,or1);
+                        args[outi] = packed; arg_kinds[outi] = TY_F64; outi++; continue;
+                    }
+                }
+            }
+            /* general packed small-int 1-eightbyte (mixed sizes totaling 8 bytes) */
+            {
+                TypeKind gk[8]; int gsz[8];
+                int gn = (fd && fd->is_extern && i < fd->params.count) ? is_packed_int8byte_agg(c->prog, fd->params.items[i].type, gk, gsz) : 0;
+                /* skip cases already handled (2x32,4x16,8x8) */
+                bool already = false;
+                if (gn == 2 && gsz[0]==32 && gsz[1]==32) already = true;
+                if (gn == 4 && gsz[0]==16 && gsz[1]==16 && gsz[2]==16 && gsz[3]==16) already = true;
+                if (gn == 8) already = true;
+                if (gn > 0 && !already && a->kind == EXPR_IDENT) {
+                    Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                    if (loc && loc->is_struct) {
+                        StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd2 && (int)sd2->fields.count == gn) {
+                            int packed = emit_imm(c, 0);
+                            int bitoff = 0;
+                            for (int fi2=0; fi2<gn; fi2++) {
+                                int fv = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2));
+                                long long maskv = (gsz[fi2]==8)?0xFFLL:(gsz[fi2]==16)?0xFFFFLL:0xFFFFFFFFLL;
+                                int mask = emit_imm(c, maskv);
+                                int fvMasked = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fvMasked; im.a=fv; im.b=mask; emit(c,im);
+                                int part = fvMasked;
+                                if (bitoff > 0) {
+                                    int sh = emit_imm(c, bitoff);
+                                    part = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHL; ish.dst=part; ish.a=fvMasked; ish.b=sh; emit(c,ish);
+                                }
+                                int np = new_temp(c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_OR; io.dst=np; io.a=packed; io.b=part; emit(c,io);
+                                packed = np;
+                                bitoff += gsz[fi2];
+                            }
+                            args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
+                        }
+                    }
+                }
+            }
+
+            /* normal arg lowering */
             if (a->kind == EXPR_IDENT) {
                 Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
                 if (loc && loc->is_struct) {
                     StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
                     int base_slot = loc->slot;
                     if (sd2 && sd2->fields.count>0) base_slot = loc->slot + struct_slot_count(c->prog, sd2) - 1;
-                    args[i] = emit_addr_local(c, base_slot);
-                    continue;
+                    args[outi] = emit_addr_local(c, base_slot);
+                    arg_kinds[outi] = TY_PTR;
+                    if (arg_mem_slots && fd && fd->is_extern && i < fd->params.count) arg_mem_slots[outi] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                    outi++; continue;
                 }
                 if (loc && loc->type_name) {
                     EnumDecl *ed2 = find_enum(c->prog, loc->type_name, loc->type_name_len);
                     if (ed2 && enum_has_payload(ed2)) {
                         int payload_slots = enum_payload_slots(c, ed2);
-                        args[i] = emit_addr_local(c, loc->slot + payload_slots);
-                        continue;
+                        args[outi] = emit_addr_local(c, loc->slot + payload_slots);
+                        arg_kinds[outi] = TY_PTR; outi++; continue;
                     }
                 }
             }
@@ -334,20 +1147,19 @@ static int gen_call(IRCtx *c, Expr *e) {
                         int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
                         int tmp_ptr = emit_addr_local(c, tmp_base + total_slots - 1);
                         gen_call_into_sret(c, a, tmp_ptr);
-                        args[i] = tmp_ptr;
-                        continue;
+                        args[outi] = tmp_ptr; arg_kinds[outi]=TY_PTR;
+                        if (arg_mem_slots && fd && fd->is_extern && i < fd->params.count) arg_mem_slots[outi] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                        outi++; continue;
                     } else {
                         EnumDecl *ed = find_enum(c->prog, rn, rnl);
                         int ps = enum_payload_slots(c, ed);
                         int tmp_base = c->fn->local_count; for(int k=0;k<ps+1;k++) new_local(c);
                         int tmp_ptr = emit_addr_local(c, tmp_base + ps);
                         gen_call_into_sret(c, a, tmp_ptr);
-                        args[i] = tmp_ptr;
-                        continue;
+                        args[outi] = tmp_ptr; arg_kinds[outi]=TY_PTR; outi++; continue;
                     }
                 }
             }
-            /* nested struct field passed as arg: b.p where p is struct type */
             if (a->kind == EXPR_FIELD && a->as.field.base->kind == EXPR_IDENT) {
                 Local *bloc = find_local(c, a->as.field.base->as.ident.name, a->as.field.base->as.ident.len);
                 if (bloc && bloc->is_struct) {
@@ -362,8 +1174,10 @@ static int gen_call(IRCtx *c, Expr *e) {
                                     if (fsd) {
                                         int foff = struct_field_offset(c->prog, bsd, fi);
                                         int fsz = struct_field_size(c->prog, bsd, fi);
-                                        args[i] = emit_addr_local(c, bloc->slot + foff + fsz - 1);
-                                        done_nf = true;
+                                        args[outi] = emit_addr_local(c, bloc->slot + foff + fsz - 1);
+                                        arg_kinds[outi]=TY_PTR;
+                                        if (arg_mem_slots && fd && fd->is_extern && i < fd->params.count) arg_mem_slots[outi] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                                        outi++; done_nf = true;
                                     }
                                 }
                             }
@@ -377,7 +1191,6 @@ static int gen_call(IRCtx *c, Expr *e) {
                 if (sd) {
                     int total_slots = struct_slot_count(c->prog, sd);
                     int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
-                    /* store literal into tmp */
                     for (size_t si=0; si<sd->fields.count; si++) {
                         Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
                         int foff = struct_field_offset(c->prog, sd, si);
@@ -400,12 +1213,38 @@ static int gen_call(IRCtx *c, Expr *e) {
                             IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff; st.b=v; emit(c,st);
                         }
                     }
-                    args[i] = emit_addr_local(c, tmp_base + total_slots - 1);
-                    continue;
+                    args[outi] = emit_addr_local(c, tmp_base + total_slots - 1);
+                    arg_kinds[outi]=TY_PTR;
+                    if (arg_mem_slots && fd && fd->is_extern && i < fd->params.count) arg_mem_slots[outi] = sysv_memory_agg_slots(c->prog, fd->params.items[i].type);
+                    outi++; continue;
                 }
             }
-            args[i] = gen_expr(c, a);
+            args[outi] = gen_expr(c, a);
+            /* kind for normal arg */
+            {
+                TypeKind k = TY_UNKNOWN;
+                if (fd && i < fd->params.count) {
+                    TypeRef tr = fd->params.items[i].type;
+                    if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
+                    else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
+                } else {
+                    Expr *aa = a;
+                    if (aa && aa->kind == EXPR_FLOAT) { k = aa->as.float_lit.is_f32 ? TY_F32 : TY_F64; }
+                    else if (aa && aa->kind == EXPR_CALL && aa->as.call.callee && aa->as.call.callee->kind == EXPR_IDENT) {
+                        FuncDecl *fd2 = find_func(c->prog, aa->as.call.callee->as.ident.name, aa->as.call.callee->as.ident.len);
+                        if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
+                        else if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f64",3)==0) k = TY_F64;
+                    } else if (aa && aa->kind == EXPR_IDENT) {
+                        Local *lc = find_local(c, aa->as.ident.name, aa->as.ident.len);
+                        if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k = TY_F32;
+                        else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k = TY_F64;
+                    } else if (expr_is_float(c, aa)) { k = TY_F64; }
+                }
+                arg_kinds[outi] = k;
+            }
+            outi++;
         }
+        n_exp = outi;
     }
     int dst = new_temp(c);
     IRInst ins; memset(&ins, 0, sizeof(ins));
@@ -413,39 +1252,14 @@ static int gen_call(IRCtx *c, Expr *e) {
     ins.dst = dst;
     ins.call_name = arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
     ins.args = args;
-    ins.arg_count = n;
-    {
-        FuncDecl *fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
-        if (fd && fd->is_variadic) ins.is_variadic_call = true;
-        if (fd) {
-            if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
-            else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
-        }
-        if (n > 0) {
-            ins.arg_type_kinds = (TypeKind*)arena_alloc(c->arena, n * sizeof(TypeKind), sizeof(void*));
-            for (size_t i=0;i<n;i++) {
-                TypeKind k = TY_UNKNOWN;
-                if (fd && i < fd->params.count) {
-                    TypeRef tr = fd->params.items[i].type;
-                    if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k = TY_F32;
-                    else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k = TY_F64;
-                } else {
-                    Expr *a = e->as.call.args.items[i];
-                    if (a && a->kind == EXPR_FLOAT) { k = a->as.float_lit.is_f32 ? TY_F32 : TY_F64; }
-                    else if (a && a->kind == EXPR_CALL && a->as.call.callee && a->as.call.callee->kind == EXPR_IDENT) {
-                        FuncDecl *fd2 = find_func(c->prog, a->as.call.callee->as.ident.name, a->as.call.callee->as.ident.len);
-                        if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f32",3)==0) k = TY_F32;
-                        else if (fd2 && !fd2->ret_type.is_ptr && fd2->ret_type.name_len==3 && memcmp(fd2->ret_type.name,"f64",3)==0) k = TY_F64;
-                    } else if (a && a->kind == EXPR_IDENT) {
-                        Local *lc = find_local(c, a->as.ident.name, a->as.ident.len);
-                        if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f32",3)==0) k = TY_F32;
-                        else if (lc && lc->type_name_len==3 && memcmp(lc->type_name,"f64",3)==0) k = TY_F64;
-                    } else if (expr_is_float(c, a)) { k = TY_F64; }
-                }
-                ins.arg_type_kinds[i] = k;
-            }
-        }
+    ins.arg_count = n_exp;
+    if (fd && fd->is_variadic) ins.is_variadic_call = true;
+    if (fd) {
+        if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind = TY_F32;
+        else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind = TY_F64;
     }
+    ins.arg_type_kinds = arg_kinds;
+    ins.arg_mem_slots = arg_mem_slots;
     emit(c, ins);
     return dst;
 }
@@ -733,6 +1547,52 @@ static bool expr_is_float(IRCtx *c, Expr *e) {
             Local *loc = find_local(c, e->as.ident.name, e->as.ident.len);
             if (loc && loc->type_name_len==3 && memcmp(loc->type_name,"f32",3)==0) return true;
             if (loc && loc->type_name_len==3 && memcmp(loc->type_name,"f64",3)==0) return true;
+            return false;
+        }
+        case EXPR_FIELD: {
+            /* ident.field */
+            if (e->as.field.base->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, e->as.field.base->as.ident.name, e->as.field.base->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd) {
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, e->as.field.name, e->as.field.name_len)) {
+                                TypeRef ftr = sd->fields.items[i].type;
+                                if (!ftr.is_ptr && ftr.name_len==3 && (memcmp(ftr.name,"f64",3)==0 || memcmp(ftr.name,"f32",3)==0)) return true;
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            /* nested: ident.field.field */
+            if (e->as.field.base->kind == EXPR_FIELD && e->as.field.base->as.field.base->kind == EXPR_IDENT) {
+                Expr *inner = e->as.field.base;
+                Local *loc = find_local(c, inner->as.field.base->as.ident.name, inner->as.field.base->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd) {
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, inner->as.field.name, inner->as.field.name_len)) {
+                                TypeRef ftr = sd->fields.items[i].type;
+                                if (!ftr.is_ptr && ftr.name) {
+                                    StructDecl *nsd = find_struct(c->prog, ftr.name, ftr.name_len);
+                                    if (nsd) {
+                                        for (size_t j=0;j<nsd->fields.count;j++) {
+                                            if (name_eq(nsd->fields.items[j].name, nsd->fields.items[j].name_len, e->as.field.name, e->as.field.name_len)) {
+                                                TypeRef f2 = nsd->fields.items[j].type;
+                                                if (!f2.is_ptr && f2.name_len==3 && (memcmp(f2.name,"f64",3)==0 || memcmp(f2.name,"f32",3)==0)) return true;
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return false;
         }
         case EXPR_GROUP: return expr_is_float(c, e->as.group);
@@ -1783,6 +2643,11 @@ static const char *op_name(IROp op) {
         case IR_OP_MUL: return "mul";
         case IR_OP_DIV: return "div";
         case IR_OP_MOD: return "mod";
+        case IR_OP_AND: return "and";
+        case IR_OP_OR: return "or";
+        case IR_OP_XOR: return "xor";
+        case IR_OP_SHL: return "shl";
+        case IR_OP_SHR: return "shr";
         case IR_OP_EQ: return "eq";
         case IR_OP_NE: return "ne";
         case IR_OP_LT: return "lt";

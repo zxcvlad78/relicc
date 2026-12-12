@@ -18,6 +18,11 @@ typedef enum {
     IR_OP_MUL,
     IR_OP_DIV,
     IR_OP_MOD,
+    IR_OP_AND,
+    IR_OP_OR,
+    IR_OP_XOR,
+    IR_OP_SHL,
+    IR_OP_SHR,
     IR_OP_EQ,
     IR_OP_NE,
     IR_OP_LT,
@@ -44,6 +49,8 @@ typedef enum {
     IR_OP_F2I,   // f64 bits in a -> int bits in dst
     IR_OP_F64_TO_F32,
     IR_OP_F32_TO_F64,
+    IR_OP_F64_TO_F32BITS, /* f64 bits in a -> low32 f32 bits in dst (as i64) */
+    IR_OP_F32BITS_TO_F64, /* low32 f32 bits in a -> f64 bits in dst */
 } IROp;
 
 typedef struct {
@@ -59,6 +66,9 @@ typedef struct {
     bool is_variadic_call;
     TypeKind *arg_type_kinds; /* per-arg type kind (for ABI lowering) */
     TypeKind call_ret_kind;
+    int call_ret_agg2; /* 0=normal, 2=SysV two-8B-scalar aggregate returned in rax/rdx or xmm */
+    TypeKind call_ret_agg2_kinds[2];
+    int *arg_mem_slots; /* per arg: 0 normal, N => pass N 8B slots from addr by value (SysV MEMORY) */
 } IRInst;
 
 typedef struct {

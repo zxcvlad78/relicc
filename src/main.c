@@ -215,19 +215,134 @@ static bool is_aggregate_name(Program *prog, const char *name, size_t len) {
     return false;
 }
 
+/* Narrow SysV support: 1-2x8B scalar reg (INTEGER/SSE class each) (handled in IR/codegen). */
+static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!(sd->name_len==len && memcmp(sd->name,name,len)==0)) continue;
+        if (sd->fields.count == 1) {
+            TypeRef *tr = &sd->fields.items[0].type;
+            if (tr->is_ptr) return true;
+            if (!tr->name) return false;
+            if (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0)) return true;
+            /* small-int 1-field aggregate (one INTEGER eightbyte) */
+            if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) return true;
+            if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0 || memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0)) return true;
+            return false;
+        }
+        if (sd->fields.count == 2) {
+            bool all8 = true;
+            bool all32i = true;
+            bool all32f = true;
+            for (size_t j=0;j<2;j++) {
+                TypeRef *tr = &sd->fields.items[j].type;
+                if (tr->is_ptr) { all32i=false; all32f=false; continue; }
+                if (!tr->name) return false;
+                bool is8 = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
+                bool is32 = (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0));
+                bool isf32 = (tr->name_len==3 && memcmp(tr->name,"f32",3)==0);
+                if (!is8) all8=false;
+                if (!is32) all32i=false;
+                if (!isf32) all32f=false;
+                if (!is8 && !is32 && !isf32) return false;
+            }
+            if (all8) return true;
+            if (all32i) return true; /* packed into one 8-byte eightbyte */
+            if (all32f) return true; /* 2xf32 packed in one SSE eightbyte */
+            return false;
+        }
+        if (sd->fields.count == 4) {
+            bool all16 = true;
+            for (size_t j=0;j<4;j++) {
+                TypeRef *tr = &sd->fields.items[j].type;
+                if (tr->is_ptr || !tr->name) { all16=false; break; }
+                bool is16 = (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0));
+                if (!is16) { all16=false; break; }
+            }
+            if (all16) return true; /* packed 4x16 into one 8-byte eightbyte */
+            return false;
+        }
+        if (sd->fields.count == 8) {
+            bool all8 = true;
+            for (size_t j=0;j<8;j++) {
+                TypeRef *tr = &sd->fields.items[j].type;
+                if (tr->is_ptr || !tr->name) { all8=false; break; }
+                bool is8b = (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0));
+                if (!is8b) { all8=false; break; }
+            }
+            if (all8) return true; /* packed 8x8 into one 8-byte eightbyte */
+            return false;
+        }
+        /* general: mixed small integer fields totaling exactly 8 bytes (no C padding) */
+        if (sd->fields.count >= 2 && sd->fields.count <= 8) {
+            int total = 0; bool ok = true; int off = 0;
+            for (size_t j=0;j<sd->fields.count;j++) {
+                TypeRef *tr = &sd->fields.items[j].type;
+                if (tr->is_ptr || !tr->name) { ok=false; break; }
+                int sz = 0;
+                if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) sz=8;
+                else if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0)) sz=16;
+                else if (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0)) sz=32;
+                else { ok=false; break; }
+                int align = sz;
+                int pad = (align - (off % align)) % align;
+                if (pad != 0) { ok=false; break; } /* would mismatch C layout */
+                off += sz;
+                total += sz;
+            }
+            if (ok && off == total && (total == 64 || total == 32 || total == 16 || total == 8)) return true;
+        }
+        return false;
+    }
+    return false;
+}
+static bool is_sysv_two_scalar_8b_struct(Program *prog, const char *name, size_t len) {
+    return is_sysv_one_or_two_scalar_8b_struct(prog, name, len);
+}
+
+/* MEMORY-class for SysV: >=3 eightbyte scalar fields (no SSEUP) => sret/memory. */
+static bool is_sysv_memory_sret_struct(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!(sd->name_len==len && memcmp(sd->name,name,len)==0)) continue;
+        if (sd->fields.count < 3) return false;
+        for (size_t j=0;j<sd->fields.count;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr) continue;
+            if (!tr->name) return false;
+            bool ok = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
+            if (!ok) return false;
+        }
+        return true; /* >2 eightbytes, all scalar 8B, no SSEUP => MEMORY */
+    }
+    return false;
+}
+
 static bool has_unsupported_extern_aggregate_abi(Program *prog, const char *path) {
     for (size_t i=0;i<prog->funcs.count;i++) {
         FuncDecl *f = prog->funcs.items[i];
         if (!f->is_extern) continue;
         if (is_aggregate_name(prog, f->ret_type.name, f->ret_type.name_len) && !f->ret_type.is_ptr) {
-            fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value return not supported (ABI mismatch risk); use --target c or a C shim\n", path);
-            return true;
+            if (is_sysv_one_or_two_scalar_8b_struct(prog, f->ret_type.name, f->ret_type.name_len)) {
+                /* supported: 2x8B scalar regpair */
+            } else if (is_sysv_memory_sret_struct(prog, f->ret_type.name, f->ret_type.name_len)) {
+                /* supported: MEMORY-class sret return */
+            } else {
+                fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value return not supported (ABI mismatch risk); use --target c or a C shim\n", path);
+                return true;
+            }
         }
         for (size_t j=0;j<f->params.count;j++) {
             TypeRef *tr = &f->params.items[j].type;
             if (!tr->is_ptr && tr->name && is_aggregate_name(prog, tr->name, tr->name_len)) {
-                fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value param not supported (ABI mismatch risk); use --target c or a C shim\n", path);
-                return true;
+                if (is_sysv_one_or_two_scalar_8b_struct(prog, tr->name, tr->name_len)) {
+                    /* supported: 2x8B scalar regpair */
+                } else if (is_sysv_memory_sret_struct(prog, tr->name, tr->name_len)) {
+                    /* supported: MEMORY-class by-value param (stack copy) */
+                } else {
+                    fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value param not supported (ABI mismatch risk); use --target c or a C shim\n", path);
+                    return true;
+                }
             }
         }
     }
@@ -379,6 +494,142 @@ static int bind_extract_struct_fields(const char *buf, const char *struct_name, 
     return n;
 }
 
+static bool bind_flatten_out_fields(const char *buf, const char *struct_name,
+    char *argsbuf3, size_t argsbuf3_sz,
+    char *shim_decl3, size_t shim_decl3_sz,
+    char *shim_post, size_t shim_post_sz,
+    const char *c_access_prefix, /* e.g. "__r" or "__r.in" */
+    int depth) {
+    if (depth > 2) return false;
+    BindField fields[16]; int fn = bind_extract_struct_fields(buf, struct_name, fields, 16);
+    if (fn <= 0) return false;
+    for (int fi=0; fi<fn; fi++) {
+        const char *ft = fields[fi].type;
+        bool ptr = (strchr(ft,'*') != NULL);
+        if (!ptr && strncmp(ft, "struct ", 7) == 0 && !strchr(ft,'[')) {
+            const char *ns = ft + 7; while (*ns==' ') ns++;
+            char ns_buf[128]={0}; strncpy(ns_buf, ns, sizeof(ns_buf)-1);
+            size_t sl=strlen(ns_buf); while(sl>0 && ns_buf[sl-1]==' ') ns_buf[--sl]=0;
+            char nested_prefix[256];
+            snprintf(nested_prefix, sizeof(nested_prefix), "%s.%s", c_access_prefix, fields[fi].name);
+            if (!bind_flatten_out_fields(buf, ns_buf, argsbuf3,argsbuf3_sz, shim_decl3,shim_decl3_sz, shim_post,shim_post_sz, nested_prefix, depth+1))
+                return false;
+            continue;
+        }
+        /* array type? e.g. "int [4]" */
+        const char *lb = strchr(ft, '[');
+        const char *rb = lb ? strchr(lb, ']') : NULL;
+        if (lb && rb && rb > lb+1) {
+            char elem_t[128]={0};
+            size_t el = (size_t)(lb - ft);
+            if (el >= sizeof(elem_t)) el = sizeof(elem_t)-1;
+            memcpy(elem_t, ft, el); elem_t[el]=0;
+            while (el>0 && elem_t[el-1]==' ') elem_t[--el]=0;
+            int cnt = atoi(lb+1);
+            if (cnt <= 0 || cnt > 16) return false;
+            char m[64]; map_c_type_resolved(buf, elem_t, m, sizeof(m));
+            if (strcmp(m,"/*unknown*/")!=0) {
+                char rptr[64];
+                if (strcmp(m,"i64")==0) snprintf(rptr,sizeof(rptr),"*mut i64");
+                else if (strcmp(m,"u64")==0) snprintf(rptr,sizeof(rptr),"*mut u64");
+                else if (strcmp(m,"i32")==0) snprintf(rptr,sizeof(rptr),"*mut i32");
+                else if (strcmp(m,"u32")==0) snprintf(rptr,sizeof(rptr),"*mut u32");
+                else if (strcmp(m,"i16")==0) snprintf(rptr,sizeof(rptr),"*mut i16");
+                else if (strcmp(m,"u16")==0) snprintf(rptr,sizeof(rptr),"*mut u16");
+                else if (strcmp(m,"i8")==0) snprintf(rptr,sizeof(rptr),"*mut i8");
+                else if (strcmp(m,"u8")==0) snprintf(rptr,sizeof(rptr),"*mut u8");
+                else if (strcmp(m,"f64")==0) snprintf(rptr,sizeof(rptr),"*mut f64");
+                else if (strcmp(m,"f32")==0) snprintf(rptr,sizeof(rptr),"*mut f32");
+                else if (strcmp(m,"bool")==0) snprintf(rptr,sizeof(rptr),"*mut bool");
+                else if (strcmp(m,"*char")==0) snprintf(rptr,sizeof(rptr),"*mut *char");
+                else snprintf(rptr,sizeof(rptr),"*mut i64");
+                const char *suffix = c_access_prefix;
+                if (strncmp(suffix, "__r.", 4)==0) suffix = suffix+4;
+                else if (strcmp(suffix, "__r")==0) suffix = "";
+                for (int ai=0; ai<cnt; ai++) {
+                    char flatname[256];
+                    if (suffix[0]) snprintf(flatname,sizeof(flatname),"__out_%s_%s_%d", suffix, fields[fi].name, ai);
+                    else snprintf(flatname,sizeof(flatname),"__out_%s_%d", fields[fi].name, ai);
+                    for (char *pp=flatname; *pp; pp++) if (*pp=='.' || *pp=='[' || *pp==']') *pp='_';
+                    char piece[160]; snprintf(piece,sizeof(piece), "%s%s %s", argsbuf3[0]?", ":"", rptr, flatname);
+                    strncat(argsbuf3, piece, argsbuf3_sz-strlen(argsbuf3)-1);
+                    char pdecl[320]; snprintf(pdecl,sizeof(pdecl), "%s%s* %s", shim_decl3[0]?", ":"", elem_t, flatname);
+                    strncat(shim_decl3, pdecl, shim_decl3_sz-strlen(shim_decl3)-1);
+                    char setline[360]; snprintf(setline,sizeof(setline), "    *%s = %s.%s[%d];\n", flatname, c_access_prefix, fields[fi].name, ai);
+                    strncat(shim_post, setline, shim_post_sz-strlen(shim_post)-1);
+                }
+                continue;
+            }
+            /* array of structs: flatten each element */
+            if (strncmp(elem_t, "struct ", 7) == 0) {
+                const char *es = elem_t + 7; while (*es==' ') es++;
+                char es_buf[128]={0}; strncpy(es_buf, es, sizeof(es_buf)-1);
+                size_t esl=strlen(es_buf); while(esl>0 && es_buf[esl-1]==' ') es_buf[--esl]=0;
+                for (int ai=0; ai<cnt; ai++) {
+                    char nested_prefix[300];
+                    snprintf(nested_prefix, sizeof(nested_prefix), "%s.%s[%d]", c_access_prefix, fields[fi].name, ai);
+                    if (!bind_flatten_out_fields(buf, es_buf, argsbuf3,argsbuf3_sz, shim_decl3,shim_decl3_sz, shim_post,shim_post_sz, nested_prefix, depth+1))
+                        return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        char m[64]; map_c_type_resolved(buf, ft, m, sizeof(m));
+        if (strcmp(m,"/*unknown*/")==0) {
+            /* fnptr field: out as *mut *mut u8 */
+            if (strstr(ft,"(*") && strchr(ft,')')) {
+                const char *suffix = c_access_prefix;
+                if (strncmp(suffix, "__r.", 4)==0) suffix = suffix+4;
+                else if (strcmp(suffix, "__r")==0) suffix = "";
+                char flatname[256];
+                if (suffix[0]) snprintf(flatname,sizeof(flatname),"__out_%s_%s", suffix, fields[fi].name);
+                else snprintf(flatname,sizeof(flatname),"__out_%s", fields[fi].name);
+                for (char *pp=flatname; *pp; pp++) if (*pp=='.' || *pp=='[' || *pp==']') *pp='_';
+                char piece[160]; snprintf(piece,sizeof(piece), "%s*mut *mut u8 %s", argsbuf3[0]?", ":"", flatname);
+                strncat(argsbuf3, piece, argsbuf3_sz-strlen(argsbuf3)-1);
+                char pdecl[320]; snprintf(pdecl,sizeof(pdecl), "%svoid** %s", shim_decl3[0]?", ":"", flatname);
+                strncat(shim_decl3, pdecl, shim_decl3_sz-strlen(shim_decl3)-1);
+                char setline[360]; snprintf(setline,sizeof(setline), "    *%s = (void*)%s.%s;\n", flatname, c_access_prefix, fields[fi].name);
+                strncat(shim_post, setline, shim_post_sz-strlen(shim_post)-1);
+                continue;
+            }
+            return false;
+        }
+        char rptr[64];
+        if (strcmp(m,"i64")==0) snprintf(rptr,sizeof(rptr),"*mut i64");
+        else if (strcmp(m,"u64")==0) snprintf(rptr,sizeof(rptr),"*mut u64");
+        else if (strcmp(m,"i32")==0) snprintf(rptr,sizeof(rptr),"*mut i32");
+        else if (strcmp(m,"u32")==0) snprintf(rptr,sizeof(rptr),"*mut u32");
+        else if (strcmp(m,"i16")==0) snprintf(rptr,sizeof(rptr),"*mut i16");
+        else if (strcmp(m,"u16")==0) snprintf(rptr,sizeof(rptr),"*mut u16");
+        else if (strcmp(m,"i8")==0) snprintf(rptr,sizeof(rptr),"*mut i8");
+        else if (strcmp(m,"u8")==0) snprintf(rptr,sizeof(rptr),"*mut u8");
+        else if (strcmp(m,"f64")==0) snprintf(rptr,sizeof(rptr),"*mut f64");
+        else if (strcmp(m,"f32")==0) snprintf(rptr,sizeof(rptr),"*mut f32");
+        else if (strcmp(m,"bool")==0) snprintf(rptr,sizeof(rptr),"*mut bool");
+        else if (strcmp(m,"*char")==0) snprintf(rptr,sizeof(rptr),"*mut *char");
+        else snprintf(rptr,sizeof(rptr),"*mut i64");
+        /* build a flat out name from access prefix suffix */
+        char flatname[256];
+        /* c_access_prefix like "__r" or "__r.in" -> want "in_x" */
+        const char *suffix = c_access_prefix;
+        if (strncmp(suffix, "__r.", 4)==0) suffix = suffix+4;
+        else if (strcmp(suffix, "__r")==0) suffix = "";
+        if (suffix[0]) snprintf(flatname,sizeof(flatname),"__out_%s_%s", suffix, fields[fi].name);
+        else snprintf(flatname,sizeof(flatname),"__out_%s", fields[fi].name);
+        /* sanitize dots */
+        for (char *pp=flatname; *pp; pp++) if (*pp=='.' || *pp=='[' || *pp==']') *pp='_';
+        char piece[160]; snprintf(piece,sizeof(piece), "%s%s %s", argsbuf3[0]?", ":"", rptr, flatname);
+        strncat(argsbuf3, piece, argsbuf3_sz-strlen(argsbuf3)-1);
+        char pdecl[320]; snprintf(pdecl,sizeof(pdecl), "%s%s* %s", shim_decl3[0]?", ":"", ft, flatname);
+        strncat(shim_decl3, pdecl, shim_decl3_sz-strlen(shim_decl3)-1);
+        char setline[320]; snprintf(setline,sizeof(setline), "    *%s = %s.%s;\n", flatname, c_access_prefix, fields[fi].name);
+        strncat(shim_post, setline, shim_post_sz-strlen(shim_post)-1);
+    }
+    return true;
+}
+
 static bool bind_flatten_struct_fields(const char *buf, const char *struct_name,
     char *argsbuf2, size_t argsbuf2_sz,
     char *shim_decl2, size_t shim_decl2_sz,
@@ -391,7 +642,7 @@ static bool bind_flatten_struct_fields(const char *buf, const char *struct_name,
     for (int fi=0; fi<fn; fi++) {
         const char *ft = fields[fi].type;
         bool ptr = (strchr(ft,'*') != NULL);
-        if (!ptr && strncmp(ft, "struct ", 7) == 0) {
+        if (!ptr && strncmp(ft, "struct ", 7) == 0 && !strchr(ft,'[')) {
             /* nested struct: recurse */
             const char *ns = ft + 7; while (*ns==' ') ns++;
             char ns_buf[128]={0}; strncpy(ns_buf, ns, sizeof(ns_buf)-1);
@@ -402,8 +653,62 @@ static bool bind_flatten_struct_fields(const char *buf, const char *struct_name,
                 return false;
             continue;
         }
+        /* array type? e.g. "int [4]" or "int[4]" */
+        const char *lb = strchr(ft, '[');
+        const char *rb = lb ? strchr(lb, ']') : NULL;
+        if (lb && rb && rb > lb+1) {
+            char elem_t[128]={0};
+            size_t el = (size_t)(lb - ft);
+            if (el >= sizeof(elem_t)) el = sizeof(elem_t)-1;
+            memcpy(elem_t, ft, el); elem_t[el]=0;
+            /* trim */
+            while (el>0 && elem_t[el-1]==' ') elem_t[--el]=0;
+            int cnt = atoi(lb+1);
+            if (cnt <= 0 || cnt > 16) return false;
+            char mape[64]; map_c_type_resolved(buf, elem_t, mape, sizeof(mape));
+            if (strcmp(mape,"/*unknown*/")!=0) {
+                for (int ai=0; ai<cnt; ai++) {
+                    char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mape, *flat_idx);
+                    strncat(argsbuf2, piece, argsbuf2_sz-strlen(argsbuf2)-1);
+                    char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", elem_t, *flat_idx);
+                    strncat(shim_decl2, pdecl, shim_decl2_sz-strlen(shim_decl2)-1);
+                    char setline[320]; snprintf(setline,sizeof(setline), "%s.%s[%d] = a%d; ", c_access_prefix, fields[fi].name, ai, *flat_idx);
+                    strncat(shim_prelude, setline, shim_prelude_sz-strlen(shim_prelude)-1);
+                    (*flat_idx)++;
+                }
+                continue;
+            }
+            /* array of structs: flatten each element */
+            if (strncmp(elem_t, "struct ", 7) == 0) {
+                const char *es = elem_t + 7; while (*es==' ') es++;
+                char es_buf[128]={0}; strncpy(es_buf, es, sizeof(es_buf)-1);
+                size_t esl=strlen(es_buf); while(esl>0 && es_buf[esl-1]==' ') es_buf[--esl]=0;
+                for (int ai=0; ai<cnt; ai++) {
+                    char nested_prefix[300];
+                    snprintf(nested_prefix, sizeof(nested_prefix), "%s.%s[%d]", c_access_prefix, fields[fi].name, ai);
+                    if (!bind_flatten_struct_fields(buf, es_buf, argsbuf2,argsbuf2_sz, shim_decl2,shim_decl2_sz, shim_prelude,shim_prelude_sz, nested_prefix, flat_idx, depth+1))
+                        return false;
+                }
+                continue;
+            }
+            return false;
+        }
         char mappedf[64]; map_c_type_resolved(buf, ft, mappedf, sizeof(mappedf));
-        if (strcmp(mappedf,"/*unknown*/")==0) return false;
+        if (strcmp(mappedf,"/*unknown*/")==0) {
+            /* fnptr field: pass as *mut u8 and cast in shim */
+            if (strstr(ft,"(*") && strchr(ft,')')) {
+                char piece[128]; snprintf(piece,sizeof(piece), "%s*mut u8 a%d", argsbuf2[0]?", ":"", *flat_idx);
+                strncat(argsbuf2, piece, argsbuf2_sz-strlen(argsbuf2)-1);
+                char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%svoid* a%d", shim_decl2[0]?", ":"", *flat_idx);
+                strncat(shim_decl2, pdecl, shim_decl2_sz-strlen(shim_decl2)-1);
+                /* build cast type: replace (*name) not needed since ft is field type like 'int (*)(int)' */
+                char setline[420]; snprintf(setline,sizeof(setline), "%s.%s = (%s)a%d; ", c_access_prefix, fields[fi].name, ft, *flat_idx);
+                strncat(shim_prelude, setline, shim_prelude_sz-strlen(shim_prelude)-1);
+                (*flat_idx)++;
+                continue;
+            }
+            return false;
+        }
         char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mappedf, *flat_idx);
         strncat(argsbuf2, piece, argsbuf2_sz-strlen(argsbuf2)-1);
         char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", ft, *flat_idx);
@@ -456,10 +761,57 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     /* pointers */
     const char *star = strrchr(c, '*');
     if (star) {
+        char base[256]; size_t bl = (size_t)(star - c);
+        if (bl >= sizeof(base)) bl = sizeof(base)-1;
+        memcpy(base, c, bl); base[bl] = 0;
+        /* trim trailing spaces/qualifiers */
+        for (;;) {
+            size_t l = strlen(base);
+            while (l>0 && (base[l-1]==' '||base[l-1]=='\t')) { base[l-1]=0; l--; }
+            if (l>=6 && strcmp(base+l-6, " const")==0) { base[l-6]=0; continue; }
+            if (l>=5 && strcmp(base+l-5, "const")==0 && (l==5 || base[l-6]==' ')) { base[l-5]=0; continue; }
+            if (l>=9 && strcmp(base+l-9, " volatile")==0) { base[l-9]=0; continue; }
+            if (l>=9 && strcmp(base+l-9, " restrict")==0) { base[l-9]=0; continue; }
+            break;
+        }
+        /* trim leading spaces/qualifiers */
+        char *bp = base;
+        for (;;) {
+            while (*bp==' '||*bp=='\t') bp++;
+            if (strncmp(bp, "const ", 6)==0) { bp+=6; continue; }
+            if (strncmp(bp, "volatile ", 9)==0) { bp+=9; continue; }
+            if (strncmp(bp, "restrict ", 9)==0) { bp+=9; continue; }
+            break;
+        }
         /* char* / const char* */
-        if (strstr(c, "char")) { snprintf(out, outsz, "*char"); return; }
-        if (strstr(c, "void")) { snprintf(out, outsz, "*mut u8"); return; }
-        snprintf(out, outsz, "*mut i64"); return;
+        if (strcmp(bp, "char") == 0 || strcmp(bp, "signed char") == 0 || strcmp(bp, "unsigned char") == 0) { snprintf(out, outsz, "*char"); return; }
+        if (strcmp(bp, "void") == 0) { snprintf(out, outsz, "*mut u8"); return; }
+        /* map pointee */
+        char mapped[64] = {0};
+        /* direct map for known primitives */
+        if (strcmp(bp,"int")==0||strcmp(bp,"signed int")==0) snprintf(mapped,sizeof(mapped),"i32");
+        else if (strcmp(bp,"unsigned int")==0||strcmp(bp,"unsigned")==0) snprintf(mapped,sizeof(mapped),"u32");
+        else if (strcmp(bp,"long")==0||strcmp(bp,"long int")==0||strcmp(bp,"long long")==0||strcmp(bp,"long long int")==0) snprintf(mapped,sizeof(mapped),"i64");
+        else if (strcmp(bp,"unsigned long")==0||strcmp(bp,"unsigned long long")==0||strcmp(bp,"unsigned long long int")==0) snprintf(mapped,sizeof(mapped),"u64");
+        else if (strcmp(bp,"short")==0||strcmp(bp,"short int")==0||strcmp(bp,"signed short")==0||strcmp(bp,"signed short int")==0) snprintf(mapped,sizeof(mapped),"i16");
+        else if (strcmp(bp,"unsigned short")==0||strcmp(bp,"unsigned short int")==0) snprintf(mapped,sizeof(mapped),"u16");
+        else if (strcmp(bp,"float")==0) snprintf(mapped,sizeof(mapped),"f32");
+        else if (strcmp(bp,"double")==0) snprintf(mapped,sizeof(mapped),"f64");
+        else if (strcmp(bp,"_Bool")==0||strcmp(bp,"bool")==0) snprintf(mapped,sizeof(mapped),"bool");
+        else if (strcmp(bp,"size_t")==0) snprintf(mapped,sizeof(mapped),"usize");
+        else if (strcmp(bp,"ssize_t")==0||strcmp(bp,"ptrdiff_t")==0||strcmp(bp,"intptr_t")==0) snprintf(mapped,sizeof(mapped),"isize");
+        else if (strcmp(bp,"uintptr_t")==0) snprintf(mapped,sizeof(mapped),"usize");
+        else if (strcmp(bp,"int8_t")==0) snprintf(mapped,sizeof(mapped),"i8");
+        else if (strcmp(bp,"uint8_t")==0) snprintf(mapped,sizeof(mapped),"u8");
+        else if (strcmp(bp,"int16_t")==0) snprintf(mapped,sizeof(mapped),"i16");
+        else if (strcmp(bp,"uint16_t")==0) snprintf(mapped,sizeof(mapped),"u16");
+        else if (strcmp(bp,"int32_t")==0) snprintf(mapped,sizeof(mapped),"i32");
+        else if (strcmp(bp,"uint32_t")==0) snprintf(mapped,sizeof(mapped),"u32");
+        else if (strcmp(bp,"int64_t")==0) snprintf(mapped,sizeof(mapped),"i64");
+        else if (strcmp(bp,"uint64_t")==0) snprintf(mapped,sizeof(mapped),"u64");
+        if (mapped[0]) { snprintf(out, outsz, "*mut %s", mapped); return; }
+        /* unknown pointee: keep opaque pointer (ABI-safe) */
+        snprintf(out, outsz, "*mut u8"); return;
     }
     if (strcmp(c, "void") == 0) { snprintf(out,outsz,"void"); return; }
     if (strcmp(c, "int") == 0 || strcmp(c, "signed int") == 0) { snprintf(out,outsz,"i32"); return; }
@@ -554,7 +906,7 @@ static int cmd_bind(const char *header, const char *out_path) {
             const char *hbase = strrchr(header, '/');
             hbase = hbase ? hbase + 1 : header;
             fprintf(shim, "/* Auto shim for function-pointer callback lowering */\n");
-            fprintf(shim, "#include \"%s\"\n#include <stdint.h>\n#include <stddef.h>\n\n", hbase);
+            fprintf(shim, "#include \"%s\"\n#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n\n", hbase);
         }
     }
     bool shim_used = false;
@@ -633,16 +985,29 @@ static int cmd_bind(const char *header, const char *out_path) {
             bool skip_builtin = (strncmp(name, "__builtin", 9) == 0);
             /* skip function-pointer-heavy signatures (best-effort) */
             bool has_fnptr = (strstr(qual, "(*") != NULL);
+            BindParam _scan[16]; int _sn = bind_extract_params(cur, end, _scan, 16);
             if (!has_fnptr) {
                 /* also detect fnptr params hidden behind typedefs */
-                BindParam _scan[16]; int _sn = bind_extract_params(cur, end, _scan, 16);
                 for (int _si=0; _si<_sn; _si++) { if (strstr(_scan[_si].type, "(*") != NULL) { has_fnptr = true; break; } }
+            }
+            /* K&R/unspecified params: `int foo();` has no ParmVarDecl and empty ().
+             * Binding as zero-arg is unsafe (C treats params as unspecified). */
+            bool unspecified_params = false;
+            if (_sn == 0) {
+                const char *op = strchr(qual, '(');
+                if (op) {
+                    const char *cp = op + 1;
+                    while (*cp==' '||*cp=='\t') cp++;
+                    if (*cp == ')') unspecified_params = true; /* empty () */
+                }
             }
             /* dedupe */
             bool dup = false;
             for (size_t i=0;i<emitted_count && !dup;i++) { if (strcmp(emitted[i], name)==0) dup=true; }
             if (dup || skip_builtin) {
                 /* silently skip duplicates/builtins */
+            } else if (unspecified_params && !has_fnptr) {
+                fprintf(out, "// skipped unspecified-params declaration (K&R/ambiguous; use explicit prototype): %s %s\n", name, qual);
             } else {
                 char retbuf[256]={0}; char argsbuf[1024]={0};
                 bool skip=false;
@@ -754,6 +1119,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                 char shim_decl_params[2048]={0};
                 bool needs_shim = false;
                 bool has_sbv_param = false;
+                bool has_union_sbv_param = false;
                 bool is_variadic = false;
                 if (ae && ae > paren+1) {
                     char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
@@ -828,6 +1194,12 @@ static int cmd_bind(const char *header, const char *out_path) {
                                         idx++; tok=strtok_r(NULL,",", &saveptr);
                                         continue;
                                     }
+                                    if (strncmp(svt, "union ", 6) == 0 && !strchr(svt,'*')) {
+                                        has_union_sbv_param = true; needs_shim = true;
+                                        /* defer to union-bits shim path */
+                                        idx++; tok=strtok_r(NULL,",", &saveptr);
+                                        continue;
+                                    }
                                     skip = true; break;
                                 }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
@@ -894,7 +1266,55 @@ static int cmd_bind(const char *header, const char *out_path) {
                     cur = cur + 22;
                     continue;
                 }
-                if (!skip && retbuf[0] && has_sbv_param && shim && !has_fnptr && !is_variadic) {
+                if (!skip && retbuf[0] && has_union_sbv_param && !has_sbv_param && shim && !has_fnptr && !is_variadic) {
+                    /* union-by-value params: pass as i64 bits (C-layout safe via memcpy in shim; C asserts size<=8) */
+                    BindParam bpu[16]; int bpun = bind_extract_params(cur, end, bpu, 16);
+                    bool okp = true;
+                    char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0}; char shim_prelude[2048]={0};
+                    for (int bi=0; bi<bpun && okp; bi++) {
+                        bool param_ptr = (strchr(bpu[bi].type, '*') != NULL);
+                        bool is_union = (!param_ptr && strncmp(bpu[bi].type,"union ",6)==0);
+                        bool is_struct = (!param_ptr && strncmp(bpu[bi].type,"struct ",7)==0);
+                        if (is_struct) { okp=false; break; } /* mixed union+struct sbv not supported here */
+                        if (is_union) {
+                            char p[160]; snprintf(p,sizeof(p), "%si64 a%d", argsbuf2[0]?", ":"", bi);
+                            strncat(argsbuf2,p,sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                            char d[200]; snprintf(d,sizeof(d), "%sint64_t a%d", shim_decl2[0]?", ":"", bi);
+                            strncat(shim_decl2,d,sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                            char prel[700];
+                            snprintf(prel,sizeof(prel),
+                                "    _Static_assert(sizeof(%s) <= 8, \"union-by-value bits shim supports only <=8 byte unions\");\n"
+                                "    %s __u%d; memset(&__u%d,0,sizeof(__u%d)); "
+                                "{ uint64_t __b%d = (uint64_t)a%d; memcpy(&__u%d,&__b%d,sizeof(__u%d)<sizeof(__b%d)?sizeof(__u%d):sizeof(__b%d)); }\n",
+                                bpu[bi].type,
+                                bpu[bi].type, bi, bi, bi, bi, bi, bi, bi, bi, bi, bi, bi);
+                            strncat(shim_prelude, prel, sizeof(shim_prelude)-strlen(shim_prelude)-1);
+                            char c[64]; snprintf(c,sizeof(c), "%s__u%d", shim_call2[0]?", ":"", bi);
+                            strncat(shim_call2,c,sizeof(shim_call2)-strlen(shim_call2)-1);
+                        } else {
+                            char mapped[64]; map_c_type_resolved(buf, bpu[bi].type, mapped, sizeof(mapped));
+                            if (strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                            char p[128]; snprintf(p,sizeof(p), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                            strncat(argsbuf2,p,sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                            char d[300]; snprintf(d,sizeof(d), "%s%s a%d", shim_decl2[0]?", ":"", bpu[bi].type, bi);
+                            strncat(shim_decl2,d,sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                            char c[64]; snprintf(c,sizeof(c), "%sa%d", shim_call2[0]?", ":"", bi);
+                            strncat(shim_call2,c,sizeof(shim_call2)-strlen(shim_call2)-1);
+                        }
+                    }
+                    if (okp) {
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__bits", name);
+                        fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf2);
+                        fprintf(shim, "%s %s(%s) {\n%s", retc, wname, shim_decl2[0]?shim_decl2:"void", shim_prelude);
+                        if (strcmp(retc, "void") == 0)
+                            fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call2);
+                        else
+                            fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call2);
+                        shim_used = true;
+                    } else {
+                        fprintf(out, "// skipped unsupported signature (union-by-value/complex layout; manual wrapper may be required): %s %s\n", name, qual);
+                    }
+                } else if (!skip && retbuf[0] && has_sbv_param && shim && !has_fnptr && !is_variadic) {
                     /* struct-by-value params: flattened-field shim (C-compatible, no layout assumptions) */
                     BindParam bps4[16]; int bpn4 = bind_extract_params(cur, end, bps4, 16);
                     bool okp = true;
@@ -936,7 +1356,10 @@ static int cmd_bind(const char *header, const char *out_path) {
                             fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call2);
                         shim_used = true;
                     } else {
-                        fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
+                        const char *reason = "unsupported";
+                        if (strstr(qual, "union ") && strstr(qual, "(*)") == NULL) reason = "union-by-value/complex layout";
+                        else if (strstr(qual, "struct ")) reason = "struct-by-value/complex layout";
+                        fprintf(out, "// skipped unsupported signature (%s; manual wrapper may be required): %s %s\n", reason, name, qual);
                     }
                 } else if (!skip && retbuf[0]) {
                     if (is_variadic && !needs_shim) {
@@ -954,6 +1377,39 @@ static int cmd_bind(const char *header, const char *out_path) {
                         shim_used = true;
                     } else {
                         fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, name, argsbuf);
+                    }
+                } else if (!skip && !retbuf[0] && shim && strncmp(retc, "union ", 6) == 0 && !strchr(retc, '*')) {
+                    /* union-by-value return: return as i64 bits (C-layout safe via memcpy; C asserts size<=8) */
+                    BindParam bpr[16]; int bprn = bind_extract_params(cur, end, bpr, 16);
+                    bool okp=true;
+                    char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
+                    for (int bi=0; bi<bprn && okp; bi++) {
+                        bool param_ptr = (strchr(bpr[bi].type, '*') != NULL);
+                        bool is_union = (!param_ptr && strncmp(bpr[bi].type,"union ",6)==0);
+                        bool is_struct = (!param_ptr && strncmp(bpr[bi].type,"struct ",7)==0);
+                        if (is_union || is_struct) { okp=false; break; }
+                        char mapped[64]; map_c_type_resolved(buf, bpr[bi].type, mapped, sizeof(mapped));
+                        if (strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                        char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, bi);
+                        strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                        char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bpr[bi].type, bi);
+                        strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                        char cp[64]; snprintf(cp,sizeof(cp), "%sa%d", shim_call2[0]?", ":"", bi);
+                        strncat(shim_call2, cp, sizeof(shim_call2)-strlen(shim_call2)-1);
+                    }
+                    if (okp) {
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__bits", name);
+                        fprintf(out, "extern \"C\" i64 %s(%s);\n", wname, argsbuf2);
+                        fprintf(shim,
+                            "int64_t %s(%s) {\n"
+                            "    _Static_assert(sizeof(%s) <= 8, \"union-by-value bits shim supports only <=8 byte unions\");\n"
+                            "    %s __r = %s(%s);\n"
+                            "    uint64_t __b = 0; memcpy(&__b, &__r, sizeof(__r));\n"
+                            "    return (int64_t)__b;\n}\n\n",
+                            wname, shim_decl2[0]?shim_decl2:"void", retc, retc, name, shim_call2);
+                        shim_used = true;
+                    } else {
+                        fprintf(out, "// skipped unsupported signature (union-by-value/complex layout; manual wrapper may be required): %s %s\n", name, qual);
                     }
                 } else if (!skip && !retbuf[0] && shim && strncmp(retc, "struct ", 7) == 0 && !strchr(retc, '*')) {
                     /* aggregate-by-value return: generate out-pointer shim */
@@ -973,20 +1429,67 @@ static int cmd_bind(const char *header, const char *out_path) {
                         char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", bi);
                         strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
                     }
-                    if (okp && !any_sbv) {
+                    /* safety: out-pointer byte-copy shim is only safe when field layout matches Relic slot layout (8-byte scalars) */
+                    bool layout_safe = true;
+                    BindField rf[16]; int rfn = 0; char sname_buf[128]={0};
+                    {
+                        const char *sname = retc + 7; while (*sname==' ') sname++;
+                        strncpy(sname_buf,sname,sizeof(sname_buf)-1);
+                        size_t sl=strlen(sname_buf); while(sl>0 && sname_buf[sl-1]==' ') sname_buf[--sl]=0;
+                        rfn = bind_extract_struct_fields(buf, sname_buf, rf, 16);
+                        if (rfn <= 0) layout_safe = false;
+                        for (int fi=0; fi<rfn && layout_safe; fi++) {
+                            char m[64]; map_c_type_resolved(buf, rf[fi].type, m, sizeof(m));
+                            if (!(strcmp(m,"i64")==0 || strcmp(m,"u64")==0 || strcmp(m,"f64")==0 || strncmp(m,"*mut",4)==0 || strcmp(m,"*char")==0)) layout_safe = false;
+                            if (strchr(rf[fi].type,'[') || strchr(rf[fi].type,':')) layout_safe = false;
+                        }
+                    }
+                    if (okp && !any_sbv && layout_safe) {
                         char wname[300]; snprintf(wname, sizeof(wname), "%s__out", name);
                         if (argsbuf2[0]) fprintf(out, "extern \"C\" void %s(*mut u8 out, %s);\n", wname, argsbuf2);
                         else fprintf(out, "extern \"C\" void %s(*mut u8 out);\n", wname);
                         if (shim_decl2[0]) fprintf(shim, "void %s(void* out, %s) { *(%s*)out = %s(%s); }\n\n", wname, shim_decl2, retc, name, shim_call2);
                         else fprintf(shim, "void %s(void* out) { *(%s*)out = %s(); }\n\n", wname, retc, name);
                         shim_used = true;
+                    } else if (okp && !any_sbv && !layout_safe) {
+                        /* field-wise out shim for non-8B-safe layouts (C-layout safe) */
+                        bool okf = (rfn > 0);
+                        char argsbuf3[1024]={0}; char shim_decl3[2048]={0}; char shim_post[2048]={0};
+                        /* inputs */
+                        for (int bi=0; bi<bpn3 && okf; bi++) {
+                            char mapped[64]; map_c_type_resolved(buf, bps3[bi].type, mapped, sizeof(mapped));
+                            if (strcmp(mapped,"/*unknown*/")==0) { okf=false; break; }
+                            char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf3[0]?", ":"", mapped, bi);
+                            strncat(argsbuf3, piece, sizeof(argsbuf3)-strlen(argsbuf3)-1);
+                            char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl3[0]?", ":"", bps3[bi].type, bi);
+                            strncat(shim_decl3, pdecl, sizeof(shim_decl3)-strlen(shim_decl3)-1);
+                        }
+                        /* out fields (flatten nested structs) */
+                        if (okf) {
+                            if (!bind_flatten_out_fields(buf, sname_buf, argsbuf3,sizeof(argsbuf3), shim_decl3,sizeof(shim_decl3), shim_post,sizeof(shim_post), "__r", 0)) okf=false;
+                        }
+                        if (okf) {
+                            char wname[300]; snprintf(wname, sizeof(wname), "%s__out", name);
+                            fprintf(out, "extern \"C\" void %s(%s);\n", wname, argsbuf3);
+                            fprintf(shim, "void %s(%s) { %s __r = %s(%s);\n%s}\n\n", wname, shim_decl3[0]?shim_decl3:"void", retc, name, shim_call2, shim_post);
+                            shim_used = true;
+                        } else {
+                            const char *reason = "struct-by-value/complex layout";
+                            fprintf(out, "// skipped unsupported signature (%s; manual wrapper may be required): %s %s\n", reason, name, qual);
+                        }
                     } else {
-                        fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
+                        const char *reason = "unsupported";
+                        if (strstr(qual, "union ") && strstr(qual, "(*)") == NULL) reason = "union-by-value/complex layout";
+                        else if (strstr(qual, "struct ")) reason = "struct-by-value/complex layout";
+                        fprintf(out, "// skipped unsupported signature (%s; manual wrapper may be required): %s %s\n", reason, name, qual);
                     }
                 } else if (skip && is_variadic) {
                     fprintf(out, "// skipped variadic (manual wrapper/shim may be required): %s %s\n", name, qual);
                 } else if (skip) {
-                    fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
+                    const char *reason = "unsupported";
+                    if (strstr(qual, "union ") && strstr(qual, "(*)") == NULL) reason = "union-by-value/complex layout";
+                    else if (strstr(qual, "struct ") && strstr(qual, "(*)") == NULL) reason = "struct-by-value/complex layout";
+                    fprintf(out, "// skipped unsupported signature (%s; manual wrapper may be required): %s %s\n", reason, name, qual);
                 } else {
                     fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
                 }

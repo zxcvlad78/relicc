@@ -59,6 +59,46 @@
 
 ## Recent verified additions
 - `[7r]` bind struct-by-value param: C-compatible flattened-field shim (scalar fields extracted from clang AST), cross-target C/native (-Wall -Werror).
+- `[7u]` nested struct-by-value param flat shim (cross-target).
+- `[7v]` fixed-size scalar-array field sbv flat shim; opaque sbv safely skipped (cross-target).
+- `[7w]` bitfield sbv flat shim (C-side assignment) verified; union-by-value param/return lowered via C-layout-safe bits shim (`__bits`, memcpy + `_Static_assert(sizeof<=8)`, cross-target).
+- `[7x]` HFA-like double-field sbv flat shim verified; union return bits shim verified (cross-target round-trip).
+- `[7z]` non-8B struct-by-value return lowered via field-wise out-param C shim (C-layout safe, cross-target; prevents prior C=42/native=20 mismatch). 8B-safe cases keep out-pointer shim (`[7t]`).
+- `[7za]` nested non-8B struct-by-value return lowered via flattened field-wise out-param C shim (cross-target).
+- `[7zb]` mixed int/double struct-by-value return lowered via field-wise out-param C shim (cross-target); struct containing union field remains safe-skip (no-silent-miscompile).
+- `[7zc]` >8B union-by-value: bits shim emitted with C `_Static_assert(sizeof<=8)` (explicit compile-time diagnostic, no silent miscompile); other symbols remain usable cross-target.
+- `[7zd]` array-field struct-by-value return lowered via field-wise out-param C shim (cross-target).
+- `[7ze]` array-of-structs sbv param/return lowered via flattened field-wise C shims (cross-target).
+- `[7zf]` fnptr-field inside struct-by-value param lowered via flat shim (`*mut u8` + C cast, cross-target).
+- `[7zg]` fnptr-field inside struct-by-value return lowered via field-wise out shim (`*mut *mut u8` out, cross-target).
+
+- `[7zh]` HFA-like f64 struct return (`struct V2{double x,y}`) lowered via 8B-safe out-pointer C shim (cross-target). Also fixed native IR float typing for struct field reads (`expr_is_float` handles field access) so f64 field arithmetic works on native.
+- `[6ab]` large (24B, MEMORY-class) extern aggregate-by-value: native explicit diagnostic (no silent miscompile), C backend ok (cross-target).
+- `[6ac]` HFA (f64 x2) extern aggregate-by-value: native explicit diagnostic (no silent miscompile), C backend ok; shim path covered by `[7zh]`.
+- `[6aa]/[6au]` direct extern aggregate-by-value 2x8B INTEGER regpair (i64/u64/ptr, incl. ptr+i64) supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6ac]` direct extern aggregate-by-value 2x8B SSE/HFA regpair (f64/f64) supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6ad]` direct extern aggregate-by-value 1-eightbyte scalar (INTEGER/SSE) param+return supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6ae]` direct extern mixed INTEGER+SSE 2x8B regpair (e.g. `{i64,f64}`) param+return supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6af]` packed 2x`i32`/`u32` aggregate-by-value (1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity (incl. negative i32). Other non-8B-scalar/complex cases (e.g. `{i32,i32,i32}`, `{i32}`) remain explicitly guarded with diagnostic (no silent miscompile).
+- `[6ag]` packed 4x`i16`/`u16` aggregate-by-value (1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity (incl. negative i16).
+- `[6ah]` packed 8x`i8`/`u8` aggregate-by-value (1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6ai]` mixed-small-field packed aggregates totaling 1 eightbyte (e.g. `{i32,i16,i16}`) supported on native SysV x86_64 via LE pack/unpack (no shim), cross-target parity. Padded/ambiguous C-layout mixed-small cases (e.g. `{i16,i32,i16}`) are explicitly guarded (no silent miscompile; evidence: native!=C mismatch before guard).
+- `[6as]` mixed-size `{i64,i32}`/`{i32,i64}` aggregate-by-value (2-eightbyte, padding/layout) remains explicitly guarded (no silent miscompile).
+- `[6ar]` mixed `f32`+int 1-eightbyte aggregate-by-value (`{f32,i32}`) remains explicitly guarded (no silent miscompile). Attempted lowering showed native/C mismatch; reverted to guard.
+- `[6ao]` mixed-small no-padding aggregate `{i8,i8,i16}` supported (32-bit, 1 INTEGER eightbyte) with C/native parity; padded `{i8,i16}` remains explicitly guarded (no silent miscompile).
+- `[6an]` mixed-small no-padding aggregate `{i16,i8,i8}` (32-bit, 1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity (incl. negative).
+- `[6am]` 1-field small-int aggregate-by-value (e.g. `{i8}`/small-int, 1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity (incl. negative).
+- `[6aq]` packed 2x`i8` aggregate-by-value (16-bit payload in 1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6al]` packed 4x`i8` aggregate-by-value (32-bit payload in 1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity.
+- `[6ak]` packed 2x`i16` aggregate-by-value (32-bit payload in 1 INTEGER eightbyte, LE pack/unpack) supported on native SysV x86_64 (no shim), cross-target parity (incl. negative).
+- `[6aj]` 2x`f32` packed aggregate-by-value (1 SSE eightbyte, LE pack/unpack via f32-bits) supported on native SysV x86_64 (no shim), cross-target parity. Remaining unsupported/complex classifications (other packings/sizes/layouts, bitfield/union/opaque/complex/full classifier) still explicitly guarded (no silent miscompile).
+- `[7zi]` bind safety: K&R/unspecified-params C declarations (`int foo();`, empty `()`, no prototype) are skipped with explicit diagnostic (no misbind as zero-arg).
+- `[7zj]` bind safety: opaque forward-decl struct-by-value signatures are skipped with explicit diagnostic (no misbind), while subsequent valid signatures still bind.
+- `[7zn]` bind fix: const-qualified typed pointers map to correct pointee (`const int*` -> `*mut i32`, not `*mut i64` misbind); unknown pointee falls back to opaque `*mut u8`.
+- `[7zm]` bind safety: function-like/object macros are not misbound as extern decls; real function declarations still bind.
+- `[7zl]` bind safety: unsupported `__int128` signatures skipped with explicit diagnostic (no misbind), while subsequent valid signatures still bind.
+- `[7zk]` bind safety: common C typedefs (`long`/`unsigned long`/`size_t`) mapped for x86_64 Linux SysV; unsupported `long double` signatures skipped with explicit diagnostic (no misbind).
+- `[6ab]/[6ap]/[6at]` MEMORY-class (>=3 eightbyte scalars, 8B scalar fields; verified 3x i64, 4x i64, 3x f64) aggregate return via sret + by-value param (stack copy) supported on native SysV x86_64 (no shim), cross-target parity. Unsupported/complex aggregate classifications remain explicitly guarded (no silent miscompile).
 
 ## Production contract
 - **Production-ready (verified subset):** native x86_64 Linux + C backend parity on `tests/smoke_full.sh` (green). This is the enforced gate.

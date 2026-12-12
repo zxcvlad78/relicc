@@ -144,6 +144,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (ins->op == IR_OP_DIV) emit_store_temp(out, f, "%rax", ins->dst);
                 else emit_store_temp(out, f, "%rdx", ins->dst);
                 break;
+            case IR_OP_AND:
+            case IR_OP_OR:
+            case IR_OP_XOR:
+                emit_load_temp(out, f, ins->a, "%rax");
+                emit_load_temp(out, f, ins->b, "%rcx");
+                if (ins->op == IR_OP_AND) fprintf(out, "    andq %%rcx, %%rax\n");
+                else if (ins->op == IR_OP_OR) fprintf(out, "    orq %%rcx, %%rax\n");
+                else fprintf(out, "    xorq %%rcx, %%rax\n");
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            case IR_OP_SHL:
+            case IR_OP_SHR:
+                emit_load_temp(out, f, ins->a, "%rax");
+                emit_load_temp(out, f, ins->b, "%rcx");
+                if (ins->op == IR_OP_SHL) fprintf(out, "    shlq %%cl, %%rax\n");
+                else fprintf(out, "    sarq %%cl, %%rax\n");
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
             case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE: {
                 emit_load_temp(out, f, ins->a, "%rax");
                 emit_load_temp(out, f, ins->b, "%rcx");
@@ -192,6 +210,18 @@ static void emit_func(FILE *out, IRFunc *f) {
             case IR_OP_F32_TO_F64:
                 /* slots store f64-bitpattern; f32 is represented as float-precision double */
                 fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->a), 0));
+                fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
+                break;
+            case IR_OP_F64_TO_F32BITS:
+                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->a), 0));
+                fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
+                fprintf(out, "    movd %%xmm0, %%eax\n");
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            case IR_OP_F32BITS_TO_F64:
+                emit_load_temp(out, f, ins->a, "%rax");
+                fprintf(out, "    movd %%eax, %%xmm0\n");
+                fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
                 fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
                 break;
             case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE: {
@@ -290,28 +320,39 @@ static void emit_func(FILE *out, IRFunc *f) {
                 /* first pass: count stack args */
                 int gp_c=0, fp_c=0;
                 for (size_t k=0;k<n;k++){
+                    int ms = (ins->arg_mem_slots ? ins->arg_mem_slots[k] : 0);
+                    if (ms > 0) { stack_words += ms; continue; } /* MEMORY: stack only */
                     bool isf = ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k]);
                     if (isf) { if (fp_c >= 8) stack_words++; fp_c++; }
                     else { if (gp_c >= 6) stack_words++; gp_c++; }
                 }
                 int pad = (stack_words % 2 == 1) ? 1 : 0; /* align to 16 */
                 if (pad) fprintf(out, "    subq $8, %%rsp\n");
-                /* push stack args in reverse order */
-                for (int pass = 0; pass < 2; pass++) {
-                    /* pass 0: count to find reverse, pass 1: actually push */
-                }
                 /* collect stack arg indices in order */
-                int stack_idx[64]; int stack_isf[64]; int stack_f32[64]; int stack_count=0;
+                int stack_idx[64]; int stack_isf[64]; int stack_f32[64]; int stack_mem[64]; int stack_count=0;
                 gp_c=0; fp_c=0;
                 for (size_t k=0;k<n;k++){
+                    int ms = (ins->arg_mem_slots ? ins->arg_mem_slots[k] : 0);
+                    if (ms > 0) {
+                        if (stack_count < 64) { stack_idx[stack_count]=(int)k; stack_isf[stack_count]=0; stack_f32[stack_count]=0; stack_mem[stack_count]=ms; stack_count++; }
+                        continue;
+                    }
                     bool isf = ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k]);
                     bool isf32 = isf && ins->arg_type_kinds && ins->arg_type_kinds[k] == TY_F32;
-                    if (isf) { if (fp_c >= 8 && stack_count < 64) { stack_idx[stack_count]= (int)k; stack_isf[stack_count]=1; stack_f32[stack_count]=isf32?1:0; stack_count++; } fp_c++; }
-                    else { if (gp_c >= 6 && stack_count < 64) { stack_idx[stack_count]=(int)k; stack_isf[stack_count]=0; stack_f32[stack_count]=0; stack_count++; } gp_c++; }
+                    if (isf) { if (fp_c >= 8 && stack_count < 64) { stack_idx[stack_count]= (int)k; stack_isf[stack_count]=1; stack_f32[stack_count]=isf32?1:0; stack_mem[stack_count]=0; stack_count++; } fp_c++; }
+                    else { if (gp_c >= 6 && stack_count < 64) { stack_idx[stack_count]=(int)k; stack_isf[stack_count]=0; stack_f32[stack_count]=0; stack_mem[stack_count]=0; stack_count++; } gp_c++; }
                 }
                 for (int si = stack_count - 1; si >= 0; si--) {
                     int k = stack_idx[si];
-                    if (stack_isf[si]) {
+                    if (stack_mem[si] > 0) {
+                        /* MEMORY-class aggregate: copy N 8-byte slots to stack (field0 at lowest addr) */
+                        int ms = stack_mem[si];
+                        emit_load_temp(out, f, ins->args[k], "%r10"); /* base addr = field0 (lowest) */
+                        for (int mi = ms - 1; mi >= 0; mi--) {
+                            fprintf(out, "    movq %d(%%r10), %%rax\n", mi * 8);
+                            fprintf(out, "    pushq %%rax\n");
+                        }
+                    } else if (stack_isf[si]) {
                         /* pass float stack arg as 8-byte */
                         fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot(f, ins->args[k]), 0));
                         if (stack_f32[si]) fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
@@ -325,6 +366,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 /* register args */
                 gp_n = 0; fp_n = 0;
                 for (size_t k = 0; k < n; k++) {
+                    int ms = (ins->arg_mem_slots ? ins->arg_mem_slots[k] : 0);
+                    if (ms > 0) continue; /* MEMORY: no registers */
                     bool isf = ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k]);
                     if (isf) {
                         if (fp_n < 8) {
@@ -350,7 +393,23 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 fprintf(out, "    call %s\n", ins->call_name);
                 if (stack_words + pad > 0) fprintf(out, "    addq $%d, %%rsp\n", (stack_words + pad) * 8);
-                if (is_float_kind(ins->call_ret_kind)) {
+                if (ins->call_ret_agg2 == 1 || ins->call_ret_agg2 == 2) {
+                    /* SysV: 1-2 eightbytes. INTEGER->rax/rdx, SSE->xmm0/xmm1 */
+                    int gp_idx = 0; int fp_idx = 0;
+                    int dsts[2] = { ins->dst, ins->b };
+                    for (int ri=0; ri<ins->call_ret_agg2; ri++) {
+                        TypeKind rk = ins->call_ret_agg2_kinds[ri];
+                        if (is_float_kind(rk)) {
+                            const char *xr = (fp_idx==0) ? "%xmm0" : "%xmm1";
+                            fprintf(out, "    movsd %s, %d(%%rbp)\n", xr, slot_offset(temp_slot(f, dsts[ri]), 0));
+                            fp_idx++;
+                        } else {
+                            const char *gr = (gp_idx==0) ? "%rax" : "%rdx";
+                            emit_store_temp(out, f, gr, dsts[ri]);
+                            gp_idx++;
+                        }
+                    }
+                } else if (is_float_kind(ins->call_ret_kind)) {
                     if (ins->call_ret_kind == TY_F32) {
                         fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
                         fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot(f, ins->dst), 0));
