@@ -57,6 +57,9 @@
 - Explicit limits: float support is a minimal slice (f32/f64 types/bind/mapping, native SysV XMM arg/return/call pass-through, f64 literals + basic arith/compare, int<->f64 casts, f32<->f64 casts via `as`; f32 values carried as float-precision in f64 slots internally). No f32 literal suffix, no full float math stdlib, NaN/edge semantics beyond basic ucomisd. Macro-heavy/ambiguous/unknown-typedef C signatures may be safely skipped/manual wrapper; native >6 integer/pointer args/params supported via SysV stack spill (verified); native aggregate ABI is simplified sret/pointer-based (covered-case proof).
 
 
+## Recent verified additions
+- `[7r]` bind struct-by-value param: C-compatible flattened-field shim (scalar fields extracted from clang AST), cross-target C/native (-Wall -Werror).
+
 ## Production contract
 - **Production-ready (verified subset):** native x86_64 Linux + C backend parity on `tests/smoke_full.sh` (green). This is the enforced gate.
 - **Guaranteed behavior in verified scope:** no silent miscompile on guarded unsupported native paths (explicit diagnostics), safe bind skip/comment for unsupported/ambiguous signatures.

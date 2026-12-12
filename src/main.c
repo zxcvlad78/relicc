@@ -309,6 +309,7 @@ static int cmd_run(const char *path, const char *target) {
 }
 
 static void map_c_type(const char *c, char *out, size_t outsz);
+static void map_c_type_resolved(const char *buf, const char *c, char *out, size_t outsz);
 
 static bool bind_resolve_typedef_once(const char *buf, const char *name, char *out, size_t outsz) {
     char needle[300];
@@ -376,6 +377,42 @@ static int bind_extract_struct_fields(const char *buf, const char *struct_name, 
         p = fend;
     }
     return n;
+}
+
+static bool bind_flatten_struct_fields(const char *buf, const char *struct_name,
+    char *argsbuf2, size_t argsbuf2_sz,
+    char *shim_decl2, size_t shim_decl2_sz,
+    char *shim_prelude, size_t shim_prelude_sz,
+    const char *c_access_prefix, /* e.g. "__sv0" or "__sv0.in" */
+    int *flat_idx, int depth) {
+    if (depth > 2) return false;
+    BindField fields[16]; int fn = bind_extract_struct_fields(buf, struct_name, fields, 16);
+    if (fn <= 0) return false;
+    for (int fi=0; fi<fn; fi++) {
+        const char *ft = fields[fi].type;
+        bool ptr = (strchr(ft,'*') != NULL);
+        if (!ptr && strncmp(ft, "struct ", 7) == 0) {
+            /* nested struct: recurse */
+            const char *ns = ft + 7; while (*ns==' ') ns++;
+            char ns_buf[128]={0}; strncpy(ns_buf, ns, sizeof(ns_buf)-1);
+            size_t sl=strlen(ns_buf); while(sl>0 && ns_buf[sl-1]==' ') ns_buf[--sl]=0;
+            char nested_prefix[256];
+            snprintf(nested_prefix, sizeof(nested_prefix), "%s.%s", c_access_prefix, fields[fi].name);
+            if (!bind_flatten_struct_fields(buf, ns_buf, argsbuf2,argsbuf2_sz, shim_decl2,shim_decl2_sz, shim_prelude,shim_prelude_sz, nested_prefix, flat_idx, depth+1))
+                return false;
+            continue;
+        }
+        char mappedf[64]; map_c_type_resolved(buf, ft, mappedf, sizeof(mappedf));
+        if (strcmp(mappedf,"/*unknown*/")==0) return false;
+        char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mappedf, *flat_idx);
+        strncat(argsbuf2, piece, argsbuf2_sz-strlen(argsbuf2)-1);
+        char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", ft, *flat_idx);
+        strncat(shim_decl2, pdecl, shim_decl2_sz-strlen(shim_decl2)-1);
+        char setline[320]; snprintf(setline,sizeof(setline), "%s.%s = a%d; ", c_access_prefix, fields[fi].name, *flat_idx);
+        strncat(shim_prelude, setline, shim_prelude_sz-strlen(shim_prelude)-1);
+        (*flat_idx)++;
+    }
+    return true;
 }
 
 static bool bind_resolve_typedef(const char *buf, const char *name, char *out, size_t outsz) {
@@ -783,7 +820,16 @@ static int cmd_bind(const char *header, const char *out_path) {
                                         strncpy(tcopy, bps_txt[idx].type, sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
                                     }
                                 }
-                                if (strcmp(mapped, "/*unknown*/") == 0) { skip = true; break; }
+                                if (strcmp(mapped, "/*unknown*/") == 0) {
+                                    const char *svt = (idx < bpn_txt && bps_txt[idx].type[0]) ? bps_txt[idx].type : tcopy;
+                                    if (strncmp(svt, "struct ", 7) == 0 && !strchr(svt,'*')) {
+                                        has_sbv_param = true; needs_shim = true;
+                                        /* defer to flat-shim path; skip normal arg append */
+                                        idx++; tok=strtok_r(NULL,",", &saveptr);
+                                        continue;
+                                    }
+                                    skip = true; break;
+                                }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
                                 strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
                                 char callpiece[64]; snprintf(callpiece,sizeof(callpiece), "%sa%d", shim_call[0]?", ":"", idx);
@@ -849,15 +895,49 @@ static int cmd_bind(const char *header, const char *out_path) {
                     continue;
                 }
                 if (!skip && retbuf[0] && has_sbv_param && shim && !has_fnptr && !is_variadic) {
-                    /* struct-by-value params: ref-pointer shim */
-                    char wname[300]; snprintf(wname, sizeof(wname), "%s__ref", name);
-                    fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf);
-                    fprintf(shim, "%s %s(%s) {\n", retc, wname, shim_decl_params[0]?shim_decl_params:"void");
-                    if (strcmp(retc, "void") == 0)
-                        fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call);
-                    else
-                        fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call);
-                    shim_used = true;
+                    /* struct-by-value params: flattened-field shim (C-compatible, no layout assumptions) */
+                    BindParam bps4[16]; int bpn4 = bind_extract_params(cur, end, bps4, 16);
+                    bool okp = true;
+                    char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0}; char shim_prelude[2048]={0};
+                    int flat_idx = 0;
+                    for (int bi=0; bi<bpn4 && okp; bi++) {
+                        bool param_ptr = (strchr(bps4[bi].type, '*') != NULL);
+                        bool param_sv = (!param_ptr && (strncmp(bps4[bi].type,"struct ",7)==0));
+                        if (param_sv) {
+                            const char *sname = bps4[bi].type + 7;
+                            while (*sname==' ') sname++;
+                            char sname_buf[128]={0}; strncpy(sname_buf, sname, sizeof(sname_buf)-1);
+                            size_t sl=strlen(sname_buf); while(sl>0 && sname_buf[sl-1]==' ') sname_buf[--sl]=0;
+                            char struct_arg[64]; snprintf(struct_arg,sizeof(struct_arg),"__sv%d", bi);
+                            char pline[256]; snprintf(pline,sizeof(pline),"    %s %s; ", bps4[bi].type, struct_arg);
+                            strncat(shim_prelude, pline, sizeof(shim_prelude)-strlen(shim_prelude)-1);
+                            if (!bind_flatten_struct_fields(buf, sname_buf, argsbuf2,sizeof(argsbuf2), shim_decl2,sizeof(shim_decl2), shim_prelude,sizeof(shim_prelude), struct_arg, &flat_idx, 0)) { okp=false; break; }
+                            char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%s%s", shim_call2[0]?", ":"", struct_arg);
+                            strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                        } else {
+                            char mapped[64]; map_c_type_resolved(buf, bps4[bi].type, mapped, sizeof(mapped));
+                            if (strcmp(mapped,"/*unknown*/")==0) { okp=false; break; }
+                            char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf2[0]?", ":"", mapped, flat_idx);
+                            strncat(argsbuf2, piece, sizeof(argsbuf2)-strlen(argsbuf2)-1);
+                            char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl2[0]?", ":"", bps4[bi].type, flat_idx);
+                            strncat(shim_decl2, pdecl, sizeof(shim_decl2)-strlen(shim_decl2)-1);
+                            char cpiece[64]; snprintf(cpiece,sizeof(cpiece), "%sa%d", shim_call2[0]?", ":"", flat_idx);
+                            strncat(shim_call2, cpiece, sizeof(shim_call2)-strlen(shim_call2)-1);
+                            flat_idx++;
+                        }
+                    }
+                    if (okp && flat_idx >= 0) {
+                        char wname[300]; snprintf(wname, sizeof(wname), "%s__flat", name);
+                        fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf2);
+                        fprintf(shim, "%s %s(%s) {\n%s\n", retc, wname, shim_decl2[0]?shim_decl2:"void", shim_prelude);
+                        if (strcmp(retc, "void") == 0)
+                            fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call2);
+                        else
+                            fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call2);
+                        shim_used = true;
+                    } else {
+                        fprintf(out, "// skipped unsupported signature (manual wrapper may be required): %s %s\n", name, qual);
+                    }
                 } else if (!skip && retbuf[0]) {
                     if (is_variadic && !needs_shim) {
                         fprintf(out, "extern \"C\" %s %s(%s%s...);\n", retbuf, name, argsbuf, argsbuf[0] ? ", " : "");

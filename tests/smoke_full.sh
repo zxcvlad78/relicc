@@ -797,30 +797,36 @@ cc -no-pie -O2 -o build/use_tdchain_n build/use_tdchain.s build/tdchain_impl.c
 set +e; ./build/use_tdchain_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[7r] bind safe skip for struct-by-value signature (manual wrapper path, cross-target)"
+echo "[7r] bind struct-by-value param flat shim (C-compatible, cross-target)"
 cat > build/sbv.h << 'H'
 typedef struct Pair { int a; int b; } Pair;
 int sum_pair(Pair p);
 int ok42(void);
 H
 "$BIN" bind build/sbv.h -o build/sbv.rl
-grep -q 'skipped unsupported signature' build/sbv.rl
+grep -F -q 'extern "C" i32 sum_pair__flat(i32 a0, i32 a1);' build/sbv.rl
 grep -F -q 'extern "C" i32 ok42();' build/sbv.rl
+[ -f build/sbv.rl.shim.c ]
 cat > build/sbv_impl.c << 'C'
-typedef struct Pair { int a; int b; } Pair;
+#include "sbv.h"
 int sum_pair(Pair p){ return p.a + p.b; }
 int ok42(void){ return 42; }
 C
 cat > build/use_sbv.rl << 'RL'
 import "sbv.rl";
-i32 main() { ok42() }
+i32 main() {
+    mut i32 a = sum_pair__flat(20, 22);
+    mut i32 b = ok42();
+    if (a == 42) { return b; }
+    0
+}
 RL
 "$BIN" emit-c build/use_sbv.rl -o build/use_sbv.c
-cc -Wall -Werror -O2 -o build/use_sbv_c build/use_sbv.c build/sbv_impl.c
+cc -Wall -Werror -O2 -Ibuild -o build/use_sbv_c build/use_sbv.c build/sbv_impl.c build/sbv.rl.shim.c
 set +e; ./build/use_sbv_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 "$BIN" emit-asm build/use_sbv.rl -o build/use_sbv.s
-cc -no-pie -O2 -o build/use_sbv_n build/use_sbv.s build/sbv_impl.c
+cc -no-pie -O2 -Ibuild -o build/use_sbv_n build/use_sbv.s build/sbv_impl.c build/sbv.rl.shim.c
 set +e; ./build/use_sbv_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
@@ -928,6 +934,32 @@ set +e; ./build/use_sbvret_c; rc=$?; set -e
 "$BIN" emit-asm build/use_sbvret.rl -o build/use_sbvret.s
 cc -no-pie -O2 -Ibuild -o build/use_sbvret_n build/use_sbvret.s build/sbvret_impl.c build/sbvret.rl.shim.c
 set +e; ./build/use_sbvret_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7u] bind nested struct-by-value param flat shim (cross-target)"
+cat > build/sbvn.h << 'H'
+struct Inner { int x; int y; };
+struct Outer { struct Inner in; int z; };
+int sum_outer(struct Outer o);
+H
+"$BIN" bind build/sbvn.h -o build/sbvn.rl
+grep -F -q 'extern "C" i32 sum_outer__flat(i32 a0, i32 a1, i32 a2);' build/sbvn.rl
+[ -f build/sbvn.rl.shim.c ]
+cat > build/sbvn_impl.c << 'C'
+#include "sbvn.h"
+int sum_outer(struct Outer o){ return o.in.x + o.in.y + o.z; }
+C
+cat > build/use_sbvn.rl << 'RL'
+import "sbvn.rl";
+i32 main() { sum_outer__flat(10, 12, 20) }
+RL
+"$BIN" emit-c build/use_sbvn.rl -o build/use_sbvn.c
+cc -Wall -Werror -O2 -Ibuild -o build/use_sbvn_c build/use_sbvn.c build/sbvn_impl.c build/sbvn.rl.shim.c
+set +e; ./build/use_sbvn_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_sbvn.rl -o build/use_sbvn.s
+cc -no-pie -O2 -Ibuild -o build/use_sbvn_n build/use_sbvn.s build/sbvn_impl.c build/sbvn.rl.shim.c
+set +e; ./build/use_sbvn_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
 echo "[8] stdlib import (c + native)"
