@@ -336,6 +336,48 @@ static bool bind_resolve_typedef_once(const char *buf, const char *name, char *o
     return false;
 }
 
+typedef struct { char name[64]; char type[128]; } BindField;
+
+static int bind_extract_struct_fields(const char *buf, const char *struct_name, BindField *out, int max_out) {
+    /* find RecordDecl with this name */
+    char needle[300];
+    snprintf(needle, sizeof(needle), "\"kind\": \"RecordDecl\"");
+    const char *cur = buf;
+    const char *rec = NULL; const char *rec_end = NULL;
+    while ((cur = strstr(cur, needle)) != NULL) {
+        const char *next = strstr(cur + 20, "\"kind\": \"RecordDecl\"");
+        const char *end = next ? next : buf + strlen(buf);
+        /* make sure this is the definition (has FieldDecl) and name matches */
+        char nneedle[300]; snprintf(nneedle, sizeof(nneedle), "\"name\": \"%s\"", struct_name);
+        const char *nm = strstr(cur, nneedle);
+        if (nm && nm < end) {
+            /* also ensure there is a FieldDecl inside */
+            const char *fd = strstr(cur, "\"kind\": \"FieldDecl\"");
+            if (fd && fd < end) { rec = cur; rec_end = end; break; }
+        }
+        cur = cur + 20;
+    }
+    if (!rec) return 0;
+    int n = 0;
+    const char *p = rec;
+    while (n < max_out) {
+        const char *fd = strstr(p, "\"kind\": \"FieldDecl\"");
+        if (!fd || fd >= rec_end) break;
+        /* bounds: next FieldDecl or rec_end */
+        const char *nextfd = strstr(fd + 20, "\"kind\": \"FieldDecl\"");
+        const char *fend = (nextfd && nextfd < rec_end) ? nextfd : rec_end;
+        memset(&out[n], 0, sizeof(out[n]));
+        const char *nm = strstr(fd, "\"name\": \"");
+        if (nm && nm < fend) { nm += 9; const char *e=strchr(nm,'"'); if(e&&e<fend){ size_t l=(size_t)(e-nm); if(l>=sizeof(out[n].name)) l=sizeof(out[n].name)-1; memcpy(out[n].name,nm,l); out[n].name[l]=0; } }
+        const char *qt = strstr(fd, "\"desugaredQualType\": \"");
+        if (qt && qt < fend) { qt += 22; } else { qt = strstr(fd, "\"qualType\": \""); if (qt && qt < fend) qt += 13; else qt=NULL; }
+        if (qt) { const char *e=strchr(qt,'"'); if(e&&e<fend){ size_t l=(size_t)(e-qt); if(l>=sizeof(out[n].type)) l=sizeof(out[n].type)-1; memcpy(out[n].type,qt,l); out[n].type[l]=0; } }
+        if (out[n].name[0] && out[n].type[0]) n++;
+        p = fend;
+    }
+    return n;
+}
+
 static bool bind_resolve_typedef(const char *buf, const char *name, char *out, size_t outsz) {
     /* resolve typedef chain (depth-limited) */
     char cur_name[256]; strncpy(cur_name, name, sizeof(cur_name)-1); cur_name[sizeof(cur_name)-1]=0;
@@ -674,6 +716,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                 char shim_call[2048]={0};
                 char shim_decl_params[2048]={0};
                 bool needs_shim = false;
+                bool has_sbv_param = false;
                 bool is_variadic = false;
                 if (ae && ae > paren+1) {
                     char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
@@ -740,14 +783,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                                         strncpy(tcopy, bps_txt[idx].type, sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
                                     }
                                 }
-                                if (strcmp(mapped, "/*unknown*/") == 0) {
-                                    /* allow struct-by-value params for ref-shim lowering */
-                                    const char *svt = (idx < bpn_txt && bps_txt[idx].type[0]) ? bps_txt[idx].type : tcopy;
-                                    if (!(strncmp(svt, "struct ", 7) == 0 && !strchr(svt,'*'))) {
-                                        skip = true; break;
-                                    }
-                                    /* keep going; handled by sbv-ref shim later */
-                                }
+                                if (strcmp(mapped, "/*unknown*/") == 0) { skip = true; break; }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
                                 strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
                                 char callpiece[64]; snprintf(callpiece,sizeof(callpiece), "%sa%d", shim_call[0]?", ":"", idx);
@@ -812,7 +848,17 @@ static int cmd_bind(const char *header, const char *out_path) {
                     cur = cur + 22;
                     continue;
                 }
-                if (!skip && retbuf[0]) {
+                if (!skip && retbuf[0] && has_sbv_param && shim && !has_fnptr && !is_variadic) {
+                    /* struct-by-value params: ref-pointer shim */
+                    char wname[300]; snprintf(wname, sizeof(wname), "%s__ref", name);
+                    fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, wname, argsbuf);
+                    fprintf(shim, "%s %s(%s) {\n", retc, wname, shim_decl_params[0]?shim_decl_params:"void");
+                    if (strcmp(retc, "void") == 0)
+                        fprintf(shim, "    %s(%s);\n}\n\n", name, shim_call);
+                    else
+                        fprintf(shim, "    return %s(%s);\n}\n\n", name, shim_call);
+                    shim_used = true;
+                } else if (!skip && retbuf[0]) {
                     if (is_variadic && !needs_shim) {
                         fprintf(out, "extern \"C\" %s %s(%s%s...);\n", retbuf, name, argsbuf, argsbuf[0] ? ", " : "");
                     } else if (needs_shim && shim) {
