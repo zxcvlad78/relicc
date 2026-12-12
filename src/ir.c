@@ -67,6 +67,31 @@ static bool name_eq(const char *a, size_t al, const char *b, size_t bl) {
     return al == bl && memcmp(a, b, al) == 0;
 }
 
+static int struct_slot_count(Program *prog, StructDecl *sd);
+static int type_ref_slot_count(Program *prog, TypeRef tr) {
+    if (tr.is_ptr || !tr.name) return 1;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd = prog->structs.items[i];
+        if (name_eq(sd->name, sd->name_len, tr.name, tr.name_len)) return struct_slot_count(prog, sd);
+    }
+    return 1;
+}
+static int struct_slot_count(Program *prog, StructDecl *sd) {
+    int total = 0;
+    for (size_t i=0;i<sd->fields.count;i++) total += type_ref_slot_count(prog, sd->fields.items[i].type);
+    if (total <= 0) total = (int)sd->fields.count;
+    return total;
+}
+static int struct_field_offset(Program *prog, StructDecl *sd, size_t field_index) {
+    /* offset from base: fields after field_index occupy lower slots */
+    int off = 0;
+    for (size_t i = field_index + 1; i < sd->fields.count; i++) off += type_ref_slot_count(prog, sd->fields.items[i].type);
+    return off;
+}
+static int struct_field_size(Program *prog, StructDecl *sd, size_t field_index) {
+    return type_ref_slot_count(prog, sd->fields.items[field_index].type);
+}
+
 static StructDecl *find_struct(Program *prog, const char *name, size_t len) {
     for (size_t i=0;i<prog->structs.count;i++) {
         StructDecl *sd=prog->structs.items[i];
@@ -142,7 +167,7 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
             if (loc && loc->is_struct) {
                 StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
                 int base_slot = loc->slot;
-                if (sd2 && sd2->fields.count>0) base_slot = loc->slot + (int)(sd2->fields.count - 1);
+                if (sd2 && sd2->fields.count>0) base_slot = loc->slot + struct_slot_count(c->prog, sd2) - 1;
                 args[i+1] = emit_addr_local(c, base_slot); continue;
             }
             if (loc && loc->type_name) {
@@ -159,8 +184,9 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
             if (cfd && is_aggregate_type(c->prog, cfd->ret_type, &rk, &rn, &rnl)) {
                 if (rk == TY_STRUCT) {
                     StructDecl *sd = find_struct(c->prog, rn, rnl);
-                    int tmp_base = c->fn->local_count; for(size_t k=0;k<sd->fields.count;k++) new_local(c);
-                    int tmp_ptr = emit_addr_local(c, tmp_base + (int)(sd->fields.count - 1));
+                    int total_slots = struct_slot_count(c->prog, sd);
+                    int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
+                    int tmp_ptr = emit_addr_local(c, tmp_base + total_slots - 1);
                     gen_call_into_sret(c, a, tmp_ptr);
                     args[i+1] = tmp_ptr; continue;
                 } else {
@@ -171,6 +197,37 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
                     gen_call_into_sret(c, a, tmp_ptr);
                     args[i+1] = tmp_ptr; continue;
                 }
+            }
+        }
+        if (a->kind == EXPR_STRUCT_LIT) {
+            StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+            if (sd) {
+                int total_slots = struct_slot_count(c->prog, sd);
+                int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
+                for (size_t si=0; si<sd->fields.count; si++) {
+                    Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                    int foff = struct_field_offset(c->prog, sd, si);
+                    int fsz = struct_field_size(c->prog, sd, si);
+                    TypeRef ftr = sd->fields.items[si].type;
+                    StructDecl *fsd = (!ftr.is_ptr && ftr.name) ? find_struct(c->prog, ftr.name, ftr.name_len) : NULL;
+                    if (fsd && fsz > 1 && fv && fv->kind == EXPR_STRUCT_LIT) {
+                        for (size_t ni=0; ni<fsd->fields.count; ni++) {
+                            Expr *nv=NULL; for(size_t nj=0; nj<fv->as.struct_lit.fields.count; nj++){ if(name_eq(fv->as.struct_lit.fields.items[nj].name,fv->as.struct_lit.fields.items[nj].name_len,fsd->fields.items[ni].name,fsd->fields.items[ni].name_len)){ nv=fv->as.struct_lit.fields.items[nj].value; break; } }
+                            int v = nv ? gen_expr(c, nv) : emit_imm(c,0);
+                            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff + struct_field_offset(c->prog, fsd, ni); st.b=v; emit(c,st);
+                        }
+                    } else if (fsd && fsz > 1 && fv && fv->kind == EXPR_IDENT) {
+                        Local *src = find_local(c, fv->as.ident.name, fv->as.ident.len);
+                        if (src && src->is_struct) {
+                            for (int k=0;k<fsz;k++){ IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base+foff+k; st.b=emit_load_local(c, src->slot+k); emit(c,st); }
+                        }
+                    } else {
+                        int v = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                        IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff; st.b=v; emit(c,st);
+                    }
+                }
+                args[i+1] = emit_addr_local(c, tmp_base + total_slots - 1);
+                continue;
             }
         }
         args[i+1] = gen_expr(c, a);
@@ -198,7 +255,7 @@ static int gen_call(IRCtx *c, Expr *e) {
                 if (loc && loc->is_struct) {
                     StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
                     int base_slot = loc->slot;
-                    if (sd2 && sd2->fields.count>0) base_slot = loc->slot + (int)(sd2->fields.count - 1);
+                    if (sd2 && sd2->fields.count>0) base_slot = loc->slot + struct_slot_count(c->prog, sd2) - 1;
                     args[i] = emit_addr_local(c, base_slot);
                     continue;
                 }
@@ -217,8 +274,9 @@ static int gen_call(IRCtx *c, Expr *e) {
                 if (cfd && is_aggregate_type(c->prog, cfd->ret_type, &rk, &rn, &rnl)) {
                     if (rk == TY_STRUCT) {
                         StructDecl *sd = find_struct(c->prog, rn, rnl);
-                        int tmp_base = c->fn->local_count; for(size_t k=0;k<sd->fields.count;k++) new_local(c);
-                        int tmp_ptr = emit_addr_local(c, tmp_base + (int)(sd->fields.count - 1));
+                        int total_slots = struct_slot_count(c->prog, sd);
+                        int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
+                        int tmp_ptr = emit_addr_local(c, tmp_base + total_slots - 1);
                         gen_call_into_sret(c, a, tmp_ptr);
                         args[i] = tmp_ptr;
                         continue;
@@ -231,6 +289,38 @@ static int gen_call(IRCtx *c, Expr *e) {
                         args[i] = tmp_ptr;
                         continue;
                     }
+                }
+            }
+            if (a->kind == EXPR_STRUCT_LIT) {
+                StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                if (sd) {
+                    int total_slots = struct_slot_count(c->prog, sd);
+                    int tmp_base = c->fn->local_count; for(int k=0;k<total_slots;k++) new_local(c);
+                    /* store literal into tmp */
+                    for (size_t si=0; si<sd->fields.count; si++) {
+                        Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                        int foff = struct_field_offset(c->prog, sd, si);
+                        int fsz = struct_field_size(c->prog, sd, si);
+                        TypeRef ftr = sd->fields.items[si].type;
+                        StructDecl *fsd = (!ftr.is_ptr && ftr.name) ? find_struct(c->prog, ftr.name, ftr.name_len) : NULL;
+                        if (fsd && fsz > 1 && fv && fv->kind == EXPR_STRUCT_LIT) {
+                            for (size_t ni=0; ni<fsd->fields.count; ni++) {
+                                Expr *nv=NULL; for(size_t nj=0; nj<fv->as.struct_lit.fields.count; nj++){ if(name_eq(fv->as.struct_lit.fields.items[nj].name,fv->as.struct_lit.fields.items[nj].name_len,fsd->fields.items[ni].name,fsd->fields.items[ni].name_len)){ nv=fv->as.struct_lit.fields.items[nj].value; break; } }
+                                int v = nv ? gen_expr(c, nv) : emit_imm(c,0);
+                                IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff + struct_field_offset(c->prog, fsd, ni); st.b=v; emit(c,st);
+                            }
+                        } else if (fsd && fsz > 1 && fv && fv->kind == EXPR_IDENT) {
+                            Local *src = find_local(c, fv->as.ident.name, fv->as.ident.len);
+                            if (src && src->is_struct) {
+                                for (int k=0;k<fsz;k++){ IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base+foff+k; st.b=emit_load_local(c, src->slot+k); emit(c,st); }
+                            }
+                        } else {
+                            int v = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=tmp_base + foff; st.b=v; emit(c,st);
+                        }
+                    }
+                    args[i] = emit_addr_local(c, tmp_base + total_slots - 1);
+                    continue;
                 }
             }
             args[i] = gen_expr(c, a);
@@ -371,8 +461,9 @@ static void gen_store_aggregate_to_ptr(IRCtx *c, Expr *e, int ptr_temp, Type agg
             if (loc && loc->is_struct) {
                 StructDecl *ssd = find_struct(c->prog, loc->type_name, loc->type_name_len);
                 if (!ssd) ssd = sd;
-                for (size_t k=0;k<sd->fields.count && k<ssd->fields.count;k++) {
-                    int src_slot = loc->slot + (int)(ssd->fields.count - 1 - k);
+                int total_slots = struct_slot_count(c->prog, ssd);
+                for (int k=0;k<total_slots;k++) {
+                    int src_slot = loc->slot + (total_slots - 1 - k);
                     int val = emit_load_local(c, src_slot);
                     int addr = ptr_temp;
                     if (k>0) { int off=emit_imm(c,(long long)(k*8)); addr = emit_add(c, ptr_temp, off); }
@@ -382,17 +473,59 @@ static void gen_store_aggregate_to_ptr(IRCtx *c, Expr *e, int ptr_temp, Type agg
             }
         }
         if (e->kind == EXPR_STRUCT_LIT) {
+            /* compute memory offset (flattened) for each field */
+            int mem_off = 0;
             for (size_t i=0;i<sd->fields.count;i++) {
-                int v = -1;
+                Expr *fv = NULL;
                 for (size_t j=0;j<e->as.struct_lit.fields.count;j++) {
-                    if (name_eq(e->as.struct_lit.fields.items[j].name, e->as.struct_lit.fields.items[j].name_len, sd->fields.items[i].name, sd->fields.items[i].name_len)) {
-                        v = gen_expr(c, e->as.struct_lit.fields.items[j].value); break;
-                    }
+                    if (name_eq(e->as.struct_lit.fields.items[j].name, e->as.struct_lit.fields.items[j].name_len, sd->fields.items[i].name, sd->fields.items[i].name_len)) { fv = e->as.struct_lit.fields.items[j].value; break; }
                 }
-                if (v < 0) v = emit_imm(c,0);
-                int addr = ptr_temp;
-                if (i>0) { int off=emit_imm(c,(long long)(i*8)); addr = emit_add(c, ptr_temp, off); }
-                emit_store_ptr(c, addr, v);
+                TypeRef ftr = sd->fields.items[i].type;
+                StructDecl *fsd = (!ftr.is_ptr && ftr.name) ? find_struct(c->prog, ftr.name, ftr.name_len) : NULL;
+                int fsz = struct_field_size(c->prog, sd, i);
+                if (fsd && fsz > 1) {
+                    if (fv && fv->kind == EXPR_STRUCT_LIT) {
+                        /* store nested struct literal fields flattened */
+                        int inner_off = 0;
+                        for (size_t ni=0; ni<fsd->fields.count; ni++) {
+                            Expr *nv = NULL;
+                            for (size_t nj=0; nj<fv->as.struct_lit.fields.count; nj++) {
+                                if (name_eq(fv->as.struct_lit.fields.items[nj].name, fv->as.struct_lit.fields.items[nj].name_len, fsd->fields.items[ni].name, fsd->fields.items[ni].name_len)) { nv = fv->as.struct_lit.fields.items[nj].value; break; }
+                            }
+                            int v = nv ? gen_expr(c, nv) : emit_imm(c,0);
+                            int total_off = mem_off + inner_off;
+                            int addr = ptr_temp;
+                            if (total_off > 0) { int off = emit_imm(c, (long long)(total_off*8)); addr = emit_add(c, ptr_temp, off); }
+                            emit_store_ptr(c, addr, v);
+                            inner_off += struct_field_size(c->prog, fsd, ni);
+                        }
+                    } else if (fv && fv->kind == EXPR_IDENT) {
+                        Local *src = find_local(c, fv->as.ident.name, fv->as.ident.len);
+                        if (src && src->is_struct) {
+                            StructDecl *ssd = find_struct(c->prog, src->type_name, src->type_name_len);
+                            int src_total = ssd ? struct_slot_count(c->prog, ssd) : fsz;
+                            for (int k=0;k<fsz && k<src_total;k++) {
+                                int src_slot = src->slot + (src_total - 1 - k);
+                                int v = emit_load_local(c, src_slot);
+                                int total_off = mem_off + k;
+                                int addr = ptr_temp;
+                                if (total_off > 0) { int off = emit_imm(c, (long long)(total_off*8)); addr = emit_add(c, ptr_temp, off); }
+                                emit_store_ptr(c, addr, v);
+                            }
+                        }
+                    } else if (fv) {
+                        int v = gen_expr(c, fv);
+                        int addr = ptr_temp;
+                        if (mem_off > 0) { int off = emit_imm(c, (long long)(mem_off*8)); addr = emit_add(c, ptr_temp, off); }
+                        emit_store_ptr(c, addr, v);
+                    }
+                } else {
+                    int v = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                    int addr = ptr_temp;
+                    if (mem_off > 0) { int off = emit_imm(c, (long long)(mem_off*8)); addr = emit_add(c, ptr_temp, off); }
+                    emit_store_ptr(c, addr, v);
+                }
+                mem_off += fsz;
             }
             return;
         }
@@ -747,7 +880,7 @@ static int gen_expr(IRCtx *c, Expr *e) {
                     int slot = loc->slot;
                     if (loc->is_struct) {
                         StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
-                        if (sd && sd->fields.count>0) slot = loc->slot + (int)(sd->fields.count - 1);
+                        if (sd && sd->fields.count>0) slot = loc->slot + struct_slot_count(c->prog, sd) - 1;
                     }
                     ins.op=IR_OP_ADDR_LOCAL; ins.dst=t; ins.a=slot;
                 } else { ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; }
@@ -778,8 +911,35 @@ static int gen_expr(IRCtx *c, Expr *e) {
                     if (sd) {
                         for (size_t i=0;i<sd->fields.count;i++) {
                             if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, e->as.field.name, e->as.field.name_len)) {
-                                int slot = loc->slot + (int)(sd->fields.count - 1 - i);
+                                int slot = loc->slot + struct_field_offset(c->prog, sd, i);
                                 int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_LOAD_LOCAL; ins.dst=t; ins.a=slot; emit(c,ins); return t;
+                            }
+                        }
+                    }
+                }
+            }
+            /* nested field: base is EXPR_FIELD(IDENT, inner) */
+            if (e->as.field.base->kind == EXPR_FIELD && e->as.field.base->as.field.base->kind == EXPR_IDENT) {
+                Expr *inner = e->as.field.base;
+                Local *loc = find_local(c, inner->as.field.base->as.ident.name, inner->as.field.base->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd) {
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, inner->as.field.name, inner->as.field.name_len)) {
+                                TypeRef ftr = sd->fields.items[i].type;
+                                if (!ftr.is_ptr && ftr.name) {
+                                    StructDecl *nsd = find_struct(c->prog, ftr.name, ftr.name_len);
+                                    if (nsd) {
+                                        int base0 = loc->slot + struct_field_offset(c->prog, sd, i);
+                                        for (size_t j=0;j<nsd->fields.count;j++) {
+                                            if (name_eq(nsd->fields.items[j].name, nsd->fields.items[j].name_len, e->as.field.name, e->as.field.name_len)) {
+                                                int slot = base0 + struct_field_offset(c->prog, nsd, j);
+                                                int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_LOAD_LOCAL; ins.dst=t; ins.a=slot; emit(c,ins); return t;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1053,25 +1213,22 @@ static void gen_stmt(IRCtx *c, Stmt *s) {
                 }
                 StructDecl *sd = find_struct(c->prog, s->as.let.type.name, s->as.let.type.name_len);
                 if (sd && sd->fields.count > 0) {
+                    int total_slots = struct_slot_count(c->prog, sd);
                     int base = c->fn->local_count;
-                    for (size_t i=0;i<sd->fields.count;i++) new_local(c);
+                    for (int i=0;i<total_slots;i++) new_local(c);
                     add_local(c, s->as.let.name, s->as.let.name_len, base, s->as.let.type.name, s->as.let.type.name_len, true);
                     /* init */
                     if (s->as.let.init && s->as.let.init->kind == EXPR_CALL && s->as.let.init->as.call.callee->kind == EXPR_IDENT) {
                         FuncDecl *cfd = find_func(c->prog, s->as.let.init->as.call.callee->as.ident.name, s->as.let.init->as.call.callee->as.ident.len);
                         TypeKind rk=TY_UNKNOWN; const char*rn=NULL; size_t rnl=0;
                         if (cfd && is_aggregate_type(c->prog, cfd->ret_type, &rk, &rn, &rnl) && rk==TY_STRUCT) {
-                            /* sret call: allocate temp struct, pass addr as hidden arg 0 */
                             int tmp_base = c->fn->local_count;
-                            for (size_t i=0;i<sd->fields.count;i++) new_local(c);
-                            int sret_ptr = emit_addr_local(c, tmp_base + (int)(sd->fields.count - 1));
+                            for (int i=0;i<total_slots;i++) new_local(c);
+                            int sret_ptr = emit_addr_local(c, tmp_base + total_slots - 1);
                             gen_call_into_sret(c, s->as.let.init, sret_ptr);
-                            /* copy tmp to local */
-                            for (size_t k=0;k<sd->fields.count;k++) {
-                                int src_slot = tmp_base + (int)(sd->fields.count - 1 - k);
-                                int dst_slot = base + (int)(sd->fields.count - 1 - k);
-                                int val = emit_load_local(c, src_slot);
-                                IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=dst_slot; st.b=val; emit(c,st);
+                            for (int k=0;k<total_slots;k++) {
+                                int v = emit_load_local(c, tmp_base + k);
+                                IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=base + k; st.b=v; emit(c,st);
                             }
                             break;
                         }
@@ -1079,46 +1236,63 @@ static void gen_stmt(IRCtx *c, Stmt *s) {
                     if (s->as.let.init && s->as.let.init->kind == EXPR_STRUCT_LIT) {
                         Expr *lit = s->as.let.init;
                         for (size_t i=0;i<sd->fields.count;i++) {
-                            /* find init value for this field */
-                            int v = -1;
+                            Expr *fv = NULL;
                             for (size_t j=0;j<lit->as.struct_lit.fields.count;j++) {
-                                if (name_eq(lit->as.struct_lit.fields.items[j].name, lit->as.struct_lit.fields.items[j].name_len, sd->fields.items[i].name, sd->fields.items[i].name_len)) {
-                                    v = gen_expr(c, lit->as.struct_lit.fields.items[j].value);
-                                    break;
-                                }
+                                if (name_eq(lit->as.struct_lit.fields.items[j].name, lit->as.struct_lit.fields.items[j].name_len, sd->fields.items[i].name, sd->fields.items[i].name_len)) { fv = lit->as.struct_lit.fields.items[j].value; break; }
                             }
-                            if (v < 0) { v = new_temp(c); IRInst imm; memset(&imm,0,sizeof(imm)); imm.op=IR_OP_IMM; imm.dst=v; imm.imm=0; emit(c, imm); }
-                            int slot = base + (int)(sd->fields.count - 1 - i);
-                            IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=v; emit(c,ins);
+                            int foff = struct_field_offset(c->prog, sd, i);
+                            int fsz = struct_field_size(c->prog, sd, i);
+                            TypeRef ftr = sd->fields.items[i].type;
+                            StructDecl *fsd = (!ftr.is_ptr && ftr.name) ? find_struct(c->prog, ftr.name, ftr.name_len) : NULL;
+                            if (fsd && fsz > 1) {
+                                /* nested struct field */
+                                if (fv && fv->kind == EXPR_STRUCT_LIT) {
+                                    for (size_t ni=0; ni<fsd->fields.count; ni++) {
+                                        Expr *nv = NULL;
+                                        for (size_t nj=0; nj<fv->as.struct_lit.fields.count; nj++) {
+                                            if (name_eq(fv->as.struct_lit.fields.items[nj].name, fv->as.struct_lit.fields.items[nj].name_len, fsd->fields.items[ni].name, fsd->fields.items[ni].name_len)) { nv = fv->as.struct_lit.fields.items[nj].value; break; }
+                                        }
+                                        int v = nv ? gen_expr(c, nv) : emit_imm(c,0);
+                                        int slot = base + foff + struct_field_offset(c->prog, fsd, ni);
+                                        IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=v; emit(c,ins);
+                                    }
+                                } else if (fv && fv->kind == EXPR_IDENT) {
+                                    Local *src = find_local(c, fv->as.ident.name, fv->as.ident.len);
+                                    if (src && src->is_struct) {
+                                        for (int k=0;k<fsz;k++) {
+                                            int v = emit_load_local(c, src->slot + k);
+                                            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=base + foff + k; st.b=v; emit(c,st);
+                                        }
+                                    }
+                                } else if (fv) {
+                                    /* try to eval as scalar */
+                                    int v = gen_expr(c, fv);
+                                    IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=base+foff; ins.b=v; emit(c,ins);
+                                }
+                            } else {
+                                int v = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                                int slot = base + foff;
+                                IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=v; emit(c,ins);
+                            }
                         }
                     } else if (s->as.let.init) {
-                        /* struct copy from ident or other aggregate expr */
                         Expr *rv = s->as.let.init;
                         if (rv->kind == EXPR_IDENT) {
                             Local *src = find_local(c, rv->as.ident.name, rv->as.ident.len);
                             if (src && src->is_struct) {
-                                StructDecl *ssd = find_struct(c->prog, src->type_name, src->type_name_len);
-                                if (ssd) {
-                                    for (size_t k=0;k<sd->fields.count && k<ssd->fields.count;k++) {
-                                        int src_slot = src->slot + (int)(ssd->fields.count - 1 - k);
-                                        int dst_slot = base + (int)(sd->fields.count - 1 - k);
-                                        int val = emit_load_local(c, src_slot);
-                                        IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=dst_slot; st.b=val; emit(c,st);
-                                    }
-                                } else {
-                                    int v = gen_expr(c, rv);
-                                    IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=base; ins.b=v; emit(c,ins);
+                                int src_total = struct_slot_count(c->prog, sd);
+                                for (int k=0;k<src_total;k++) {
+                                    int v = emit_load_local(c, src->slot + k);
+                                    IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=base + k; st.b=v; emit(c,st);
                                 }
                             } else {
                                 int v = gen_expr(c, rv);
                                 IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=base; ins.b=v; emit(c,ins);
                             }
                         } else if (rv->kind == EXPR_MATCH) {
-                            /* match producing struct aggregate */
-                            int sret_ptr = emit_addr_local(c, base + (int)(sd->fields.count - 1));
+                            int sret_ptr = emit_addr_local(c, base + total_slots - 1);
                             gen_store_aggregate_to_ptr(c, rv, sret_ptr, type_struct(sd->name, sd->name_len));
                         } else {
-                            /* fallback: single value */
                             int v = gen_expr(c, rv);
                             IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=base; ins.b=v; emit(c,ins);
                         }
@@ -1297,13 +1471,15 @@ static void gen_func(IRGen *g, FuncInstance *inst) {
         StructDecl *sd = (!p->type.is_ptr && p->type.name) ? find_struct(g->prog, p->type.name, p->type.name_len) : NULL;
         if (sd && sd->fields.count > 0) {
             /* struct param passed as pointer to contiguous fields (simplified native ABI) */
+            int total_slots = struct_slot_count(g->prog, sd);
             int base = c.fn->local_count;
-            for (size_t k=0;k<sd->fields.count;k++) new_local(&c);
+            for (int k=0;k<total_slots;k++) new_local(&c);
             add_local(&c, p->name, p->name_len, base, p->type.name, p->type.name_len, true);
             int tptr = new_temp(&c);
             IRInst ip; memset(&ip,0,sizeof(ip)); ip.op=IR_OP_PARAM; ip.dst=tptr; ip.imm=(long long)arg_index; emit(&c, ip);
-            /* load fields from pointer (memory order field0..fieldN) */
-            for (size_t k=0;k<sd->fields.count;k++) {
+            /* load flattened slots from pointer (memory order slot0..slotN-1 maps to field0...) */
+            /* memory order is field0,field1,... flattened. local slot index is reversed: slot = base + (total-1-k) */
+            for (int k=0;k<total_slots;k++) {
                 int addr = new_temp(&c);
                 IRInst ai; memset(&ai,0,sizeof(ai)); ai.op=IR_OP_MOV; ai.dst=addr; ai.a=tptr; emit(&c, ai);
                 if (k > 0) {
@@ -1312,7 +1488,7 @@ static void gen_func(IRGen *g, FuncInstance *inst) {
                     addr = addv;
                 }
                 int val = new_temp(&c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_PTR; ld.dst=val; ld.a=addr; emit(&c, ld);
-                int slot = base + (int)(sd->fields.count - 1 - k);
+                int slot = base + (total_slots - 1 - k);
                 IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=val; emit(&c, st);
             }
         } else {
