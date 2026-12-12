@@ -288,10 +288,53 @@ static int cmd_run(const char *path, const char *target) {
     unlink(bin); free(bin); return rc;
 }
 
+static void map_c_type(const char *c, char *out, size_t outsz);
+
+static bool bind_resolve_typedef(const char *buf, const char *name, char *out, size_t outsz) {
+    /* find TypedefDecl with this name and use its qualType */
+    char needle[300];
+    snprintf(needle, sizeof(needle), "\"name\": \"%s\"", name);
+    const char *cur = buf;
+    while ((cur = strstr(cur, "\"kind\": \"TypedefDecl\"")) != NULL) {
+        const char *next = strstr(cur + 22, "\"kind\": \"");
+        const char *end = next ? next : buf + strlen(buf);
+        const char *nm = strstr(cur, needle);
+        if (nm && nm < end) {
+            /* find type.qualType for this typedef */
+            const char *qt = strstr(cur, "\"qualType\": \"");
+            if (qt && qt < end) {
+                qt += 13;
+                const char *e = strchr(qt, '"');
+                if (e && e < end) {
+                    size_t l = (size_t)(e-qt);
+                    if (l >= outsz) l = outsz-1;
+                    memcpy(out, qt, l); out[l]=0;
+                    return out[0] != 0;
+                }
+            }
+        }
+        cur = cur + 22;
+    }
+    return false;
+}
+
+static void map_c_type_resolved(const char *buf, const char *c, char *out, size_t outsz) {
+    map_c_type(c, out, outsz);
+    if (strcmp(out, "/*unknown*/") == 0) {
+        /* try typedef resolution (one level, then map) */
+        char underlying[256] = {0};
+        if (bind_resolve_typedef(buf, c, underlying, sizeof(underlying))) {
+            map_c_type(underlying, out, outsz);
+        }
+    }
+}
+
 static void map_c_type(const char *c, char *out, size_t outsz) {
     /* very small best-effort mapper */
     while (*c == ' ') c++;
     if (strncmp(c, "const ", 6) == 0) c += 6;
+    /* function pointer types are not plain pointers */
+    if (strstr(c, "(*")) { snprintf(out,outsz,"/*unknown*/"); return; }
     /* pointers */
     const char *star = strrchr(c, '*');
     if (star) {
@@ -511,7 +554,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                         char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
                         bool okp = true;
                         for (int bi=0; bi<bpn && okp; bi++) {
-                            char mapped[64]; map_c_type(bps[bi].type, mapped, sizeof(mapped));
+                            char mapped[64]; map_c_type_resolved(buf, bps[bi].type, mapped, sizeof(mapped));
                             bool param_fnptr = (strstr(bps[bi].type, "(*") != NULL);
                             if (param_fnptr) {
                                 /* opaque callback in Relic, void* in shim decl, cast in call */
@@ -557,7 +600,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                     cur = cur + 22;
                     continue;
                 }
-                map_c_type(retc, retbuf, sizeof(retbuf));
+                map_c_type_resolved(buf, retc, retbuf, sizeof(retbuf));
                 if (strcmp(retbuf, "/*unknown*/") == 0) retbuf[0] = 0;
                 char *ae = strrchr(paren, ')');
                 /* collect args; for fnptr params generate opaque *mut u8 + shim */
@@ -578,6 +621,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                     }
                     if (!(strcmp(inner, "void")==0 || inner[0]==0)) {
                         char tmp[1024]; strncpy(tmp, inner, sizeof(tmp)-1); tmp[sizeof(tmp)-1]=0;
+                        BindParam bps_txt[16]; int bpn_txt = bind_extract_params(cur,end,bps_txt,16);
                         char *saveptr=NULL; char *tok = strtok_r(tmp, ",", &saveptr);
                         int idx=0;
                         while (tok) {
@@ -621,7 +665,14 @@ static int cmd_bind(const char *header, const char *out_path) {
                                     }
                                 }
                                 tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
-                                map_c_type(tcopy, mapped, sizeof(mapped));
+                                map_c_type_resolved(buf, tcopy, mapped, sizeof(mapped));
+                                if (strcmp(mapped, "/*unknown*/") == 0 && idx < bpn_txt && bps_txt[idx].type[0]) {
+                                    /* fallback to desugared AST param type */
+                                    map_c_type_resolved(buf, bps_txt[idx].type, mapped, sizeof(mapped));
+                                    if (strcmp(mapped, "/*unknown*/") != 0) {
+                                        strncpy(tcopy, bps_txt[idx].type, sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
+                                    }
+                                }
                                 if (strcmp(mapped, "/*unknown*/") == 0) { skip = true; break; }
                                 char pdecl[300]; snprintf(pdecl,sizeof(pdecl), "%s%s a%d", shim_decl_params[0]?", ":"", tcopy, idx);
                                 strncat(shim_decl_params, pdecl, sizeof(shim_decl_params)-strlen(shim_decl_params)-1);
@@ -641,7 +692,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                     char argsbuf2[1024]={0}; char shim_decl2[2048]={0}; char shim_call2[2048]={0};
                     bool okp=true;
                     for (int bi=0; bi<bpn2 && okp; bi++) {
-                        char mapped[64]; map_c_type(bps2[bi].type, mapped, sizeof(mapped));
+                        char mapped[64]; map_c_type_resolved(buf, bps2[bi].type, mapped, sizeof(mapped));
                         bool param_fnptr = (strstr(bps2[bi].type, "(*") != NULL);
                         if (param_fnptr) {
                             snprintf(mapped, sizeof(mapped), "*mut u8");

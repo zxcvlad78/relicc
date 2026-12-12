@@ -675,6 +675,67 @@ cc -no-pie -O2 -Ibuild -o build/use_tdef_n build/use_tdef.s build/tdef_impl.c bu
 set +e; ./build/use_tdef_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[7o] bind macro/typedef-heavy params (desugared AST fallback, -Werror + cross-target)"
+cat > build/td_api.h << 'H'
+#define API
+typedef unsigned int UINT;
+typedef struct Widget Widget;
+Widget* widget_new(void);
+int widget_do(Widget *w, UINT x);
+H
+"$BIN" bind build/td_api.h -o build/td_api.rl
+grep -F -q 'extern "C" i32 widget_do(*mut i64 a0, u32 a1);' build/td_api.rl
+grep -q 'widget_new' build/td_api.rl
+cat > build/td_impl.c << 'C'
+#include "td_api.h"
+struct Widget { int x; };
+static struct Widget W = {0};
+Widget* widget_new(void){ W.x = 0; return &W; }
+int widget_do(Widget *w, UINT x){ w->x += (int)x; return w->x; }
+C
+cat > build/use_td.rl << 'RL'
+import "td_api.rl";
+i32 main() {
+    mut *mut i64 w = widget_new();
+    widget_do(w, 42 as u32)
+}
+RL
+"$BIN" emit-c build/use_td.rl -o build/use_td.c
+cc -Wall -Werror -O2 -Ibuild -o build/use_td_c build/use_td.c build/td_impl.c
+set +e; ./build/use_td_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_td.rl -o build/use_td.s
+cc -no-pie -O2 -Ibuild -o build/use_td_n build/use_td.s build/td_impl.c
+set +e; ./build/use_td_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7p] bind typedef return+params resolved via TypedefDecl (cross-target)"
+cat > build/tdret_api.h << 'H'
+typedef unsigned int UINT;
+UINT add_u(UINT a, UINT b);
+H
+"$BIN" bind build/tdret_api.h -o build/tdret_api.rl
+grep -F -q 'extern "C" u32 add_u(u32 a0, u32 a1);' build/tdret_api.rl
+cat > build/tdret_impl.c << 'C'
+typedef unsigned int UINT;
+UINT add_u(UINT a, UINT b){ return a + b; }
+C
+cat > build/use_tdret.rl << 'RL'
+import "tdret_api.rl";
+i32 main() {
+    mut u32 r = add_u(20 as u32, 22 as u32);
+    r as i32
+}
+RL
+"$BIN" emit-c build/use_tdret.rl -o build/use_tdret.c
+cc -Wall -Werror -O2 -o build/use_tdret_c build/use_tdret.c build/tdret_impl.c
+set +e; ./build/use_tdret_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_tdret.rl -o build/use_tdret.s
+cc -no-pie -O2 -o build/use_tdret_n build/use_tdret.s build/tdret_impl.c
+set +e; ./build/use_tdret_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 echo "[7l] bind fnptr-return+fnptr-param combo auto-lowering (shim, -Werror + cross-target)"
 cat > build/combo_api.h << 'H'
 void (*signal_like(int sig, void (*func)(int)))(int);
