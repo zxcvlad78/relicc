@@ -219,6 +219,14 @@ set +e; ./build/nested_struct_n; rc=$?; set -e
 set +e; ./build/nested_struct_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[6x] nested aggregate stress (loop/assign/call, native+c)"
+"$BIN" build examples/agg_nested_stress.rl -o build/agg_nested_stress_n
+set +e; ./build/agg_nested_stress_n; rc=$?; set -e
+[ "$rc" -eq 23 ]
+"$BIN" build examples/agg_nested_stress.rl -o build/agg_nested_stress_c --target c
+set +e; ./build/agg_nested_stress_c; rc=$?; set -e
+[ "$rc" -eq 23 ]
+
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
 [ -f build/stdio_bind.rl ]
