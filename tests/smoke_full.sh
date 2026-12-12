@@ -186,6 +186,49 @@ set +e; ./build/use_libc_like_werror; rc=$?; set -e
 set +e; ./build/use_libc_like_n; rc=$?; set -e
 [ "$rc" -eq 25 ]
 
+echo "[7d] bind broader C header subset (map/skip + -Werror + native link)"
+cat > build/broad.h << 'H'
+int add_i32(int a, int b);
+unsigned long id_u64(unsigned long x);
+unsigned long cstrlen(const char *s);
+void *cmemcpy(void *dst, const void *src, unsigned long n);
+const unsigned char *cname(const unsigned char *p);
+int printf(const char *fmt, ...);
+int takes_cb(int (*cb)(int));
+H
+"$BIN" bind build/broad.h -o build/broad.rl
+grep -q 'extern "C" i32 add_i32(i32 a0, i32 a1);' build/broad.rl
+grep -q 'extern "C" u64 id_u64(u64 a0);' build/broad.rl
+grep -q 'cstrlen' build/broad.rl
+grep -q 'cmemcpy' build/broad.rl
+grep -q 'skipped variadic: printf' build/broad.rl
+grep -q 'skipped function-pointer signature: takes_cb' build/broad.rl
+cat > build/use_broad.rl << 'RL'
+import "broad.rl";
+
+i32 main() {
+    mut i32 a = add_i32(20, 1);
+    mut u64 b = id_u64(21 as u64);
+    mut u64 n = cstrlen("hi");
+    a + (b as i32) + (n as i32)
+}
+RL
+cat > build/broad_impl.c << 'C'
+unsigned long cstrlen(const char *s){ unsigned long n=0; while(s && s[n]) n++; return n; }
+int add_i32(int a,int b){ return a+b; }
+unsigned long id_u64(unsigned long x){ return x; }
+void *cmemcpy(void *dst, const void *src, unsigned long n){ (void)src; (void)n; return dst; }
+const unsigned char *cname(const unsigned char *p){ return p; }
+C
+"$BIN" emit-c build/use_broad.rl -o build/use_broad.c
+cc -Wall -Werror -O2 -o build/use_broad_c build/use_broad.c build/broad_impl.c
+set +e; ./build/use_broad_c; rc=$?; set -e
+[ "$rc" -eq 44 ]
+"$BIN" emit-asm build/use_broad.rl -o build/use_broad.s
+cc -no-pie -O2 -o build/use_broad_n build/use_broad.s build/broad_impl.c
+set +e; ./build/use_broad_n; rc=$?; set -e
+[ "$rc" -eq 44 ]
+
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
 set +e; ./build/stdtest; rc=$?; set -e

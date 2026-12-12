@@ -29,6 +29,7 @@
 - dedupes declarations
 - verified e2e: generated bindings imported/compiled/linked/run (stub + libc-like subset)
 - representative libc-like bind case compiles with `cc -Wall -Werror` (C backend emit) and runs cross-target
+- broader header subset (u64/char*/void*/variadic/fnptr skip) verified with generated bindings compiled/linked (-Werror) and run (C emit + native asm link)
 
 ## Known limits
 - native aggregate ABI is simplified for Relic-to-Relic calls (works for verified cases)
