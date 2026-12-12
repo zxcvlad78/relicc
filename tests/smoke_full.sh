@@ -431,7 +431,7 @@ H
 "$BIN" bind build/cb_api.h -o build/cb_api.rl
 grep -F -q 'extern "C" i32 apply_cb__cb(*mut u8 a0, i32 a1);' build/cb_api.rl
 [ -f build/cb_api.rl.shim.c ]
-grep -q 'apply_cb(((int (*)(int))a0), a1)' build/cb_api.rl.shim.c
+grep -F -q 'apply_cb(((int (*)(int))a0), a1)' build/cb_api.rl.shim.c
 cat > build/cb_impl.c << 'C'
 #include <stdlib.h>
 int apply_cb(int (*cb)(int), int v) { return cb(v); }

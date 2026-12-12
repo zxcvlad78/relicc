@@ -308,8 +308,10 @@ static int cmd_bind(const char *header, const char *out_path) {
         snprintf(shim_path, sizeof(shim_path), "%s.shim.c", out_path);
         shim = fopen(shim_path, "w");
         if (shim) {
+            const char *hbase = strrchr(header, '/');
+            hbase = hbase ? hbase + 1 : header;
             fprintf(shim, "/* Auto shim for function-pointer callback lowering */\n");
-            fprintf(shim, "#include \"%s\"\n#include <stdint.h>\n#include <stddef.h>\n\n", header);
+            fprintf(shim, "#include \"%s\"\n#include <stdint.h>\n#include <stddef.h>\n\n", hbase);
         }
     }
     bool shim_used = false;
