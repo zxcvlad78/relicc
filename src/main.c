@@ -311,6 +311,33 @@ static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name,
     }
     return false;
 }
+/* All-scalar INTEGER aggregate with C-natural layout and total size <= 8 bytes
+ * (e.g. {i8}, {i8,i8}, {i8,i8,i8,i8}, {i16,i16}): SysV passes it in one
+ * INTEGER register (same ABI as the C compiler for such small structs). */
+static bool is_small_int_packed_agg(Program *prog, const char *name, size_t len) {
+    if (!name || len==0) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!(sd->name_len==len && memcmp(sd->name,name,len)==0)) continue;
+        int off=0;
+        for (size_t j=0;j<sd->fields.count;j++) {
+            TypeRef *tr=&sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            int sz=0;
+            if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) sz=1;
+            else if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0)) sz=2;
+            else if (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0)) sz=4;
+            else if (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0)) sz=8;
+            else return false; /* f32/f64/pointers/mixed not covered */
+            int pad=(sz-(off%sz))%sz;
+            if (pad!=0) return false; /* C-natural layout required: no inter-field padding */
+            off+=sz;
+            if (off>8) return false; /* total must fit in one 8-byte eightbyte */
+        }
+        return off<=8;
+    }
+    return false;
+}
 static bool is_sysv_two_scalar_8b_struct(Program *prog, const char *name, size_t len) {
     return is_sysv_one_or_two_scalar_8b_struct(prog, name, len);
 }
@@ -404,6 +431,8 @@ static bool has_unsupported_extern_aggregate_abi(Program *prog, const char *path
                 /* supported: 2x8B scalar regpair */
             } else if (is_sysv_memory_sret_struct(prog, f->ret_type.name, f->ret_type.name_len)) {
                 /* supported: MEMORY-class sret return */
+            } else if (is_small_int_packed_agg(prog, f->ret_type.name, f->ret_type.name_len)) {
+                /* supported: small all-INTEGER aggregate (<= 8 bytes) in one register */
             } else {
                 fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value return not supported (ABI mismatch risk); use --target c or a C shim\n", path);
                 return true;
@@ -416,6 +445,8 @@ static bool has_unsupported_extern_aggregate_abi(Program *prog, const char *path
                     /* supported: 2x8B scalar regpair */
                 } else if (is_sysv_memory_sret_struct(prog, tr->name, tr->name_len)) {
                     /* supported: MEMORY-class by-value param (stack copy) */
+                } else if (is_small_int_packed_agg(prog, tr->name, tr->name_len)) {
+                    /* supported: small all-INTEGER aggregate (<= 8 bytes) in one register */
                 } else {
                     fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value param not supported (ABI mismatch risk); use --target c or a C shim\n", path);
                     return true;
@@ -451,7 +482,7 @@ static int write_c(CompileUnit *cu, const char *out_path) {
     bool ok=codegen_c_emit(f,&cu->prog,&cu->sema); fclose(f); return ok?0:1;
 }
 
-static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
+static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; } if (has_unsupported_extern_aggregate_abi(&cu.prog, path)) { cu_free(&cu); return 1; } if (has_unsupported_native_call_arity(&cu.irgen.ir, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
 static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
 static int run_process(char *const argv[]) {
