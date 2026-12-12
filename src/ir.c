@@ -123,29 +123,104 @@ static bool is_aggregate_type(Program *prog, TypeRef ref, TypeKind *out_kind, co
     return false;
 }
 
-/* Narrow SysV x86_64 case: struct of exactly 1 or 2 eightbyte scalars (INTEGER/SSE class each). */
+static int agg_field_eightbyte(TypeRef *tr, TypeKind *outk) {
+    if (tr->is_ptr) { *outk=TY_PTR; return 8; }
+    if (!tr->name) return 0;
+    if (tr->name_len==3 && memcmp(tr->name,"i64",3)==0) { *outk=TY_I64; return 8; }
+    if (tr->name_len==3 && memcmp(tr->name,"u64",3)==0) { *outk=TY_U64; return 8; }
+    if (tr->name_len==3 && memcmp(tr->name,"f64",3)==0) { *outk=TY_F64; return 8; }
+    if (tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { *outk=TY_I32; return 4; }
+    if (tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { *outk=TY_U32; return 4; }
+    if (tr->name_len==3 && memcmp(tr->name,"f32",3)==0) { *outk=TY_F32; return 4; }
+    if (tr->name_len==3 && memcmp(tr->name,"i16",3)==0) { *outk=TY_I16; return 2; }
+    if (tr->name_len==3 && memcmp(tr->name,"u16",3)==0) { *outk=TY_U16; return 2; }
+    if (tr->name_len==2 && memcmp(tr->name,"i8",2)==0)  { *outk=TY_I8;  return 1; }
+    if (tr->name_len==2 && memcmp(tr->name,"u8",2)==0)  { *outk=TY_U8;  return 1; }
+    if (tr->name_len==4 && memcmp(tr->name,"bool",4)==0){ *outk=TY_BOOL;return 1; }
+    return 0;
+}
+
+/* Narrow SysV x86_64 case: struct of 1 or 2 scalar fields where each field occupies its own eightbyte
+ * in C layout (no intra-eightbyte packing). This allows {i64,i32}, {i32,i64}, {f64,i32}, etc. */
 static int is_supported_agg_reg(Program *prog, TypeRef ref, TypeKind kinds[2]) {
     if (ref.is_ptr || !ref.name) return 0;
     for (size_t i=0;i<prog->structs.count;i++) {
         StructDecl *sd=prog->structs.items[i];
         if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
         if (sd->fields.count != 1 && sd->fields.count != 2) return 0;
+        int sz0=0, sz1=0;
         for (size_t j=0;j<sd->fields.count;j++) {
-            TypeRef *tr = &sd->fields.items[j].type;
-            if (tr->is_ptr) { kinds[j]=TY_PTR; continue; }
-            if (!tr->name) return 0;
-            if (tr->name_len==3 && memcmp(tr->name,"i64",3)==0) { kinds[j]=TY_I64; continue; }
-            if (tr->name_len==3 && memcmp(tr->name,"u64",3)==0) { kinds[j]=TY_U64; continue; }
-            if (tr->name_len==3 && memcmp(tr->name,"f64",3)==0) { kinds[j]=TY_F64; continue; }
-            return 0;
+            int sz = agg_field_eightbyte(&sd->fields.items[j].type, &kinds[j]);
+            if (sz == 0) return 0;
+            if (j==0) sz0 = sz; else sz1 = sz;
         }
-        return (int)sd->fields.count;
+        if (sd->fields.count == 1) return 1;
+        /* 2 fields: accept only if they are in separate eightbytes in C layout. */
+        /* field 0 starts at 0. field 1 starts at align(sz1) rounded up from sz0. */
+        int off1 = sz0;
+        int align1 = sz1; if (align1 > 8) align1 = 8;
+        int pad = (align1 - (off1 % align1)) % align1;
+        off1 += pad;
+        if (off1 < 8) return 0; /* same eightbyte => not a regpair, handled by packed path */
+        /* both fields must be classifiable as INTEGER/SSE scalars (all our scalar kinds are) */
+        return 2;
     }
     return 0;
 }
 static bool is_supported_agg2(Program *prog, TypeRef ref, TypeKind kinds[2]) {
     return is_supported_agg_reg(prog, ref, kinds) == 2;
 }
+
+/* SysV x86_64: 2 eightbytes, 3-4 fields; one eightbyte packs two 4B fields.
+ * Each eightbyte is INTEGER (int/ptr) or SSE (one f64, or two packed f32 bits).
+ * Covers {i32,i32,i32}, {i32,i32,i64}, {f64,i32,i32}, {f32,f32,i32}, {i32,i32,f64}, etc.
+ * Param: INTEGER->GP reg, SSE->XMM reg; Return: INTEGER->rax/rdx, SSE->xmm0/xmm1. */
+typedef struct { int nf, ne0, ne1; int sz[4]; TypeKind k[4]; TypeKind ebk[2]; } Agg2EB;
+
+static int is_2eb_int_agg(Program *prog, TypeRef ref, Agg2EB *out) {
+    if (ref.is_ptr || !ref.name) return 0;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        int nf=(int)sd->fields.count;
+        if (nf<3 || nf>4) return 0; /* 1-2 field cases handled by other paths */
+        int off=0, ne[2]={0,0}, sz[4], ok=1;
+        int f64c[2]={0,0}, f32c[2]={0,0};
+        TypeKind kk[4], ebkind[2]={TY_I64,TY_I64};
+        for (int j=0;j<nf && ok;j++) {
+            TypeRef *tr=&sd->fields.items[j].type;
+            int ss=0; TypeKind kt=TY_I64;
+            if (tr->is_ptr) { ss=8; kt=TY_PTR; }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"i64",3)==0) { ss=8; kt=TY_I64; }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"u64",3)==0) { ss=8; kt=TY_U64; }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"f64",3)==0) { ss=8; kt=TY_F64;  }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"f32",3)==0) { ss=4; kt=TY_F32; }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { ss=4; kt=TY_I32; }
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { ss=4; kt=TY_U32; }
+            else { ok=0; break; }
+            int pad=(ss-(off%ss))%ss; off+=pad;
+            int eb=off/8, ineb=off%8;
+            if (eb>=2 || ineb+ss>8 || (ss==8 && ineb!=0)) { ok=0; break; }
+            if (kt==TY_F64) { f64c[eb]++; ebkind[eb]=TY_F64; }
+            else if (kt==TY_F32) { f32c[eb]++; ebkind[eb]=TY_F64; }
+            ne[eb]++; sz[j]=ss; kk[j]=kt; off+=ss;
+        }
+        /* SSE eightbyte: exactly one f64 (8B) OR exactly two f32 (packed 32-bit bits). */
+        for (int eb=0; eb<2 && ok; eb++) {
+            if (f64c[eb]>0 && !(f64c[eb]==1 && f32c[eb]==0 && ne[eb]==1)) ok=0;
+            if (f32c[eb]>0 && !(f32c[eb]==2 && f64c[eb]==0 && ne[eb]==2)) ok=0;
+        }
+        if (!ok || ne[0]<1 || ne[1]<1 || ne[0]>2 || ne[1]>2) return 0;
+        if (out) {
+            out->nf=nf; out->ne0=ne[0]; out->ne1=ne[1];
+            out->ebk[0]=ebkind[0]; out->ebk[1]=ebkind[1];
+            for (int j=0;j<nf;j++) { out->sz[j]=sz[j]; out->k[j]=kk[j]; }
+        }
+        return nf;
+    }
+    return 0;
+}
+static int is_2eb_3or4xi32_agg(Program *prog, TypeRef ref) { return is_2eb_int_agg(prog, ref, NULL) > 0; }
 
 /* Narrow: 2x32-bit fields packed into one 8-byte INTEGER eightbyte (SysV x86_64 LE). */
 static bool is_packed_2x32_agg(Program *prog, TypeRef ref, TypeKind kinds[2]) {
@@ -183,9 +258,34 @@ static bool is_packed_2xf32_agg(Program *prog, TypeRef ref) {
     return false;
 }
 
-/* General narrow case: N small integer fields totaling <= 8 bytes (one INTEGER eightbyte, LE).
- * Supports i8/u8/i16/u16/i32/u32 fields. Returns field count (1..8) or 0.
- * Safety: requires C-like natural layout with NO padding and total size 8/16/32/64 bits. */
+/* Narrow: mixed f32 + i32/u32 in one 8-byte eightbyte (SysV x86_64 LE).
+ * ABI class is INTEGER (SysV: INTEGER wins over SSE when mixed in same eightbyte).
+ * out_f32_index = 0 or 1 indicates which field is f32; other is i32/u32. */
+static bool is_packed_f32_i32_agg(Program *prog, TypeRef ref, int *out_f32_index, TypeKind *out_int_kind) {
+    if (ref.is_ptr || !ref.name) return false;
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (sd->fields.count != 2) return false;
+        int f32_idx = -1; int int_idx = -1; TypeKind ik = TY_UNKNOWN;
+        for (size_t j=0;j<2;j++) {
+            TypeRef *tr = &sd->fields.items[j].type;
+            if (tr->is_ptr || !tr->name) return false;
+            if (tr->name_len==3 && memcmp(tr->name,"f32",3)==0) { f32_idx=(int)j; }
+            else if (tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { int_idx=(int)j; ik=TY_I32; }
+            else if (tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { int_idx=(int)j; ik=TY_U32; }
+            else return false;
+        }
+        if (f32_idx >= 0 && int_idx >= 0) { *out_f32_index = f32_idx; *out_int_kind = ik; return true; }
+        return false;
+    }
+    return false;
+}
+
+/* General narrow case: N small scalar fields totaling <= 8 bytes (one eightbyte, LE).
+ * Supports i8/u8/i16/u16/i32/u32/f32 fields. Returns field count (1..8) or 0.
+ * Safety: requires C-like natural layout with NO padding and total size 8/16/32/64 bits.
+ * Note: mixed f32+int in same eightbyte is INTEGER class per SysV ABI (handled by caller). */
 static int is_packed_int8byte_agg(Program *prog, TypeRef ref, TypeKind kinds[8], int sizes[8]) {
     if (ref.is_ptr || !ref.name) return 0;
     for (size_t i=0;i<prog->structs.count;i++) {
@@ -204,6 +304,7 @@ static int is_packed_int8byte_agg(Program *prog, TypeRef ref, TypeKind kinds[8],
             else if (tr->name_len==3 && memcmp(tr->name,"u16",3)==0) { kinds[j]=TY_U16; sz=16; }
             else if (tr->name_len==3 && memcmp(tr->name,"i32",3)==0) { kinds[j]=TY_I32; sz=32; }
             else if (tr->name_len==3 && memcmp(tr->name,"u32",3)==0) { kinds[j]=TY_U32; sz=32; }
+            else if (tr->name_len==3 && memcmp(tr->name,"f32",3)==0) { kinds[j]=TY_F32; sz=32; }
             else return 0;
             int align = sz; /* natural alignment */
             int pad = (align - (off % align)) % align;
@@ -259,19 +360,28 @@ static bool is_packed_4x16_agg(Program *prog, TypeRef ref, TypeKind kinds[4]) {
 
 /* SysV MEMORY-class aggregate (by value): >=3 eightbyte scalar fields, all 8B.
  * Returned as slot count (>0) when safe to pass by memory copy; 0 otherwise. */
+/* SysV MEMORY-class aggregate (by value): >=3 scalar fields, each occupying its own
+ * eightbyte in C layout (field offset must be a multiple of 8). Supports 8B (i64/u64/f64/ptr)
+ * and 4B (i32/u32/f32) scalar fields. Returns 8-byte slot count (== field count) or 0. */
 static int sysv_memory_agg_slots(Program *prog, TypeRef ref) {
     if (ref.is_ptr || !ref.name) return 0;
     for (size_t i=0;i<prog->structs.count;i++) {
         StructDecl *sd=prog->structs.items[i];
         if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
         if (sd->fields.count < 3) return 0;
-        int slots = 0;
+        int slots = 0, off = 0;
         for (size_t j=0;j<sd->fields.count;j++) {
             TypeRef *tr = &sd->fields.items[j].type;
-            if (tr->is_ptr) { slots++; continue; }
-            if (!tr->name) return 0;
-            bool ok = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
-            if (!ok) return 0;
+            int sz = 0;
+            if (tr->is_ptr) sz = 8;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0)) sz = 8;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0 || memcmp(tr->name,"f32",3)==0)) sz = 4;
+            else return 0;
+            int align = sz;
+            int pad = (align - (off % align)) % align;
+            off += pad;
+            if (off % 8 != 0) return 0; /* two 4B fields sharing an eightbyte: not covered */
+            off += sz;
             slots++;
         }
         return slots;
@@ -313,10 +423,163 @@ static int emit_load_local(IRCtx *c, int slot);
 static int enum_payload_slots(IRCtx *c, EnumDecl *ed);
 static void gen_store_aggregate_to_ptr(IRCtx *c, Expr *e, int ptr_temp, Type agg_type);
 
+/* Emit the two GP args for a 3xi32 aggregate argument (eightbyte0 packed in low/high 32,
+ * eightbyte1 = field2). Returns true on success. */
+static bool emit_3xi32_arg(IRCtx *c, Expr *a, TypeRef ptype, int *args, TypeKind *kinds, int *outi) {
+    StructDecl *sd = find_struct(c->prog, ptype.name, ptype.name_len);
+    Agg2EB ag;
+    if (!is_2eb_int_agg(c->prog, ptype, &ag) || !sd) return false;
+    int nf = ag.nf;
+    int slots[4];
+    bool have = false;
+    if (a->kind == EXPR_IDENT) {
+        Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+        if (loc && loc->is_struct) {
+            for (int j=0;j<nf;j++) slots[j] = loc->slot + struct_field_offset(c->prog, sd, (size_t)j);
+            have = true;
+        }
+    }
+    if (a->kind == EXPR_STRUCT_LIT) {
+        int base = c->fn->local_count; for (int k=0;k<nf;k++) new_local(c);
+        for (int j=0;j<nf;j++) {
+            Expr *fv=NULL;
+            for (size_t q=0;q<a->as.struct_lit.fields.count;q++) {
+                if (name_eq(a->as.struct_lit.fields.items[q].name,a->as.struct_lit.fields.items[q].name_len,sd->fields.items[j].name,sd->fields.items[j].name_len)) { fv=a->as.struct_lit.fields.items[q].value; break; }
+            }
+            int v = fv ? gen_expr(c,fv) : emit_imm(c,0);
+            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=base + struct_field_offset(c->prog,sd,(size_t)j); st.b=v; emit(c,st);
+        }
+        for (int j=0;j<nf;j++) slots[j] = base + struct_field_offset(c->prog,sd,(size_t)j);
+        have = true;
+    }
+    if (!have) return false;
+    int mask=emit_imm(c,0xFFFFFFFFLL);
+    int sh=emit_imm(c,32);
+    int n_e[2]={ag.ne0, ag.ne1};
+    int b_e[2]={0, ag.ne0};
+    for (int eb=0; eb<2; eb++) {
+        int val;
+        bool sse_f32pair = (ag.ebk[eb]==TY_F64 && n_e[eb]==2);
+        if (n_e[eb]==1) {
+            val = emit_load_local(c, slots[b_e[eb]]);
+        } else {
+            int fa=emit_load_local(c,slots[b_e[eb]]);
+            int fb=emit_load_local(c,slots[b_e[eb]+1]);
+            if (sse_f32pair) {
+                fa=new_temp(c); IRInst ca; memset(&ca,0,sizeof(ca)); ca.op=IR_OP_F64_TO_F32BITS; ca.dst=fa; ca.a=emit_load_local(c,slots[b_e[eb]]); emit(c,ca);
+                fb=new_temp(c); IRInst cb; memset(&cb,0,sizeof(cb)); cb.op=IR_OP_F64_TO_F32BITS; cb.dst=fb; cb.a=emit_load_local(c,slots[b_e[eb]+1]); emit(c,cb);
+            }
+            int lo=new_temp(c); IRInst i1; memset(&i1,0,sizeof(i1)); i1.op=IR_OP_AND; i1.dst=lo; i1.a=fa; i1.b=mask; emit(c,i1);
+            int hi=new_temp(c); IRInst i2; memset(&i2,0,sizeof(i2)); i2.op=IR_OP_AND; i2.dst=hi; i2.a=fb; i2.b=mask; emit(c,i2);
+            int his=new_temp(c); IRInst i3; memset(&i3,0,sizeof(i3)); i3.op=IR_OP_SHL; i3.dst=his; i3.a=hi; i3.b=sh; emit(c,i3);
+            val=new_temp(c); IRInst i4; memset(&i4,0,sizeof(i4)); i4.op=IR_OP_OR; i4.dst=val; i4.a=lo; i4.b=his; emit(c,i4);
+        }
+        args[*outi]=val; kinds[*outi]=ag.ebk[eb]; (*outi)++;
+    }
+    return true;
+}
+
+static bool call_has_3xi32_param(IRCtx *c, FuncDecl *fd) {
+    if (!fd) return false;
+    for (size_t j=0;j<fd->params.count;j++) if (is_2eb_3or4xi32_agg(c->prog, fd->params.items[j].type)) return true;
+    return false;
+}
+
+/* Unified lowering for extern calls whose only aggregate involvement is a 3xi32 regpair
+ * (return and/or params). All other params must be scalars. sret_ptr >= 0 stores a returned
+ * struct into sret_ptr's slots. Returns the scalar result temp (or 0 for struct return). */
+static int gen_call_3xi32(IRCtx *c, Expr *e, int sret_ptr) {
+    FuncDecl *fd = NULL;
+    if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT)
+        fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+    size_t n = e->as.call.args.count;
+    size_t n_exp = 0;
+    for (size_t i=0;i<n;i++) {
+        if (fd && i < fd->params.count && is_2eb_3or4xi32_agg(c->prog, fd->params.items[i].type)) n_exp += 2;
+        else n_exp += 1;
+    }
+    int *args = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+    TypeKind *kinds = n_exp ? (TypeKind*)arena_alloc(c->arena, n_exp*sizeof(TypeKind), sizeof(void*)) : NULL;
+    int *mem = n_exp ? (int*)arena_alloc(c->arena, n_exp*sizeof(int), sizeof(void*)) : NULL;
+    if (mem) for (size_t z=0;z<n_exp;z++) mem[z]=0;
+    size_t outi=0;
+    for (size_t i=0;i<n;i++) {
+        Expr *a = e->as.call.args.items[i];
+        if (fd && i < fd->params.count && is_2eb_3or4xi32_agg(c->prog, fd->params.items[i].type)) {
+            if (!emit_3xi32_arg(c, a, fd->params.items[i].type, args, kinds, (int*)&outi)) {
+                /* unsupported arg shape: encode as stack pointer (conservative) */
+                args[outi]=gen_expr(c,a); kinds[outi]=TY_PTR; outi++;
+            }
+            continue;
+        }
+        args[outi]=gen_expr(c,a);
+        TypeKind k=TY_UNKNOWN;
+        if (fd && i < fd->params.count) { TypeRef tr=fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+        kinds[outi]=k; outi++;
+    }
+    bool ret3 = fd && is_2eb_3or4xi32_agg(c->prog, fd->ret_type);
+    IRInst ins; memset(&ins,0,sizeof(ins));
+    ins.op=IR_OP_CALL;
+    ins.dst=new_temp(c);
+    ins.call_name=arena_strdup(c->arena, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+    ins.args=args; ins.arg_count=outi; ins.arg_type_kinds=kinds; ins.arg_mem_slots=mem;
+    if (ret3) {
+        Agg2EB rag; is_2eb_int_agg(c->prog, fd->ret_type, &rag);
+        ins.b=new_temp(c);
+        ins.call_ret_agg2=2;
+        ins.call_ret_agg2_kinds[0]=rag.ebk[0];
+        ins.call_ret_agg2_kinds[1]=rag.ebk[1];
+    } else if (fd) {
+        if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f32",3)==0) ins.call_ret_kind=TY_F32;
+        else if (!fd->ret_type.is_ptr && fd->ret_type.name_len==3 && memcmp(fd->ret_type.name,"f64",3)==0) ins.call_ret_kind=TY_F64;
+    }
+    emit(c,ins);
+    if (ret3) {
+        if (sret_ptr < 0) return 0;
+        StructDecl *sd=find_struct(c->prog, fd->ret_type.name, fd->ret_type.name_len);
+        Agg2EB ag;
+        is_2eb_int_agg(c->prog, fd->ret_type, &ag);
+        int nf=ag.nf;
+        int total=struct_slot_count(c->prog,sd);
+        int top=total-1;
+        int dsts[2]={ins.dst, ins.b};
+        int sh=emit_imm(c,32);
+        int mask=emit_imm(c,0xFFFFFFFFLL);
+        for (int ri=0; ri<nf; ri++) {
+            int eb = (ri < ag.ne0) ? 0 : 1;
+            int pos = (eb==0) ? ri : ri - ag.ne0;
+            int n = (eb==0) ? ag.ne0 : ag.ne1;
+            int src;
+            if (n==1) src = dsts[eb];
+            else if (pos==0) { src=new_temp(c); IRInst a; memset(&a,0,sizeof(a)); a.op=IR_OP_AND; a.dst=src; a.a=dsts[eb]; a.b=mask; emit(c,a); }
+            else { int t=new_temp(c); IRInst s; memset(&s,0,sizeof(s)); s.op=IR_OP_SHR; s.dst=t; s.a=dsts[eb]; s.b=sh; emit(c,s); src=new_temp(c); IRInst a; memset(&a,0,sizeof(a)); a.op=IR_OP_AND; a.dst=src; a.a=t; a.b=mask; emit(c,a); }
+            int val2=src;
+            if (ag.ebk[eb]==TY_F64 && n==2) {
+                /* SSE eightbyte with two packed f32: bits -> f64 representation */
+                val2=new_temp(c); IRInst cv; memset(&cv,0,sizeof(cv)); cv.op=IR_OP_F32BITS_TO_F64; cv.dst=val2; cv.a=src; emit(c,cv);
+            } else if (ag.sz[ri]==4) {
+                /* sign-extend 32-bit */
+                int val=new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=val; s1.a=src; s1.b=sh; emit(c,s1);
+                val2=new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=val2; s2.a=val; s2.b=sh; emit(c,s2);
+            }
+            int off=struct_field_offset(c->prog,sd,(size_t)ri);
+            int delta=(top-off)*8;
+            int addr=sret_ptr;
+            if (delta!=0) addr=emit_add(c,sret_ptr,emit_imm(c,delta));
+            emit_store_ptr(c,addr,val2);
+        }
+    }
+    return ret3 ? 0 : ins.dst;
+}
+
 static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
     FuncDecl *fd = NULL;
     if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT)
         fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+    if (fd && fd->is_extern && (is_2eb_3or4xi32_agg(c->prog, fd->ret_type) || call_has_3xi32_param(c, fd))) {
+        gen_call_3xi32(c, e, sret_ptr);
+        return;
+    }
     TypeKind ret_agg2[2];
     int ret_agg_rc = (fd && fd->is_extern) ? is_supported_agg_reg(c->prog, fd->ret_type, ret_agg2) : 0;
     bool use_agg2_ret = (ret_agg_rc > 0);
@@ -328,6 +591,8 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
     bool use_packed8_ret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && fd && fd->is_extern && is_packed_8x8_agg(c->prog, fd->ret_type, p8ret));
     TypeKind gkret[8]; int gszret[8];
     int gnret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && !use_packed8_ret && fd && fd->is_extern) ? is_packed_int8byte_agg(c->prog, fd->ret_type, gkret, gszret) : 0;
+    /* exclude pure-2xf32 SSE case (handled separately) */
+    if (gnret == 2 && gkret[0] == TY_F32 && gkret[1] == TY_F32) gnret = 0;
     bool use_packed_gen_ret = (gnret > 0);
     bool use_packed_2xf32_ret = (!use_agg2_ret && !use_packed32_ret && !use_packed16_ret && !use_packed8_ret && !use_packed_gen_ret && fd && fd->is_extern && is_packed_2xf32_agg(c->prog, fd->ret_type));
     size_t n = e->as.call.args.count;
@@ -519,7 +784,12 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
         TypeKind *arg_kinds = n ? (TypeKind*)arena_alloc(c->arena, n*sizeof(TypeKind), sizeof(void*)) : NULL;
         int *arg_mem = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
         if (arg_mem) for (size_t zi=0; zi<n; zi++) arg_mem[zi]=0;
-        for (size_t i=0;i<n;i++) { args[i]=gen_expr(c, e->as.call.args.items[i]); arg_kinds[i]=TY_UNKNOWN; }
+        for (size_t i=0;i<n;i++) {
+            args[i]=gen_expr(c, e->as.call.args.items[i]);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) { TypeRef tr = fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+            arg_kinds[i]=k;
+        }
         int dst0 = new_temp(c);
         IRInst ins; memset(&ins,0,sizeof(ins));
         ins.op=IR_OP_CALL; ins.dst=dst0;
@@ -544,7 +814,9 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
                 int mask = emit_imm(c, maskv);
                 int raw = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=raw; im.a=shifted; im.b=mask; emit(c,im);
                 int val = raw;
-                if (gkret[fi2]==TY_I8 || gkret[fi2]==TY_I16 || gkret[fi2]==TY_I32) {
+                if (gkret[fi2]==TY_F32) {
+                    val = new_temp(c); IRInst cv; memset(&cv,0,sizeof(cv)); cv.op=IR_OP_F32BITS_TO_F64; cv.dst=val; cv.a=raw; emit(c,cv);
+                } else if (gkret[fi2]==TY_I8 || gkret[fi2]==TY_I16 || gkret[fi2]==TY_I32) {
                     int shamt = 64 - gszret[fi2];
                     int t1 = new_temp(c); IRInst s1; memset(&s1,0,sizeof(s1)); s1.op=IR_OP_SHL; s1.dst=t1; s1.a=raw; s1.b=emit_imm(c, shamt); emit(c,s1);
                     val = new_temp(c); IRInst s2; memset(&s2,0,sizeof(s2)); s2.op=IR_OP_SHR; s2.dst=val; s2.a=t1; s2.b=emit_imm(c, shamt); emit(c,s2);
@@ -560,7 +832,12 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
         TypeKind *arg_kinds = n ? (TypeKind*)arena_alloc(c->arena, n*sizeof(TypeKind), sizeof(void*)) : NULL;
         int *arg_mem = n ? (int*)arena_alloc(c->arena, n*sizeof(int), sizeof(void*)) : NULL;
         if (arg_mem) for (size_t zi=0; zi<n; zi++) arg_mem[zi]=0;
-        for (size_t i=0;i<n;i++) { args[i]=gen_expr(c, e->as.call.args.items[i]); arg_kinds[i]=TY_UNKNOWN; }
+        for (size_t i=0;i<n;i++) {
+            args[i]=gen_expr(c, e->as.call.args.items[i]);
+            TypeKind k=TY_UNKNOWN;
+            if (fd && i < fd->params.count) { TypeRef tr = fd->params.items[i].type; if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f32",3)==0) k=TY_F32; else if (!tr.is_ptr && tr.name_len==3 && memcmp(tr.name,"f64",3)==0) k=TY_F64; }
+            arg_kinds[i]=k;
+        }
         int dst0 = new_temp(c);
         IRInst ins; memset(&ins,0,sizeof(ins));
         ins.op=IR_OP_CALL; ins.dst=dst0;
@@ -887,6 +1164,9 @@ static int gen_call(IRCtx *c, Expr *e) {
     FuncDecl *fd = NULL;
     if (e->as.call.callee && e->as.call.callee->kind == EXPR_IDENT)
         fd = find_func(c->prog, e->as.call.callee->as.ident.name, e->as.call.callee->as.ident.len);
+    if (fd && fd->is_extern && (is_2eb_3or4xi32_agg(c->prog, fd->ret_type) || call_has_3xi32_param(c, fd))) {
+        return gen_call_3xi32(c, e, -1);
+    }
 
     /* precompute expanded arg count for extern agg regpair params (1 or 2 eightbytes) */
     size_t n_exp = n;
@@ -1084,9 +1364,10 @@ static int gen_call(IRCtx *c, Expr *e) {
             {
                 TypeKind gk[8]; int gsz[8];
                 int gn = (fd && fd->is_extern && i < fd->params.count) ? is_packed_int8byte_agg(c->prog, fd->params.items[i].type, gk, gsz) : 0;
-                /* skip cases already handled (2x32,4x16,8x8) */
+                /* skip cases already handled (2x32 int,4x16,8x8,2xf32 SSE) */
                 bool already = false;
-                if (gn == 2 && gsz[0]==32 && gsz[1]==32) already = true;
+                if (gn == 2 && gsz[0]==32 && gsz[1]==32 && gk[0] != TY_F32 && gk[1] != TY_F32) already = true;
+                if (gn == 2 && gk[0] == TY_F32 && gk[1] == TY_F32) already = true; /* 2xf32 SSE */
                 if (gn == 4 && gsz[0]==16 && gsz[1]==16 && gsz[2]==16 && gsz[3]==16) already = true;
                 if (gn == 8) already = true;
                 if (gn > 0 && !already && a->kind == EXPR_IDENT) {
@@ -1098,6 +1379,10 @@ static int gen_call(IRCtx *c, Expr *e) {
                             int bitoff = 0;
                             for (int fi2=0; fi2<gn; fi2++) {
                                 int fv = emit_load_local(c, loc->slot + struct_field_offset(c->prog, sd2, (size_t)fi2));
+                                if (gk[fi2] == TY_F32) {
+                                    int bits = new_temp(c); IRInst cb; memset(&cb,0,sizeof(cb)); cb.op=IR_OP_F64_TO_F32BITS; cb.dst=bits; cb.a=fv; emit(c,cb);
+                                    fv = bits;
+                                }
                                 long long maskv = (gsz[fi2]==8)?0xFFLL:(gsz[fi2]==16)?0xFFFFLL:0xFFFFFFFFLL;
                                 int mask = emit_imm(c, maskv);
                                 int fvMasked = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fvMasked; im.a=fv; im.b=mask; emit(c,im);
@@ -1112,6 +1397,37 @@ static int gen_call(IRCtx *c, Expr *e) {
                             }
                             args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
                         }
+                    }
+                }
+                if (gn > 0 && !already && a->kind == EXPR_STRUCT_LIT) {
+                    StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
+                    if (sd && (int)sd->fields.count == gn) {
+                        int vals[8];
+                        for (int si=0; si<gn; si++) {
+                            Expr *fv=NULL; for(size_t j=0;j<a->as.struct_lit.fields.count;j++){ if(name_eq(a->as.struct_lit.fields.items[j].name,a->as.struct_lit.fields.items[j].name_len,sd->fields.items[si].name,sd->fields.items[si].name_len)){ fv=a->as.struct_lit.fields.items[j].value; break; } }
+                            vals[si] = fv ? gen_expr(c, fv) : emit_imm(c,0);
+                        }
+                        int packed = emit_imm(c, 0);
+                        int bitoff = 0;
+                        for (int fi2=0; fi2<gn; fi2++) {
+                            int fv = vals[fi2];
+                            if (gk[fi2] == TY_F32) {
+                                int bits = new_temp(c); IRInst cb; memset(&cb,0,sizeof(cb)); cb.op=IR_OP_F64_TO_F32BITS; cb.dst=bits; cb.a=fv; emit(c,cb);
+                                fv = bits;
+                            }
+                            long long maskv = (gsz[fi2]==8)?0xFFLL:(gsz[fi2]==16)?0xFFFFLL:0xFFFFFFFFLL;
+                            int mask = emit_imm(c, maskv);
+                            int fvMasked = new_temp(c); IRInst im; memset(&im,0,sizeof(im)); im.op=IR_OP_AND; im.dst=fvMasked; im.a=fv; im.b=mask; emit(c,im);
+                            int part = fvMasked;
+                            if (bitoff > 0) {
+                                int sh = emit_imm(c, bitoff);
+                                part = new_temp(c); IRInst ish; memset(&ish,0,sizeof(ish)); ish.op=IR_OP_SHL; ish.dst=part; ish.a=fvMasked; ish.b=sh; emit(c,ish);
+                            }
+                            int np = new_temp(c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_OR; io.dst=np; io.a=packed; io.b=part; emit(c,io);
+                            packed = np;
+                            bitoff += gsz[fi2];
+                        }
+                        args[outi] = packed; arg_kinds[outi] = TY_I64; outi++; continue;
                     }
                 }
             }

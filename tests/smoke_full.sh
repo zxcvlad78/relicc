@@ -314,8 +314,9 @@ cc -no-pie -O2 -o build/aggabi2_n build/aggabi2.s build/aggabi2_impl.c
 set +e; ./build/aggabi2_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 # unsupported aggregate classification still guarded (no silent miscompile)
+# 5 fields spanning >2 eightbytes is not covered by the 2-eightbyte regpair path
 cat > build/aggabi2_bad.rl << 'RL'
-struct Bad { i32 a; i32 b; i32 c; }
+struct Bad { i32 a; i32 b; i64 c; i32 d; }
 extern "C" i32 sum_bad(Bad p);
 i32 main() { 0 }
 RL
@@ -325,6 +326,80 @@ rc=$?
 set -e
 [ "$rc" -ne 0 ]
 grep -q "extern aggregate-by-value" build/aggabi2_bad.out
+
+echo "[6az] MEMORY-class mixed 8B/4B scalar (i64,i64,i32) 20-byte aggregate by-value (param+return) direct native+c (no shim)"
+cat > build/agg_mem204.rl << 'RL'
+struct M { i64 a; i64 b; i32 c; }
+extern "C" M make_m(i64 a, i64 b, i32 c);
+extern "C" i64 sum_m(M m);
+i32 main() {
+    mut M m = make_m(10 as i64, 12 as i64, 20);
+    sum_m(m) as i32
+}
+RL
+cat > build/agg_mem204_impl.c << 'C'
+struct M { long a; long b; int c; };
+struct M make_m(long a,long b,int c){ struct M m; m.a=a;m.b=b;m.c=c; return m; }
+long sum_m(struct M m){ return m.a + m.b + (long)m.c; }
+C
+"$BIN" emit-c build/agg_mem204.rl -o build/agg_mem204.c
+cc -Wall -Werror -O2 -o build/agg_mem204_c build/agg_mem204.c build/agg_mem204_impl.c
+set +e; ./build/agg_mem204_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mem204.rl -o build/agg_mem204.s
+cc -no-pie -O2 -o build/agg_mem204_n build/agg_mem204.s build/agg_mem204_impl.c
+set +e; ./build/agg_mem204_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# other eightbyte-aligned mixed layouts (each field own eightbyte)
+cat > build/agg_mem244.rl << 'RL'
+struct M2 { i32 a; i64 b; i64 c; }
+extern "C" M2 make_m2(i32 a, i64 b, i64 c);
+extern "C" i64 sum_m2(M2 m);
+i32 main() {
+    mut M2 m = make_m2(10, 12 as i64, 20 as i64);
+    sum_m2(m) as i32
+}
+RL
+cat > build/agg_mem244_impl.c << 'C'
+struct M2 { int a; long b; long c; };
+struct M2 make_m2(int a,long b,long c){ struct M2 m; m.a=a;m.b=b;m.c=c; return m; }
+long sum_m2(struct M2 m){ return (long)m.a + m.b + m.c; }
+C
+"$BIN" emit-c build/agg_mem244.rl -o build/agg_mem244.c
+cc -Wall -Werror -O2 -o build/agg_mem244_c build/agg_mem244.c build/agg_mem244_impl.c
+set +e; ./build/agg_mem244_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mem244.rl -o build/agg_mem244.s
+cc -no-pie -O2 -o build/agg_mem244_n build/agg_mem244.s build/agg_mem244_impl.c
+set +e; ./build/agg_mem244_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6av] MEMORY-class mixed i64/i64/f64 aggregate by-value (param+return) direct native+c (no shim)"
+cat > build/agg_memmix.rl << 'RL'
+struct M { i64 a; i64 b; f64 c; }
+extern "C" M make_m(i64 a, i64 b, f64 c);
+extern "C" f64 sum_m(M m);
+extern "C" i32 d_ok(f64 v);
+i32 main() {
+    mut M m = make_m(10 as i64, 20 as i64, 12.0);
+    mut f64 s = sum_m(m);
+    d_ok(s)
+}
+RL
+cat > build/agg_memmix_impl.c << 'C'
+struct M { long a; long b; double c; };
+struct M make_m(long a,long b,double c){ struct M m; m.a=a;m.b=b;m.c=c; return m; }
+double sum_m(struct M m){ return (double)m.a + (double)m.b + m.c; }
+int d_ok(double v){ return (v > 41.9 && v < 42.1) ? 42 : 0; }
+C
+"$BIN" emit-c build/agg_memmix.rl -o build/agg_memmix.c
+cc -Wall -Werror -O2 -o build/agg_memmix_c build/agg_memmix.c build/agg_memmix_impl.c
+set +e; ./build/agg_memmix_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_memmix.rl -o build/agg_memmix.s
+cc -no-pie -O2 -o build/agg_memmix_n build/agg_memmix.s build/agg_memmix_impl.c
+set +e; ./build/agg_memmix_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 
 echo "[6at] MEMORY-class 3x f64 aggregate by-value (param+return) direct native+c (no shim)"
 cat > build/agg_mem3f64.rl << 'RL'
@@ -486,9 +561,10 @@ cc -no-pie -O2 -o build/agg_p2u_n build/agg_p2u.s build/agg_p2u_impl.c
 set +e; ./build/agg_p2u_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 # unsupported non-8B-scalar aggregate still guarded (no silent miscompile)
+# 5xi32 (20 bytes, 3 eightbytes) is not covered by the 3/4xi32 regpair path
 cat > build/agg_non8.rl << 'RL'
-struct P2 { i32 a; i32 b; i32 c; }
-extern "C" i32 sum_p2(P2 p);
+struct P5 { i32 a; i32 b; i32 c; i32 d; i32 e; }
+extern "C" i32 sum_p5(P5 p);
 i32 main() { 0 }
 RL
 set +e
@@ -498,8 +574,8 @@ set -e
 [ "$rc" -ne 0 ]
 grep -q "extern aggregate-by-value" build/agg_non8.out
 cat > build/agg_non8b.rl << 'RL'
-struct Bad2 { i32 a; i64 b; }
-extern "C" Bad2 make_bad2(i32 a, i64 b);
+struct Bad3 { i64 a; i32 b; i32 c; i32 d; }
+extern "C" i64 sum_bad3(Bad3 s);
 i32 main() { 0 }
 RL
 set +e
@@ -618,42 +694,147 @@ cc -no-pie -O2 -o build/agg_mix3_n build/agg_mix3.s build/agg_mix3_impl.c
 set +e; ./build/agg_mix3_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[6as] mixed-size {i64,i32}/{i32,i64} aggregate-by-value still guarded (no silent miscompile)"
+echo "[6as] mixed-size 2-eightbyte regpair {i64,i32}/{i32,i64} direct native+c (no shim)"
 cat > build/agg_i64i32.rl << 'RL'
 struct S { i64 a; i32 b; }
+extern "C" S make_s(i64 a, i32 b);
 extern "C" i64 sum(S s);
-i32 main() { 0 }
+i32 main() {
+    mut S s = make_s(40 as i64, 2);
+    sum(s) as i32
+}
 RL
-set +e
-"$BIN" build build/agg_i64i32.rl -o build/agg_i64i32_n >build/agg_i64i32.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "extern aggregate-by-value" build/agg_i64i32.out
+cat > build/agg_i64i32_impl.c << 'C'
+struct S { long a; int b; };
+struct S make_s(long a, int b){ struct S s; s.a=a; s.b=b; return s; }
+long sum(struct S s){ return s.a + (long)s.b; }
+C
+"$BIN" emit-c build/agg_i64i32.rl -o build/agg_i64i32.c
+cc -Wall -Werror -O2 -o build/agg_i64i32_c build/agg_i64i32.c build/agg_i64i32_impl.c
+set +e; ./build/agg_i64i32_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_i64i32.rl -o build/agg_i64i32.s
+cc -no-pie -O2 -o build/agg_i64i32_n build/agg_i64i32.s build/agg_i64i32_impl.c
+set +e; ./build/agg_i64i32_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 cat > build/agg_i32i64.rl << 'RL'
-struct S { i32 a; i64 b; }
-extern "C" i64 sum(S s);
-i32 main() { 0 }
+struct S2 { i32 a; i64 b; }
+extern "C" S2 make_s2(i32 a, i64 b);
+extern "C" i64 sum2(S2 s);
+i32 main() {
+    mut S2 s = make_s2(2, 40 as i64);
+    sum2(s) as i32
+}
 RL
-set +e
-"$BIN" build build/agg_i32i64.rl -o build/agg_i32i64_n >build/agg_i32i64.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "extern aggregate-by-value" build/agg_i32i64.out
+cat > build/agg_i32i64_impl.c << 'C'
+struct S2 { int a; long b; };
+struct S2 make_s2(int a, long b){ struct S2 s; s.a=a; s.b=b; return s; }
+long sum2(struct S2 s){ return (long)s.a + s.b; }
+C
+"$BIN" emit-c build/agg_i32i64.rl -o build/agg_i32i64.c
+cc -Wall -Werror -O2 -o build/agg_i32i64_c build/agg_i32i64.c build/agg_i32i64_impl.c
+set +e; ./build/agg_i32i64_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_i32i64.rl -o build/agg_i32i64.s
+cc -no-pie -O2 -o build/agg_i32i64_n build/agg_i32i64.s build/agg_i32i64_impl.c
+set +e; ./build/agg_i32i64_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 
-echo "[6ar] mixed f32+i32 aggregate-by-value still guarded (no silent miscompile)"
+echo "[6ar] mixed f32+i32/u32 aggregate-by-value (1 eightbyte, INTEGER class) direct native+c (no shim)"
 cat > build/agg_mixfi.rl << 'RL'
 struct M { f32 a; i32 b; }
-extern "C" i32 sum(M m);
+extern "C" M make_m(f32 a, i32 b);
+extern "C" f32 sum_a(M m);
+extern "C" i32 sum_b(M m);
+extern "C" i32 check(f32 a, i32 b);
+i32 main() {
+    mut M m = make_m(40.0 as f32, 2);
+    check(sum_a(m), sum_b(m))
+}
+RL
+cat > build/agg_mixfi_impl.c << 'C'
+struct M { float a; int b; };
+struct M make_m(float a, int b){ struct M m; m.a=a; m.b=b; return m; }
+float sum_a(struct M m){ return m.a; }
+int sum_b(struct M m){ return m.b; }
+int check(float a, int b){ return (b==2 && a > 39.9f && a < 40.1f) ? 42 : 0; }
+C
+"$BIN" emit-c build/agg_mixfi.rl -o build/agg_mixfi.c
+cc -Wall -Werror -O2 -o build/agg_mixfi_c build/agg_mixfi.c build/agg_mixfi_impl.c
+set +e; ./build/agg_mixfi_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mixfi.rl -o build/agg_mixfi.s
+cc -no-pie -O2 -o build/agg_mixfi_n build/agg_mixfi.s build/agg_mixfi_impl.c
+set +e; ./build/agg_mixfi_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+cat > build/agg_mixif.rl << 'RL'
+struct M2 { i32 a; f32 b; }
+extern "C" M2 make_m2(i32 a, f32 b);
+extern "C" i32 sum_a2(M2 m);
+extern "C" f32 sum_b2(M2 m);
+extern "C" i32 check2(i32 a, f32 b);
+i32 main() {
+    mut M2 m = make_m2(2, 40.0 as f32);
+    check2(sum_a2(m), sum_b2(m))
+}
+RL
+cat > build/agg_mixif_impl.c << 'C'
+struct M2 { int a; float b; };
+struct M2 make_m2(int a, float b){ struct M2 m; m.a=a; m.b=b; return m; }
+int sum_a2(struct M2 m){ return m.a; }
+float sum_b2(struct M2 m){ return m.b; }
+int check2(int a, float b){ return (a==2 && b > 39.9f && b < 40.1f) ? 42 : 0; }
+C
+"$BIN" emit-c build/agg_mixif.rl -o build/agg_mixif.c
+cc -Wall -Werror -O2 -o build/agg_mixif_c build/agg_mixif.c build/agg_mixif_impl.c
+set +e; ./build/agg_mixif_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mixif.rl -o build/agg_mixif.s
+cc -no-pie -O2 -o build/agg_mixif_n build/agg_mixif.s build/agg_mixif_impl.c
+set +e; ./build/agg_mixif_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6ax] mixed f32 + small-int (f32,i16,i16) 1-eightbyte aggregate-by-value (INTEGER class) direct native+c (no shim)"
+cat > build/agg_fi16.rl << 'RL'
+struct M { f32 a; i16 b; i16 c; }
+extern "C" M make_m(f32 a, i16 b, i16 c);
+extern "C" f32 sum_a(M m);
+extern "C" i32 sum_b(M m);
+extern "C" i32 sum_c(M m);
+extern "C" i32 check(f32 a, i32 b, i32 c);
+i32 main() {
+    mut M m = make_m(40.0 as f32, 18 as i16, 24 as i16);
+    check(sum_a(m), sum_b(m), sum_c(m))
+}
+RL
+cat > build/agg_fi16_impl.c << 'C'
+struct M { float a; short b; short c; };
+struct M make_m(float a, short b, short c){ struct M m; m.a=a; m.b=b; m.c=c; return m; }
+float sum_a(struct M m){ return m.a; }
+int sum_b(struct M m){ return (int)m.b; }
+int sum_c(struct M m){ return (int)m.c; }
+int check(float a, int b, int c){ return (b==18 && c==24 && a > 39.9f && a < 40.1f) ? 42 : 0; }
+C
+"$BIN" emit-c build/agg_fi16.rl -o build/agg_fi16.c
+cc -Wall -Werror -O2 -o build/agg_fi16_c build/agg_fi16.c build/agg_fi16_impl.c
+set +e; ./build/agg_fi16_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_fi16.rl -o build/agg_fi16.s
+cc -no-pie -O2 -o build/agg_fi16_n build/agg_fi16.s build/agg_fi16_impl.c
+set +e; ./build/agg_fi16_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# padded mixed layout (would cross eightbyte / padding) stays guarded: no silent miscompile
+cat > build/agg_fi16_pad.rl << 'RL'
+struct P { i8 a; f32 b; }
+extern "C" i32 sum(P p);
 i32 main() { 0 }
 RL
 set +e
-"$BIN" build build/agg_mixfi.rl -o build/agg_mixfi_n >build/agg_mixfi.out 2>&1
+"$BIN" build build/agg_fi16_pad.rl -o build/agg_fi16_pad_n >build/agg_fi16_pad.out 2>&1
 rc=$?
 set -e
 [ "$rc" -ne 0 ]
-grep -q "extern aggregate-by-value" build/agg_mixfi.out
+grep -q "extern aggregate-by-value" build/agg_fi16_pad.out
 
 echo "[6ao] mixed-small {i8,i8,i16} supported + padded {i8,i16} guarded (no silent miscompile)"
 cat > build/agg_mix4.rl << 'RL'
@@ -2086,6 +2267,22 @@ grep -q 'skipped unsupported signature' build/types.rl
 grep -q 'foo_ld' build/types.rl
 ! grep -q 'extern "C".*foo_ld' build/types.rl
 
+echo "[7zo] bind fnptr params with nested commas / variadic callback (shim compiles, no misbind)"
+cat > build/fnptr_commas.h << 'H'
+void f_cb(void (*cb)(int, int), int x);
+void f_vargs(void (*cb)(int, ...), int x);
+H
+"$BIN" bind build/fnptr_commas.h -o build/fnptr_commas.rl
+# exactly two params for each: *mut u8 + i32 (not three from splitting inner commas)
+grep -q 'extern "C" void f_cb__cb(\*mut u8 a0, i32 a1);' build/fnptr_commas.rl
+grep -q 'extern "C" void f_vargs__cb(\*mut u8 a0, i32 a1);' build/fnptr_commas.rl
+! grep -q 'i32 a2' build/fnptr_commas.rl
+# generated shim must be valid C under -Wall -Werror
+[ -f build/fnptr_commas.rl.shim.c ]
+cc -Wall -Werror -c build/fnptr_commas.rl.shim.c -Ibuild -o build/fnptr_commas_shim.o
+grep -q 'void (\*)(int, int)' build/fnptr_commas.rl.shim.c
+grep -q 'void (\*)(int, ...)' build/fnptr_commas.rl.shim.c
+
 echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
 set +e; ./build/stdtest; rc=$?; set -e
@@ -2285,5 +2482,273 @@ set +e; ./build/use_f32lit_c; rc=$?; set -e
 cc -no-pie -O2 -o build/use_f32lit_n build/use_f32lit.s build/f32lit_impl.c
 set +e; ./build/use_f32lit_n; rc=$?; set -e
 [ "$rc" -eq 42 ]
+
+echo "[9g] f32 native arithmetic + comparison in Relic (cross-target)"
+cat > build/f32arith_impl.c << 'C'
+int gt41(float v){ return (v > 41.0f) ? 42 : 0; }
+C
+cat > build/use_f32arith.rl << 'RL'
+extern "C" i32 gt41(f32 v);
+i32 cmp(f32 s) {
+    if (s > 41.0f) { return gt41(s); }
+    return 0;
+}
+i32 main() {
+    mut f32 a = 20.0f;
+    mut f32 b = 22.0f;
+    mut f32 s = a + b;
+    cmp(s)
+}
+RL
+"$BIN" emit-c build/use_f32arith.rl -o build/use_f32arith.c
+cc -Wall -Werror -O2 -o build/use_f32arith_c build/use_f32arith.c build/f32arith_impl.c
+set +e; ./build/use_f32arith_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/use_f32arith.rl -o build/use_f32arith.s
+cc -no-pie -O2 -o build/use_f32arith_n build/use_f32arith.s build/f32arith_impl.c
+set +e; ./build/use_f32arith_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6ay] 12-byte 3xi32 aggregate-by-value (2 INTEGER eightbytes regpair) direct native+c (no shim)"
+cat > build/agg_i32x3.rl << 'RL'
+struct T { i32 a; i32 b; i32 c; }
+extern "C" T make_t(i32 a, i32 b, i32 c);
+extern "C" i32 sum_t(T t);
+i32 main() {
+    mut T t = make_t(10, 12, 20);
+    sum_t(t)
+}
+RL
+cat > build/agg_i32x3_impl.c << 'C'
+struct T { int a; int b; int c; };
+struct T make_t(int a,int b,int c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+int sum_t(struct T t){ return t.a+t.b+t.c; }
+C
+"$BIN" emit-c build/agg_i32x3.rl -o build/agg_i32x3.c
+cc -Wall -Werror -O2 -o build/agg_i32x3_c build/agg_i32x3.c build/agg_i32x3_impl.c
+set +e; ./build/agg_i32x3_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_i32x3.rl -o build/agg_i32x3.s
+cc -no-pie -O2 -o build/agg_i32x3_n build/agg_i32x3.s build/agg_i32x3_impl.c
+set +e; ./build/agg_i32x3_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# 4xi32 (16 bytes, 2 fully-packed INTEGER eightbytes) same path
+cat > build/agg_i32x4.rl << 'RL'
+struct T4 { i32 a; i32 b; i32 c; i32 d; }
+extern "C" T4 make_t4(i32 a, i32 b, i32 c, i32 d);
+extern "C" i32 sum_t4(T4 t);
+i32 main() {
+    mut T4 t = make_t4(10, 12, -5, 25);
+    sum_t4(t)
+}
+RL
+cat > build/agg_i32x4_impl.c << 'C'
+struct T4 { int a; int b; int c; int d; };
+struct T4 make_t4(int a,int b,int c,int d){ struct T4 t; t.a=a;t.b=b;t.c=c;t.d=d; return t; }
+int sum_t4(struct T4 t){ return t.a+t.b+t.c+t.d; }
+C
+"$BIN" emit-c build/agg_i32x4.rl -o build/agg_i32x4.c
+cc -Wall -Werror -O2 -o build/agg_i32x4_c build/agg_i32x4.c build/agg_i32x4_impl.c
+set +e; ./build/agg_i32x4_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_i32x4.rl -o build/agg_i32x4.s
+cc -no-pie -O2 -o build/agg_i32x4_n build/agg_i32x4.s build/agg_i32x4_impl.c
+set +e; ./build/agg_i32x4_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# mixing a 3xi32 regpair with another aggregate stays guarded (no silent miscompile)
+cat > build/agg_i32x3_mix.rl << 'RL'
+struct T { i32 a; i32 b; i32 c; }
+struct D { i64 a; i64 b; }
+extern "C" i32 bad(T t, D d);
+i32 main() { 0 }
+RL
+set +e
+"$BIN" build build/agg_i32x3_mix.rl -o build/agg_i32x3_mix_n >build/agg_i32x3_mix.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "3/4xi32 regpair" build/agg_i32x3_mix.out
+
+echo "[6ba] 2-eightbyte regpair with mixed 4B/8B fields ({i32,i32,i64}, {i64,i32,i32}) direct native+c (no shim)"
+cat > build/agg_2eb_448.rl << 'RL'
+struct T { i32 a; i32 b; i64 c; }
+extern "C" T make_t(i32 a, i32 b, i64 c);
+extern "C" i64 sum_t(T t);
+i32 main() {
+    mut T t = make_t(10, 12, 20 as i64);
+    sum_t(t) as i32
+}
+RL
+cat > build/agg_2eb_448_impl.c << 'C'
+struct T { int a; int b; long c; };
+struct T make_t(int a,int b,long c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+long sum_t(struct T t){ return (long)t.a + (long)t.b + t.c; }
+C
+"$BIN" emit-c build/agg_2eb_448.rl -o build/agg_2eb_448.c
+cc -Wall -Werror -O2 -o build/agg_2eb_448_c build/agg_2eb_448.c build/agg_2eb_448_impl.c
+set +e; ./build/agg_2eb_448_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_2eb_448.rl -o build/agg_2eb_448.s
+cc -no-pie -O2 -o build/agg_2eb_448_n build/agg_2eb_448.s build/agg_2eb_448_impl.c
+set +e; ./build/agg_2eb_448_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+cat > build/agg_2eb_844.rl << 'RL'
+struct T2 { i64 a; i32 b; i32 c; }
+extern "C" T2 make_t2(i64 a, i32 b, i32 c);
+extern "C" i64 sum_t2(T2 t);
+i32 main() {
+    mut T2 t = make_t2(10 as i64, 12, 20);
+    sum_t2(t) as i32
+}
+RL
+cat > build/agg_2eb_844_impl.c << 'C'
+struct T2 { long a; int b; int c; };
+struct T2 make_t2(long a,int b,int c){ struct T2 t; t.a=a;t.b=b;t.c=c; return t; }
+long sum_t2(struct T2 t){ return t.a + (long)t.b + (long)t.c; }
+C
+"$BIN" emit-c build/agg_2eb_844.rl -o build/agg_2eb_844.c
+cc -Wall -Werror -O2 -o build/agg_2eb_844_c build/agg_2eb_844.c build/agg_2eb_844_impl.c
+set +e; ./build/agg_2eb_844_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_2eb_844.rl -o build/agg_2eb_844.s
+cc -no-pie -O2 -o build/agg_2eb_844_n build/agg_2eb_844.s build/agg_2eb_844_impl.c
+set +e; ./build/agg_2eb_844_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6bb] mixed-class 2-eightbyte regpair (SSE f64 + INTEGER 2xi32: {f64,i32,i32}/{i32,i32,f64}) direct native+c (no shim)"
+cat > build/agg_mixsse.rl << 'RL'
+struct T { f64 a; i32 b; i32 c; }
+extern "C" T make_t(f64 a, i32 b, i32 c);
+extern "C" f64 get_a(T t);
+extern "C" i32 sum_bc(T t);
+extern "C" i32 check(f64 a, i32 b);
+i32 main() {
+    mut T t = make_t(40.0, 18, 24);
+    check(get_a(t), sum_bc(t))
+}
+RL
+cat > build/agg_mixsse_impl.c << 'C'
+struct T { double a; int b; int c; };
+struct T make_t(double a,int b,int c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+double get_a(struct T t){ return t.a; }
+int sum_bc(struct T t){ return t.b+t.c; }
+int check(double a,int b){ return (b==42 && a>39.9 && a<40.1)?42:0; }
+C
+"$BIN" emit-c build/agg_mixsse.rl -o build/agg_mixsse.c
+cc -Wall -Werror -O2 -o build/agg_mixsse_c build/agg_mixsse.c build/agg_mixsse_impl.c
+set +e; ./build/agg_mixsse_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mixsse.rl -o build/agg_mixsse.s
+cc -no-pie -O2 -o build/agg_mixsse_n build/agg_mixsse.s build/agg_mixsse_impl.c
+set +e; ./build/agg_mixsse_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+cat > build/agg_mixsse2.rl << 'RL'
+struct T { i32 a; i32 b; f64 c; }
+extern "C" T make_t2(i32 a, i32 b, f64 c);
+extern "C" i32 sum_ab(T t);
+extern "C" f64 get_c(T t);
+extern "C" i32 check2(i32 b, f64 c);
+i32 main() {
+    mut T t = make_t2(18, 24, 40.0);
+    check2(sum_ab(t), get_c(t))
+}
+RL
+cat > build/agg_mixsse2_impl.c << 'C'
+struct T { int a; int b; double c; };
+struct T make_t2(int a,int b,double c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+int sum_ab(struct T t){ return t.a+t.b; }
+double get_c(struct T t){ return t.c; }
+int check2(int b,double c){ return (b==42 && c>39.9 && c<40.1)?42:0; }
+C
+"$BIN" emit-c build/agg_mixsse2.rl -o build/agg_mixsse2.c
+cc -Wall -Werror -O2 -o build/agg_mixsse2_c build/agg_mixsse2.c build/agg_mixsse2_impl.c
+set +e; ./build/agg_mixsse2_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_mixsse2.rl -o build/agg_mixsse2.s
+cc -no-pie -O2 -o build/agg_mixsse2_n build/agg_mixsse2.s build/agg_mixsse2_impl.c
+set +e; ./build/agg_mixsse2_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# >2 eightbytes with mixed classes stays guarded (no silent miscompile)
+cat > build/agg_mixsse_bad.rl << 'RL'
+struct T { f64 a; i32 b; i32 c; f64 d; }
+extern "C" i64 sum_bad(T t);
+i32 main() { 0 }
+RL
+set +e
+"$BIN" build build/agg_mixsse_bad.rl -o build/agg_mixsse_bad_n >build/agg_mixsse_bad.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "extern aggregate-by-value" build/agg_mixsse_bad.out
+
+echo "[6bc] packed 2xf32 SSE eightbyte in 2-eightbyte regpair ({f32,f32,i32}, {f64,f32,f32}) direct native+c (no shim)"
+cat > build/agg_ssef32.rl << 'RL'
+struct T { f32 a; f32 b; i32 c; }
+extern "C" T make_t(f32 a, f32 b, i32 c);
+extern "C" f32 get_a(T t);
+extern "C" f32 get_b(T t);
+extern "C" i32 get_c(T t);
+extern "C" i32 check(f32 a, f32 b, i32 c);
+i32 main() {
+    mut T t = make_t(20.0 as f32, 22.0 as f32, 42);
+    check(get_a(t), get_b(t), get_c(t))
+}
+RL
+cat > build/agg_ssef32_impl.c << 'C'
+struct T { float a; float b; int c; };
+struct T make_t(float a,float b,int c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+float get_a(struct T t){ return t.a; }
+float get_b(struct T t){ return t.b; }
+int get_c(struct T t){ return t.c; }
+int check(float a,float b,int c){ return (c==42 && a>19.9f && a<20.1f && b>21.9f && b<22.1f)?42:0; }
+C
+"$BIN" emit-c build/agg_ssef32.rl -o build/agg_ssef32.c
+cc -Wall -Werror -O2 -o build/agg_ssef32_c build/agg_ssef32.c build/agg_ssef32_impl.c
+set +e; ./build/agg_ssef32_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_ssef32.rl -o build/agg_ssef32.s
+cc -no-pie -O2 -o build/agg_ssef32_n build/agg_ssef32.s build/agg_ssef32_impl.c
+set +e; ./build/agg_ssef32_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+cat > build/agg_sseall.rl << 'RL'
+struct T { f64 a; f32 b; f32 c; }
+extern "C" T make_t2(f64 a, f32 b, f32 c);
+extern "C" f64 get_a2(T t);
+extern "C" f32 get_b2(T t);
+extern "C" f32 get_c2(T t);
+extern "C" i32 check2(f64 a, f32 b, f32 c);
+i32 main() {
+    mut T t = make_t2(20.0, 21.0 as f32, 1.0 as f32);
+    check2(get_a2(t), get_b2(t), get_c2(t))
+}
+RL
+cat > build/agg_sseall_impl.c << 'C'
+struct T { double a; float b; float c; };
+struct T make_t2(double a,float b,float c){ struct T t; t.a=a;t.b=b;t.c=c; return t; }
+double get_a2(struct T t){ return t.a; }
+float get_b2(struct T t){ return t.b; }
+float get_c2(struct T t){ return t.c; }
+int check2(double a,float b,float c){ return (a>19.9&&a<20.1 && b>20.9f&&b<21.1f && c>0.9f&&c<1.1f)?42:0; }
+C
+"$BIN" emit-c build/agg_sseall.rl -o build/agg_sseall.c
+cc -Wall -Werror -O2 -o build/agg_sseall_c build/agg_sseall.c build/agg_sseall_impl.c
+set +e; ./build/agg_sseall_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" emit-asm build/agg_sseall.rl -o build/agg_sseall.s
+cc -no-pie -O2 -o build/agg_sseall_n build/agg_sseall.s build/agg_sseall_impl.c
+set +e; ./build/agg_sseall_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+# mixed-class eightbyte (int + float sharing one eightbyte) stays guarded (no silent miscompile)
+cat > build/agg_ssef32_bad.rl << 'RL'
+struct T { i32 a; f32 b; f32 c; }
+extern "C" i32 sum_bad(T t);
+i32 main() { 0 }
+RL
+set +e
+"$BIN" build build/agg_ssef32_bad.rl -o build/agg_ssef32_bad_n >build/agg_ssef32_bad.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "extern aggregate-by-value" build/agg_ssef32_bad.out
 
 echo "ALL FULL TESTS PASSED"

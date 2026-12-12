@@ -215,6 +215,17 @@ static bool is_aggregate_name(Program *prog, const char *name, size_t len) {
     return false;
 }
 
+static int native_field_size(TypeRef *tr) {
+    if (tr->is_ptr) return 8;
+    if (!tr->name) return 0;
+    if (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0)) return 8;
+    if (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0 || memcmp(tr->name,"f32",3)==0)) return 4;
+    if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0)) return 2;
+    if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) return 1;
+    if (tr->name_len==4 && memcmp(tr->name,"bool",4)==0) return 1;
+    return 0;
+}
+
 /* Narrow SysV support: 1-2x8B scalar reg (INTEGER/SSE class each) (handled in IR/codegen). */
 static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name, size_t len) {
     for (size_t i=0;i<prog->structs.count;i++) {
@@ -231,24 +242,25 @@ static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name,
             return false;
         }
         if (sd->fields.count == 2) {
-            bool all8 = true;
-            bool all32i = true;
-            bool all32f = true;
-            for (size_t j=0;j<2;j++) {
-                TypeRef *tr = &sd->fields.items[j].type;
-                if (tr->is_ptr) { all32i=false; all32f=false; continue; }
-                if (!tr->name) return false;
-                bool is8 = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
-                bool is32 = (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0));
-                bool isf32 = (tr->name_len==3 && memcmp(tr->name,"f32",3)==0);
-                if (!is8) all8=false;
-                if (!is32) all32i=false;
-                if (!isf32) all32f=false;
-                if (!is8 && !is32 && !isf32) return false;
-            }
-            if (all8) return true;
-            if (all32i) return true; /* packed into one 8-byte eightbyte */
-            if (all32f) return true; /* 2xf32 packed in one SSE eightbyte */
+            int sz0 = native_field_size(&sd->fields.items[0].type);
+            int sz1 = native_field_size(&sd->fields.items[1].type);
+            if (sz0 == 0 || sz1 == 0) return false;
+            /* 2xf32 is SSE eightbyte packed */
+            bool isf0 = (!sd->fields.items[0].type.is_ptr && sd->fields.items[0].type.name_len==3 && memcmp(sd->fields.items[0].type.name,"f32",3)==0);
+            bool isf1 = (!sd->fields.items[1].type.is_ptr && sd->fields.items[1].type.name_len==3 && memcmp(sd->fields.items[1].type.name,"f32",3)==0);
+            if (isf0 && isf1) return true;
+            /* packed small-int same-eightbyte (both 32-bit ints) */
+            bool i32ish0 = (!sd->fields.items[0].type.is_ptr && sd->fields.items[0].type.name_len==3 && (memcmp(sd->fields.items[0].type.name,"i32",3)==0||memcmp(sd->fields.items[0].type.name,"u32",3)==0));
+            bool i32ish1 = (!sd->fields.items[1].type.is_ptr && sd->fields.items[1].type.name_len==3 && (memcmp(sd->fields.items[1].type.name,"i32",3)==0||memcmp(sd->fields.items[1].type.name,"u32",3)==0));
+            if (i32ish0 && i32ish1) return true;
+            /* mixed f32 + i32/u32 in one eightbyte (INTEGER class on SysV) */
+            if ((isf0 && i32ish1) || (i32ish0 && isf1)) return true;
+            /* separate eightbytes (2-regpair) */
+            int off1 = sz0;
+            int align1 = sz1; if (align1 > 8) align1 = 8;
+            int pad = (align1 - (off1 % align1)) % align1;
+            off1 += pad;
+            if (off1 >= 8) return true; /* each field in its own eightbyte */
             return false;
         }
         if (sd->fields.count == 4) {
@@ -273,16 +285,17 @@ static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name,
             if (all8) return true; /* packed 8x8 into one 8-byte eightbyte */
             return false;
         }
-        /* general: mixed small integer fields totaling exactly 8 bytes (no C padding) */
+        /* general: mixed small scalar fields (int + f32) totaling exactly 8 bytes (no C padding) */
         if (sd->fields.count >= 2 && sd->fields.count <= 8) {
-            int total = 0; bool ok = true; int off = 0;
+            int total = 0; bool ok = true; int off = 0; bool has_f32 = false; bool has_int = false;
             for (size_t j=0;j<sd->fields.count;j++) {
                 TypeRef *tr = &sd->fields.items[j].type;
                 if (tr->is_ptr || !tr->name) { ok=false; break; }
                 int sz = 0;
-                if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) sz=8;
-                else if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0)) sz=16;
-                else if (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0)) sz=32;
+                if (tr->name_len==2 && (memcmp(tr->name,"i8",2)==0 || memcmp(tr->name,"u8",2)==0)) { sz=8; has_int=true; }
+                else if (tr->name_len==3 && (memcmp(tr->name,"i16",3)==0 || memcmp(tr->name,"u16",3)==0)) { sz=16; has_int=true; }
+                else if (tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0)) { sz=32; has_int=true; }
+                else if (tr->name_len==3 && memcmp(tr->name,"f32",3)==0) { sz=32; has_f32=true; }
                 else { ok=false; break; }
                 int align = sz;
                 int pad = (align - (off % align)) % align;
@@ -290,6 +303,8 @@ static bool is_sysv_one_or_two_scalar_8b_struct(Program *prog, const char *name,
                 off += sz;
                 total += sz;
             }
+            /* all-f32 (2xf32 SSE) is handled separately above; not an INTEGER eightbyte here */
+            if (has_f32 && !has_int) return false;
             if (ok && off == total && (total == 64 || total == 32 || total == 16 || total == 8)) return true;
         }
         return false;
@@ -300,20 +315,63 @@ static bool is_sysv_two_scalar_8b_struct(Program *prog, const char *name, size_t
     return is_sysv_one_or_two_scalar_8b_struct(prog, name, len);
 }
 
-/* MEMORY-class for SysV: >=3 eightbyte scalar fields (no SSEUP) => sret/memory. */
+/* SysV: 3-4 fields across 2 eightbytes, one eightbyte packs two 4B fields.
+ * Each eightbyte is INTEGER (int/ptr) or SSE (one f64, or two f32 bits).
+ * Covers {i32,i32,i32}, {i32,i32,i64}, {f64,i32,i32}, {f32,f32,i32}, {i32,i32,f64}. */
+static bool is_sysv_2eb_3or4xi32_struct(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (!(sd->name_len==len && memcmp(sd->name,name,len)==0)) continue;
+        int nf=(int)sd->fields.count;
+        if (nf<3 || nf>4) return false;
+        int off=0, ne[2]={0,0}, f64c[2]={0,0}, f32c[2]={0,0};
+        for (int j=0;j<nf;j++) {
+            TypeRef *tr=&sd->fields.items[j].type;
+            int ss=0;
+            if (tr->is_ptr) ss=8;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i64",3)==0||memcmp(tr->name,"u64",3)==0)) ss=8;
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"f64",3)==0) ss=8;
+            else if (tr->name && tr->name_len==3 && memcmp(tr->name,"f32",3)==0) ss=4;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i32",3)==0||memcmp(tr->name,"u32",3)==0)) ss=4;
+            else return false;
+            int pad=(ss-(off%ss))%ss; off+=pad;
+            int eb=off/8, ineb=off%8;
+            if (eb>=2 || ineb+ss>8 || (ss==8 && ineb!=0)) return false;
+            if (tr->name && tr->name_len==3 && memcmp(tr->name,"f64",3)==0) f64c[eb]++;
+            if (tr->name && tr->name_len==3 && memcmp(tr->name,"f32",3)==0) f32c[eb]++;
+            ne[eb]++; off+=ss;
+        }
+        for (int eb=0;eb<2;eb++) {
+            if (f64c[eb]>0 && !(f64c[eb]==1 && f32c[eb]==0 && ne[eb]==1)) return false;
+            if (f32c[eb]>0 && !(f32c[eb]==2 && f64c[eb]==0 && ne[eb]==2)) return false;
+        }
+        if (ne[0]<1 || ne[1]<1 || ne[0]>2 || ne[1]>2) return false;
+        return true;
+    }
+    return false;
+}
+
+/* MEMORY-class for SysV: >=3 scalar fields, each occupying its own eightbyte in C layout
+ * (field offset multiple of 8). Supports 8B (i64/u64/f64/ptr) and 4B (i32/u32/f32) fields. */
 static bool is_sysv_memory_sret_struct(Program *prog, const char *name, size_t len) {
     for (size_t i=0;i<prog->structs.count;i++) {
         StructDecl *sd=prog->structs.items[i];
         if (!(sd->name_len==len && memcmp(sd->name,name,len)==0)) continue;
         if (sd->fields.count < 3) return false;
+        int off = 0;
         for (size_t j=0;j<sd->fields.count;j++) {
             TypeRef *tr = &sd->fields.items[j].type;
-            if (tr->is_ptr) continue;
-            if (!tr->name) return false;
-            bool ok = (tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0));
-            if (!ok) return false;
+            int sz = 0;
+            if (tr->is_ptr) sz = 8;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i64",3)==0 || memcmp(tr->name,"u64",3)==0 || memcmp(tr->name,"f64",3)==0)) sz = 8;
+            else if (tr->name && tr->name_len==3 && (memcmp(tr->name,"i32",3)==0 || memcmp(tr->name,"u32",3)==0 || memcmp(tr->name,"f32",3)==0)) sz = 4;
+            else return false;
+            int pad = (sz - (off % sz)) % sz;
+            off += pad;
+            if (off % 8 != 0) return false; /* two 4B fields sharing an eightbyte: not covered */
+            off += sz;
         }
-        return true; /* >2 eightbytes, all scalar 8B, no SSEUP => MEMORY */
+        return true; /* >2 eightbytes, each field own eightbyte, no SSEUP => MEMORY */
     }
     return false;
 }
@@ -322,7 +380,26 @@ static bool has_unsupported_extern_aggregate_abi(Program *prog, const char *path
     for (size_t i=0;i<prog->funcs.count;i++) {
         FuncDecl *f = prog->funcs.items[i];
         if (!f->is_extern) continue;
-        if (is_aggregate_name(prog, f->ret_type.name, f->ret_type.name_len) && !f->ret_type.is_ptr) {
+        /* collect aggregate occurrences (return + params) */
+        int agg_count = 0; int n3 = 0;
+        bool ret_agg = is_aggregate_name(prog, f->ret_type.name, f->ret_type.name_len) && !f->ret_type.is_ptr;
+        if (ret_agg) agg_count++;
+        for (size_t j=0;j<f->params.count;j++) {
+            TypeRef *tr=&f->params.items[j].type;
+            if (!tr->is_ptr && tr->name && is_aggregate_name(prog, tr->name, tr->name_len)) agg_count++;
+        }
+        if (ret_agg && is_sysv_2eb_3or4xi32_struct(prog, f->ret_type.name, f->ret_type.name_len)) n3++;
+        for (size_t j=0;j<f->params.count;j++) {
+            TypeRef *tr=&f->params.items[j].type;
+            if (!tr->is_ptr && tr->name && is_aggregate_name(prog, tr->name, tr->name_len) && is_sysv_2eb_3or4xi32_struct(prog, tr->name, tr->name_len)) n3++;
+        }
+        if (n3 > 0) {
+            /* dedicated lowering supports exactly one 3xi32 aggregate and no other aggregates */
+            if (agg_count == 1) continue;
+            fprintf(stderr, "%s:1:1: error: native backend: extern aggregate-by-value mixed with 3/4xi32 regpair not supported (ABI mismatch risk); use --target c or a C shim\n", path);
+            return true;
+        }
+        if (ret_agg) {
             if (is_sysv_one_or_two_scalar_8b_struct(prog, f->ret_type.name, f->ret_type.name_len)) {
                 /* supported: 2x8B scalar regpair */
             } else if (is_sysv_memory_sret_struct(prog, f->ret_type.name, f->ret_type.name_len)) {
@@ -885,6 +962,29 @@ static int bind_extract_params(const char *block, const char *end, BindParam *ou
     return n;
 }
 
+/* Find "..." at top level only (not inside a function-pointer parameter type). */
+static char *bind_find_top_dots(char *p) {
+    int depth = 0;
+    for (; *p; p++) {
+        if (*p=='(' || *p=='[' || *p=='{') depth++;
+        else if (*p==')' || *p==']' || *p=='}') { if (depth>0) depth--; }
+        else if (depth==0 && *p=='.' && p[1]=='.' && p[2]=='.') return p;
+    }
+    return NULL;
+}
+
+/* Split a C parameter list at top-level commas only, ignoring commas nested inside
+ * parentheses/brackets (e.g. function-pointer parameter lists like void (*)(int, int)). */
+static char *bind_next_top_comma(char *p) {
+    int depth = 0;
+    for (; *p; p++) {
+        if (*p=='(' || *p=='[' || *p=='{') depth++;
+        else if (*p==')' || *p==']' || *p=='}') { if (depth>0) depth--; }
+        else if (*p==',' && depth==0) { *p=0; return p+1; }
+    }
+    return NULL;
+}
+
 static int cmd_bind(const char *header, const char *out_path) {
     char cmd[4096];
     snprintf(cmd, sizeof(cmd), "clang -Xclang -ast-dump=json -fsyntax-only \"%s\" 2>/dev/null", header);
@@ -1123,10 +1223,10 @@ static int cmd_bind(const char *header, const char *out_path) {
                 bool is_variadic = false;
                 if (ae && ae > paren+1) {
                     char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
-                    if (strstr(inner, "...")) {
+                    if (bind_find_top_dots(inner)) {
                         is_variadic = true;
-                        /* parse fixed args before ... */
-                        char *dots = strstr(inner, "...");
+                        /* parse fixed args before top-level ... */
+                        char *dots = bind_find_top_dots(inner);
                         if (dots) *dots = 0;
                         /* trim trailing comma/space */
                         size_t il2 = strlen(inner);
@@ -1135,9 +1235,10 @@ static int cmd_bind(const char *header, const char *out_path) {
                     if (!(strcmp(inner, "void")==0 || inner[0]==0)) {
                         char tmp[1024]; strncpy(tmp, inner, sizeof(tmp)-1); tmp[sizeof(tmp)-1]=0;
                         BindParam bps_txt[16]; int bpn_txt = bind_extract_params(cur,end,bps_txt,16);
-                        char *saveptr=NULL; char *tok = strtok_r(tmp, ",", &saveptr);
+                        char *tok = tmp;
                         int idx=0;
                         while (tok) {
+                            char *next = bind_next_top_comma(tok);
                             while(*tok==' ') tok++;
                             char tcopy[256]; strncpy(tcopy,tok,sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
                             size_t tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
@@ -1191,13 +1292,13 @@ static int cmd_bind(const char *header, const char *out_path) {
                                     if (strncmp(svt, "struct ", 7) == 0 && !strchr(svt,'*')) {
                                         has_sbv_param = true; needs_shim = true;
                                         /* defer to flat-shim path; skip normal arg append */
-                                        idx++; tok=strtok_r(NULL,",", &saveptr);
+                                        idx++; tok=next;
                                         continue;
                                     }
                                     if (strncmp(svt, "union ", 6) == 0 && !strchr(svt,'*')) {
                                         has_union_sbv_param = true; needs_shim = true;
                                         /* defer to union-bits shim path */
-                                        idx++; tok=strtok_r(NULL,",", &saveptr);
+                                        idx++; tok=next;
                                         continue;
                                     }
                                     skip = true; break;
@@ -1209,7 +1310,7 @@ static int cmd_bind(const char *header, const char *out_path) {
                             }
                             char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf[0]?", ":"", mapped, idx);
                             strncat(argsbuf, piece, sizeof(argsbuf)-strlen(argsbuf)-1);
-                            idx++; tok=strtok_r(NULL,",", &saveptr);
+                            idx++; tok=next;
                         }
                     }
                 }
