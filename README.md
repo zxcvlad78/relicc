@@ -111,3 +111,5 @@ bash tests/smoke_full.sh
 - Native aggregate ABI is simplified (works for verified Relic-to-Relic cases).
 - Bind mapping is best-effort for complex C APIs/macros/variadics.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
+
+**Prod-ready (verified subset):** native x86_64 Linux + C backend parity on `tests/smoke_full.sh` (green). Guaranteed: no silent miscompile on guarded unsupported paths; explicit diagnostics for skipped layouts. Verified cross-target (`--target native|c`), `-Wall -Werror`.
