@@ -199,6 +199,31 @@ static void gen_call_into_sret(IRCtx *c, Expr *e, int sret_ptr) {
                 }
             }
         }
+        /* nested struct field passed as arg: b.p where p is struct type */
+        if (a->kind == EXPR_FIELD && a->as.field.base->kind == EXPR_IDENT) {
+            Local *bloc = find_local(c, a->as.field.base->as.ident.name, a->as.field.base->as.ident.len);
+            if (bloc && bloc->is_struct) {
+                StructDecl *bsd = find_struct(c->prog, bloc->type_name, bloc->type_name_len);
+                if (bsd) {
+                    bool done_nf = false;
+                    for (size_t fi=0; fi<bsd->fields.count && !done_nf; fi++) {
+                        if (name_eq(bsd->fields.items[fi].name, bsd->fields.items[fi].name_len, a->as.field.name, a->as.field.name_len)) {
+                            TypeRef ftr = bsd->fields.items[fi].type;
+                            if (!ftr.is_ptr && ftr.name) {
+                                StructDecl *fsd = find_struct(c->prog, ftr.name, ftr.name_len);
+                                if (fsd) {
+                                    int foff = struct_field_offset(c->prog, bsd, fi);
+                                    int fsz = struct_field_size(c->prog, bsd, fi);
+                                    args[i+1] = emit_addr_local(c, bloc->slot + foff + fsz - 1);
+                                    done_nf = true;
+                                }
+                            }
+                        }
+                    }
+                    if (done_nf) continue;
+                }
+            }
+        }
         if (a->kind == EXPR_STRUCT_LIT) {
             StructDecl *sd = find_struct(c->prog, a->as.struct_lit.name, a->as.struct_lit.name_len);
             if (sd) {
@@ -288,6 +313,31 @@ static int gen_call(IRCtx *c, Expr *e) {
                         gen_call_into_sret(c, a, tmp_ptr);
                         args[i] = tmp_ptr;
                         continue;
+                    }
+                }
+            }
+            /* nested struct field passed as arg: b.p where p is struct type */
+            if (a->kind == EXPR_FIELD && a->as.field.base->kind == EXPR_IDENT) {
+                Local *bloc = find_local(c, a->as.field.base->as.ident.name, a->as.field.base->as.ident.len);
+                if (bloc && bloc->is_struct) {
+                    StructDecl *bsd = find_struct(c->prog, bloc->type_name, bloc->type_name_len);
+                    if (bsd) {
+                        bool done_nf = false;
+                        for (size_t fi=0; fi<bsd->fields.count && !done_nf; fi++) {
+                            if (name_eq(bsd->fields.items[fi].name, bsd->fields.items[fi].name_len, a->as.field.name, a->as.field.name_len)) {
+                                TypeRef ftr = bsd->fields.items[fi].type;
+                                if (!ftr.is_ptr && ftr.name) {
+                                    StructDecl *fsd = find_struct(c->prog, ftr.name, ftr.name_len);
+                                    if (fsd) {
+                                        int foff = struct_field_offset(c->prog, bsd, fi);
+                                        int fsz = struct_field_size(c->prog, bsd, fi);
+                                        args[i] = emit_addr_local(c, bloc->slot + foff + fsz - 1);
+                                        done_nf = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (done_nf) continue;
                     }
                 }
             }

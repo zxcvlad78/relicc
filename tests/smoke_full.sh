@@ -211,16 +211,13 @@ set +e; ./build/aggstress2_n; rc=$?; set -e
 set +e; ./build/aggstress2_c; rc=$?; set -e
 [ "$rc" -eq 35 ]
 
-echo "[6w] nested aggregate fields (C supported, native diagnostic)"
+echo "[6w] nested aggregate struct fields (native+c)"
+"$BIN" build examples/nested_struct_c.rl -o build/nested_struct_n
+set +e; ./build/nested_struct_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
 "$BIN" build examples/nested_struct_c.rl -o build/nested_struct_c --target c
 set +e; ./build/nested_struct_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
-set +e
-"$BIN" build examples/nested_struct_c.rl -o build/nested_struct_n >build/nested_struct_n.out 2>&1
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-grep -q "nested aggregate struct fields not supported yet" build/nested_struct_n.out
 
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true

@@ -257,7 +257,6 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
-            if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);
