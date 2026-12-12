@@ -269,7 +269,7 @@ static Expr *parse_match(Parser *p) {
         MatchArm arm; memset(&arm,0,sizeof(arm));
         arm.loc = p->cur.loc;
         arm.pat = parse_pattern(p);
-        consume(p, TOK_ARROW, "expected '=>' after pattern");
+        if (!(match_p(p, TOK_FATARROW) || match_p(p, TOK_ARROW))) error_at_cur(p, "expected '=>' after pattern");
         if (check(p, TOK_LBRACE)) {
             // parse block as expression
             Block b = parse_block(p);
@@ -336,7 +336,21 @@ static bool is_builtin_type(TokenKind k) {
 
 static bool looks_like_var_decl(Parser *p) {
     if (check(p, TOK_MUT)) return true;
-    if (p->cur.kind == TOK_STAR) return true; // pointer type decl
+    if (p->cur.kind == TOK_STAR) {
+        /* could be deref expr "*p = ..." or pointer type decl "*mut i32 p = ..." */
+        Lexer saved=*p->lx; Token sc=p->cur, sp=p->prev; bool span=p->panic, she=p->had_error;
+        advance_p(p); /* * */
+        bool is_decl = false;
+        if (p->cur.kind == TOK_MUT) is_decl = true;
+        else if (is_builtin_type(p->cur.kind)) is_decl = true;
+        else if (p->cur.kind == TOK_IDENT) {
+            advance_p(p); /* ident */
+            if (p->cur.kind == TOK_IDENT || p->cur.kind == TOK_STAR) is_decl = true; /* *Foo p  or * * ... */
+            else is_decl = false; /* *p = ... */
+        } else if (p->cur.kind == TOK_STAR) is_decl = true;
+        *p->lx=saved; p->cur=sc; p->prev=sp; p->panic=span; p->had_error=she;
+        return is_decl;
+    }
     if (is_builtin_type(p->cur.kind)) {
         Lexer saved=*p->lx; Token sc=p->cur, sp=p->prev; bool span=p->panic, she=p->had_error;
         advance_p(p); // type

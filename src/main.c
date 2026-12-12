@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <libgen.h>
 
 #include "version.h"
 #include "diag.h"
@@ -17,6 +18,7 @@
 #include "sema.h"
 #include "ir.h"
 #include "codegen_x64.h"
+#include "codegen_c.h"
 
 static void usage(FILE *out) {
     fprintf(out,
@@ -26,13 +28,84 @@ static void usage(FILE *out) {
         "  relicc check <file.rl>\n"
         "  relicc emit-ir <file.rl>\n"
         "  relicc emit-asm <file.rl> [-o out.s]\n"
-        "  relicc build <file.rl> -o <output>\n"
-        "  relicc run <file.rl>\n",
+        "  relicc emit-c <file.rl> [-o out.c]\n"
+        "  relicc build <file.rl> -o <output> [--target native|c]\n"
+        "  relicc run <file.rl> [--target native|c]\n"
+        "  relicc bind <header.h> -o <out.rl>\n",
         RELIC_NAME, RELIC_VERSION);
 }
 
-static bool ensure_rl(const char *path) {
-    return fs_has_ext(path, ".rl");
+static bool ensure_rl(const char *path) { return fs_has_ext(path, ".rl"); }
+
+typedef struct {
+    char **items; size_t count; size_t cap;
+} StrList;
+
+static bool strlist_has(StrList *l, const char *s) {
+    for (size_t i=0;i<l->count;i++) {
+        if (strcmp(l->items[i], s)==0) return true;
+    }
+    return false;
+}
+static void strlist_push(StrList *l, const char *s) {
+    if (strlist_has(l,s)) return;
+    if (l->count+1>l->cap) { size_t nc=l->cap?l->cap*2:8; l->items=(char**)realloc(l->items,nc*sizeof(char*)); l->cap=nc; }
+    l->items[l->count++] = strdup(s);
+}
+
+static char *path_join2(const char *a, const char *b) {
+    size_t na=strlen(a), nb=strlen(b);
+    bool slash = (na>0 && a[na-1]=='/');
+    char *r=(char*)malloc(na+nb+2);
+    if(!r) return NULL;
+    memcpy(r,a,na);
+    size_t p=na;
+    if(!slash) r[p++]='/';
+    memcpy(r+p,b,nb); p+=nb; r[p]='\0'; return r;
+}
+
+static char *dirname_dup(const char *path) {
+    char *tmp = strdup(path);
+    char *d = dirname(tmp);
+    char *r = strdup(d);
+    free(tmp);
+    return r;
+}
+
+static char *module_to_relpath(const char *name, size_t len) {
+    // foo.bar -> foo/bar.rl
+    char *r = (char*)malloc(len + 4);
+    if (!r) return NULL;
+    for (size_t i=0;i<len;i++) r[i] = (name[i]=='.') ? '/' : name[i];
+    memcpy(r+len, ".rl", 4);
+    return r;
+}
+
+static bool file_exists(const char *path) { return access(path, R_OK) == 0; }
+
+static char *resolve_import(const char *importer_path, const char *mod, size_t mod_len) {
+    // if ends with .rl or contains /, treat as path
+    bool looks_path = false;
+    for (size_t i=0;i<mod_len;i++) if (mod[i]=='/' || mod[i]=='\\') looks_path = true;
+    bool has_ext = (mod_len > 3 && memcmp(mod+mod_len-3, ".rl", 3)==0);
+    char *rel = NULL;
+    if (looks_path || has_ext) { rel = (char*)malloc(mod_len+1); memcpy(rel,mod,mod_len); rel[mod_len]='\0'; }
+    else rel = module_to_relpath(mod, mod_len);
+    if (!rel) return NULL;
+
+    char *dir = dirname_dup(importer_path);
+    char *p1 = path_join2(dir, rel);
+    free(dir);
+    if (p1 && file_exists(p1)) { free(rel); return p1; }
+    // try ./src/
+    char *p2 = path_join2("src", rel);
+    if (p2 && file_exists(p2)) { free(p1); free(rel); return p2; }
+    // try cwd relative
+    if (file_exists(rel)) { free(p1); free(p2); return rel; }
+    free(p2);
+    /* return p1 as default (will fail to read with good error) */
+    free(rel);
+    return p1;
 }
 
 typedef struct {
@@ -46,33 +119,72 @@ typedef struct {
     Sema sema;
     IRGen irgen;
     bool ok;
+    StrList loaded;
 } CompileUnit;
 
 static void cu_init(CompileUnit *cu, const char *path) {
-    memset(cu, 0, sizeof(*cu));
-    arena_init(&cu->arena, 16 * 1024);
+    memset(cu,0,sizeof(*cu));
+    arena_init(&cu->arena, 16*1024);
     diag_init(&cu->diag, path);
 }
-
 static void cu_free(CompileUnit *cu) {
     if (cu->src) free(cu->src);
+    for(size_t i=0;i<cu->loaded.count;i++) free(cu->loaded.items[i]);
+    free(cu->loaded.items);
     arena_free(&cu->arena);
 }
 
+
+/* Better loader: owns source buffers */
+typedef struct { char **items; size_t count; size_t cap; } SrcBufs;
+static void srcbufs_push(SrcBufs *b, char *s){ if(b->count+1>b->cap){size_t nc=b->cap?b->cap*2:8; b->items=(char**)realloc(b->items,nc*sizeof(char*)); b->cap=nc;} b->items[b->count++]=s; }
+
+static bool parse_and_merge(CompileUnit *cu, const char *path, Program *out, SrcBufs *bufs) {
+    char *real = realpath(path, NULL);
+    const char *key = real ? real : path;
+    if (strlist_has(&cu->loaded, key)) { free(real); return true; }
+    strlist_push(&cu->loaded, key);
+    free(real);
+
+    size_t len=0; char *src = fs_read_file(path, &len);
+    if (!src) { diag_errorf(&cu->diag, "cannot read file: %s", path); return false; }
+    srcbufs_push(bufs, src);
+
+    Lexer lx; Parser p; Program sub; memset(&sub,0,sizeof(sub));
+    lexer_init(&lx, src, len, path, &cu->diag);
+    parser_init(&p, &lx, &cu->arena, &cu->diag);
+    sub = parse_program(&p);
+    if (p.had_error || diag_has_errors(&cu->diag)) return false;
+
+    // load imports first (so deps available) - but simple merge is enough
+    for (size_t i=0;i<sub.imports.count;i++) {
+        ImportDecl *imp = &sub.imports.items[i];
+        char *resolved = resolve_import(path, imp->path, imp->path_len);
+        if (!resolved) { diag_errorf(&cu->diag, "cannot resolve import '%.*s' from %s", (int)imp->path_len, imp->path, path); return false; }
+        bool ok = parse_and_merge(cu, resolved, out, bufs);
+        free(resolved);
+        if (!ok) return false;
+    }
+
+    // merge decls
+    for (size_t j=0;j<sub.structs.count;j++) structlist_push(&cu->arena, &out->structs, sub.structs.items[j]);
+    for (size_t j=0;j<sub.enums.count;j++) enumlist_push(&cu->arena, &out->enums, sub.enums.items[j]);
+    for (size_t j=0;j<sub.funcs.count;j++) funclist_push(&cu->arena, &out->funcs, sub.funcs.items[j]);
+    return true;
+}
+
 static bool cu_load(CompileUnit *cu, const char *path) {
-    if (!ensure_rl(path)) {
-        diag_errorf(&cu->diag, "expected .rl source file: %s", path);
-        return false;
-    }
-    cu->src = fs_read_file(path, &cu->src_len);
-    if (!cu->src) {
-        diag_errorf(&cu->diag, "cannot read file: %s", path);
-        return false;
-    }
-    lexer_init(&cu->lx, cu->src, cu->src_len, path, &cu->diag);
-    parser_init(&cu->parser, &cu->lx, &cu->arena, &cu->diag);
-    cu->prog = parse_program(&cu->parser);
-    if (cu->parser.had_error || diag_has_errors(&cu->diag)) return false;
+    if (!ensure_rl(path)) { diag_errorf(&cu->diag, "expected .rl source file: %s", path); return false; }
+    SrcBufs bufs; memset(&bufs,0,sizeof(bufs));
+    Program prog; memset(&prog,0,sizeof(prog));
+    if (!parse_and_merge(cu, path, &prog, &bufs)) { for(size_t i=0;i<bufs.count;i++) free(bufs.items[i]); free(bufs.items); return false; }
+    cu->prog = prog;
+    // keep source buffers alive (tokens/names point into them)
+    if (bufs.count > 0) cu->src = bufs.items[0];
+    static char **keep=NULL; static size_t keepn=0, keepc=0;
+    for(size_t i=1;i<bufs.count;i++){ if(keepn+1>keepc){size_t nc=keepc?keepc*2:16; keep=(char**)realloc(keep,nc*sizeof(char*)); keepc=nc;} keep[keepn++]=bufs.items[i]; }
+    free(bufs.items);
+
     sema_init(&cu->sema, &cu->arena, &cu->diag, &cu->prog);
     if (!sema_analyze(&cu->sema)) return false;
     irgen_init(&cu->irgen, &cu->arena, &cu->diag, &cu->prog, &cu->sema);
@@ -81,172 +193,229 @@ static bool cu_load(CompileUnit *cu, const char *path) {
     return true;
 }
 
-static int cmd_check(const char *path) {
-    CompileUnit cu; cu_init(&cu, path);
-    bool ok = cu_load(&cu, path);
-    if (ok) {
-        fprintf(stdout, "OK: %s\n", path);
-    }
-    cu_free(&cu);
-    return ok ? 0 : 1;
-}
-
-static int cmd_emit_ir(const char *path) {
-    CompileUnit cu; cu_init(&cu, path);
-    bool ok = cu_load(&cu, path);
-    if (ok) {
-        ir_print(stdout, &cu.irgen.ir);
-    }
-    cu_free(&cu);
-    return ok ? 0 : 1;
-}
+static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
+static int cmd_emit_ir(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) ir_print(stdout,&cu.irgen.ir); cu_free(&cu); return ok?0:1; }
 
 static int write_asm(CompileUnit *cu, const char *out_path) {
-    FILE *f = fopen(out_path, "w");
-    if (!f) {
-        diag_errorf(&cu->diag, "cannot open output file: %s", out_path);
-        return 1;
-    }
-    bool ok = codegen_x64_emit(f, &cu->irgen.ir);
-    fclose(f);
-    return ok ? 0 : 1;
+    FILE *f=fopen(out_path,"w"); if(!f){ diag_errorf(&cu->diag, "cannot open output file: %s", out_path); return 1; }
+    bool ok=codegen_x64_emit(f,&cu->irgen.ir); fclose(f); return ok?0:1;
+}
+static int write_c(CompileUnit *cu, const char *out_path) {
+    FILE *f=fopen(out_path,"w"); if(!f){ diag_errorf(&cu->diag, "cannot open output file: %s", out_path); return 1; }
+    bool ok=codegen_c_emit(f,&cu->prog,&cu->sema); fclose(f); return ok?0:1;
 }
 
-static int cmd_emit_asm(const char *path, const char *out_path) {
-    CompileUnit cu; cu_init(&cu, path);
-    bool ok = cu_load(&cu, path);
-    int rc = 1;
-    if (ok) {
-        if (out_path) {
-            rc = write_asm(&cu, out_path);
-        } else {
-            rc = codegen_x64_emit(stdout, &cu.irgen.ir) ? 0 : 1;
-        }
-    }
-    cu_free(&cu);
-    return rc;
-}
+static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
+static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
 static int run_process(char *const argv[]) {
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        return -1;
-    }
-    if (pid == 0) {
-        execvp(argv[0], argv);
-        perror("execvp");
-        _exit(127);
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        perror("waitpid");
-        return -1;
-    }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    pid_t pid=fork(); if(pid<0){ perror("fork"); return -1; }
+    if(pid==0){ execvp(argv[0],argv); perror("execvp"); _exit(127); }
+    int status=0; if(waitpid(pid,&status,0)<0){ perror("waitpid"); return -1; }
+    if(WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
 }
 
-static int assemble_and_link(const char *asm_path, const char *out_path) {
-    char *argv[] = {"cc", "-no-pie", "-o", (char *)out_path, (char *)asm_path, NULL};
-    int rc = run_process(argv);
-    if (rc != 0) {
-        fprintf(stderr, "relicc: error: linker/assembler failed (cc exit %d)\n", rc);
-    }
-    return rc;
-}
-
 static char *make_temp_path(const char *suffix) {
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
-    size_t n = strlen(tmp) + 32 + strlen(suffix);
-    char *buf = (char *)malloc(n);
-    if (!buf) return NULL;
-    snprintf(buf, n, "%s/relicc-XXXXXX%s", tmp, suffix);
-    int fd = mkstemps(buf, (int)strlen(suffix));
-    if (fd < 0) { free(buf); return NULL; }
-    close(fd);
-    return buf;
+    const char *tmp=getenv("TMPDIR"); if(!tmp||!*tmp) tmp="/tmp";
+    size_t n=strlen(tmp)+32+strlen(suffix); char *buf=(char*)malloc(n); if(!buf) return NULL;
+    snprintf(buf,n,"%s/relicc-XXXXXX%s", tmp, suffix);
+    int fd=mkstemps(buf,(int)strlen(suffix)); if(fd<0){ free(buf); return NULL; } close(fd); return buf;
 }
 
-static int cmd_build(const char *path, const char *out_path) {
-    if (!out_path) {
-        fprintf(stderr, "relicc: error: build requires -o <output>\n");
-        return 1;
-    }
-    CompileUnit cu; cu_init(&cu, path);
-    bool ok = cu_load(&cu, path);
-    int rc = 1;
+static int cmd_build(const char *path, const char *out_path, const char *target) {
+    if (!out_path) { fprintf(stderr, "relicc: error: build requires -o <output>\n"); return 1; }
+    CompileUnit cu; cu_init(&cu,path);
+    bool ok=cu_load(&cu,path); int rc=1;
     if (ok) {
-        char *asm_path = make_temp_path(".s");
-        if (!asm_path) {
-            fprintf(stderr, "relicc: error: failed to create temp file\n");
-            cu_free(&cu);
-            return 1;
+        if (target && strcmp(target,"c")==0) {
+            char *cpath = make_temp_path(".c");
+            if(!cpath){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
+            rc = write_c(&cu, cpath);
+            if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
+            unlink(cpath); free(cpath);
+        } else {
+            char *asm_path = make_temp_path(".s");
+            if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
+            rc = write_asm(&cu, asm_path);
+            if (rc==0) { char *argv[]={"cc","-no-pie","-o",(char*)out_path,(char*)asm_path,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: linker/assembler failed (cc exit %d)\n", rc); }
+            unlink(asm_path); free(asm_path);
         }
-        rc = write_asm(&cu, asm_path);
-        if (rc == 0) {
-            rc = assemble_and_link(asm_path, out_path);
-        }
-        unlink(asm_path);
-        free(asm_path);
     }
-    cu_free(&cu);
-    return rc;
+    cu_free(&cu); return rc;
 }
 
-static int cmd_run(const char *path) {
-    char *bin_path = make_temp_path(".out");
-    if (!bin_path) {
-        fprintf(stderr, "relicc: error: failed to create temp file\n");
-        return 1;
+static int cmd_run(const char *path, const char *target) {
+    char *bin = make_temp_path(".out"); if(!bin){ fprintf(stderr,"relicc: error: failed to create temp file\n"); return 1; }
+    int rc = cmd_build(path, bin, target);
+    if (rc==0) { char *argv[]={bin,NULL}; rc=run_process(argv); }
+    unlink(bin); free(bin); return rc;
+}
+
+static void map_c_type(const char *c, char *out, size_t outsz) {
+    /* very small best-effort mapper */
+    while (*c == ' ') c++;
+    if (strncmp(c, "const ", 6) == 0) c += 6;
+    /* pointers */
+    const char *star = strrchr(c, '*');
+    if (star) {
+        /* char* / const char* */
+        if (strstr(c, "char")) { snprintf(out, outsz, "*mut i8"); return; }
+        if (strstr(c, "void")) { snprintf(out, outsz, "*mut u8"); return; }
+        snprintf(out, outsz, "*mut i64"); return;
     }
-    int rc = cmd_build(path, bin_path);
-    if (rc == 0) {
-        char *argv[] = {bin_path, NULL};
-        rc = run_process(argv);
+    if (strcmp(c, "void") == 0) { snprintf(out,outsz,"void"); return; }
+    if (strcmp(c, "int") == 0 || strcmp(c, "signed int") == 0) { snprintf(out,outsz,"i32"); return; }
+    if (strcmp(c, "unsigned int") == 0 || strcmp(c, "unsigned") == 0) { snprintf(out,outsz,"u32"); return; }
+    if (strcmp(c, "long") == 0 || strcmp(c, "long int") == 0 || strcmp(c, "long long") == 0 || strcmp(c, "long long int") == 0) { snprintf(out,outsz,"i64"); return; }
+    if (strcmp(c, "unsigned long") == 0 || strcmp(c, "unsigned long long") == 0) { snprintf(out,outsz,"u64"); return; }
+    if (strcmp(c, "short") == 0) { snprintf(out,outsz,"i16"); return; }
+    if (strcmp(c, "unsigned short") == 0) { snprintf(out,outsz,"u16"); return; }
+    if (strcmp(c, "char") == 0 || strcmp(c, "signed char") == 0) { snprintf(out,outsz,"i8"); return; }
+    if (strcmp(c, "unsigned char") == 0) { snprintf(out,outsz,"u8"); return; }
+    if (strcmp(c, "_Bool") == 0 || strcmp(c, "bool") == 0) { snprintf(out,outsz,"bool"); return; }
+    if (strcmp(c, "float") == 0) { snprintf(out,outsz,"f32"); return; }
+    if (strcmp(c, "double") == 0) { snprintf(out,outsz,"f64"); return; }
+    if (strcmp(c, "size_t") == 0) { snprintf(out,outsz,"usize"); return; }
+    if (strcmp(c, "ssize_t") == 0) { snprintf(out,outsz,"isize"); return; }
+    snprintf(out,outsz,"i64");
+}
+
+static int cmd_bind(const char *header, const char *out_path) {
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd), "clang -Xclang -ast-dump=json -fsyntax-only \"%s\" 2>/dev/null", header);
+    FILE *p = popen(cmd, "r");
+    if (!p) { fprintf(stderr, "relicc: error: failed to run clang for bind\n"); return 1; }
+    /* read all */
+    char *buf=NULL; size_t cap=0, len=0; int ch;
+    while ((ch=fgetc(p))!=EOF) { if (len+2>cap){ cap=cap?cap*2:4096; buf=(char*)realloc(buf,cap); if(!buf){pclose(p); return 1;} } buf[len++]=(char)ch; }
+    if (buf) buf[len]=0;
+    int prc = pclose(p);
+    FILE *out = stdout;
+    if (out_path) { out = fopen(out_path, "w"); if(!out){ fprintf(stderr,"relicc: error: cannot open %s\n", out_path); free(buf); return 1; } }
+    fprintf(out, "// Auto-bound from %s\n", header);
+    fprintf(out, "// NOTE: best-effort bindings. Review before production use.\n\n");
+    if (!buf) { if(out_path) fclose(out); return prc==0?0:1; }
+
+    /* track emitted names to avoid duplicates */
+    char emitted[1024][256];
+    size_t emitted_count = 0;
+
+    const char *cur = buf;
+    while ((cur = strstr(cur, "\"kind\": \"FunctionDecl\"")) != NULL) {
+        const char *next = strstr(cur + 22, "\"kind\": \"FunctionDecl\"");
+        const char *end = next ? next : buf + len;
+        char name[256]={0}; char qual[1024]={0};
+        const char *n = strstr(cur, "\"name\": \"");
+        if (n && n < end) { n += 9; const char *e=strchr(n,'"'); if(e && e<end){ size_t l=(size_t)(e-n); if(l<sizeof(name)){ memcpy(name,n,l); name[l]=0; } } }
+        const char *q = strstr(cur, "\"qualType\": \"");
+        if (q && q < end) { q += 13; const char *e=strchr(q,'"'); if(e && e<end){ size_t l=(size_t)(e-q); if(l<sizeof(qual)){ memcpy(qual,q,l); qual[l]=0; } } }
+
+        if (name[0] && qual[0] && strchr(qual,'(')) {
+            /* skip compiler builtins */
+            bool skip_builtin = (strncmp(name, "__builtin", 9) == 0);
+            /* dedupe */
+            bool dup = false;
+            for (size_t i=0;i<emitted_count && !dup;i++) { if (strcmp(emitted[i], name)==0) dup=true; }
+            if (!dup && !skip_builtin) {
+                char retbuf[256]={0}; char argsbuf[1024]={0};
+                bool skip=false;
+                char *paren = strchr(qual, '(');
+                size_t rl = (size_t)(paren - qual);
+                while (rl>0 && qual[rl-1]==' ') rl--;
+                char retc[256]={0}; if (rl>=sizeof(retc)) rl=sizeof(retc)-1; memcpy(retc, qual, rl); retc[rl]=0;
+                map_c_type(retc, retbuf, sizeof(retbuf));
+                char *ae = strrchr(paren, ')');
+                if (ae && ae > paren+1) {
+                    char inner[1024]={0}; size_t il=(size_t)(ae-paren-1); if(il>=sizeof(inner)) il=sizeof(inner)-1; memcpy(inner, paren+1, il); inner[il]=0;
+                    if (strstr(inner, "...")) {
+                        skip = true; /* variadic not representable in Relic extern syntax yet */
+                    } else if (!(strcmp(inner, "void")==0 || inner[0]==0)) {
+                        char tmp[1024]; strncpy(tmp, inner, sizeof(tmp)-1); tmp[sizeof(tmp)-1]=0;
+                        char *saveptr=NULL; char *tok = strtok_r(tmp, ",", &saveptr);
+                        int idx=0;
+                        while (tok) {
+                            while(*tok==' ') tok++;
+                            char tcopy[256]; strncpy(tcopy,tok,sizeof(tcopy)-1); tcopy[sizeof(tcopy)-1]=0;
+                            size_t tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
+                            char *lastsp = strrchr(tcopy,' ');
+                            if (lastsp && lastsp[1] && lastsp[1]!='*') {
+                                char before[256]={0}; size_t bl=(size_t)(lastsp-tcopy); memcpy(before,tcopy,bl); before[bl]=0;
+                                if (strchr(before,' ') || strcmp(before,"int")==0||strcmp(before,"char")==0||strcmp(before,"void")==0||strcmp(before,"long")==0||strcmp(before,"short")==0||strcmp(before,"unsigned")==0||strcmp(before,"signed")==0||strcmp(before,"double")==0||strcmp(before,"float")==0||strchr(before,'*')||strcmp(before,"const")==0)
+                                    tcopy[bl]=0;
+                            }
+                            tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
+                            char mapped[64]; map_c_type(tcopy, mapped, sizeof(mapped));
+                            char piece[128]; snprintf(piece,sizeof(piece), "%s%s a%d", argsbuf[0]?", ":"", mapped, idx);
+                            strncat(argsbuf, piece, sizeof(argsbuf)-strlen(argsbuf)-1);
+                            idx++; tok=strtok_r(NULL,",", &saveptr);
+                        }
+                    }
+                }
+                if (!skip && retbuf[0]) {
+                    fprintf(out, "extern \"C\" %s %s(%s);\n", retbuf, name, argsbuf);
+                } else if (skip) {
+                    fprintf(out, "// skipped variadic: %s %s\n", name, qual);
+                } else {
+                    fprintf(out, "// skipped unsupported signature: %s %s\n", name, qual);
+                }
+                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+            }
+        }
+        cur = cur + 22;
     }
-    unlink(bin_path);
-    free(bin_path);
-    return rc;
+    free(buf);
+    if (out_path) fclose(out);
+    if (prc != 0) fprintf(stderr, "relicc: warning: clang bind exited with code %d (bindings may be incomplete)\n", prc);
+    return 0;
+}
+
+static const char *get_flag(int argc, char **argv, const char *name) {
+    for (int i=1;i<argc-1;i++) if (strcmp(argv[i], name)==0) return argv[i+1];
+    return NULL;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        usage(stderr);
-        return 1;
-    }
+    if (argc < 2) { usage(stderr); return 1; }
     const char *cmd = argv[1];
-    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
-        usage(stdout);
-        return 0;
+    if (strcmp(cmd,"help")==0||strcmp(cmd,"--help")==0||strcmp(cmd,"-h")==0) { usage(stdout); return 0; }
+    if (strcmp(cmd,"version")==0||strcmp(cmd,"--version")==0) { printf("%s %s\n", RELIC_NAME, RELIC_VERSION); return 0; }
+    if (strcmp(cmd,"check")==0) { if(argc!=3){fprintf(stderr,"relicc: error: check requires <file.rl>\n"); return 1;} return cmd_check(argv[2]); }
+    if (strcmp(cmd,"emit-ir")==0) { if(argc!=3){fprintf(stderr,"relicc: error: emit-ir requires <file.rl>\n"); return 1;} return cmd_emit_ir(argv[2]); }
+    if (strcmp(cmd,"emit-asm")==0) {
+        if (argc==3) return cmd_emit_asm(argv[2], NULL);
+        if (argc==5 && strcmp(argv[3],"-o")==0) return cmd_emit_asm(argv[2], argv[4]);
+        fprintf(stderr,"relicc: error: usage: relicc emit-asm <file.rl> [-o out.s]\n"); return 1;
     }
-    if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
-        printf("%s %s\n", RELIC_NAME, RELIC_VERSION);
-        return 0;
+    if (strcmp(cmd,"emit-c")==0) {
+        if (argc==3) return cmd_emit_c(argv[2], NULL);
+        if (argc==5 && strcmp(argv[3],"-o")==0) return cmd_emit_c(argv[2], argv[4]);
+        fprintf(stderr,"relicc: error: usage: relicc emit-c <file.rl> [-o out.c]\n"); return 1;
     }
-    if (strcmp(cmd, "check") == 0) {
-        if (argc != 3) { fprintf(stderr, "relicc: error: check requires <file.rl>\n"); return 1; }
-        return cmd_check(argv[2]);
+    if (strcmp(cmd,"build")==0) {
+        const char *outp = get_flag(argc, argv, "-o");
+        const char *target = get_flag(argc, argv, "--target");
+        const char *input = NULL;
+        if (argc >= 3 && argv[2][0] != '-') input = argv[2];
+        if (!input) {
+            /* cargo-like: default src/main.rl */
+            if (access("src/main.rl", R_OK)==0) input = "src/main.rl";
+        }
+        if (!input) { fprintf(stderr,"relicc: error: usage: relicc build <file.rl> -o <output> [--target native|c]\n"); return 1; }
+        if (!outp) { fprintf(stderr,"relicc: error: build requires -o <output>\n"); return 1; }
+        return cmd_build(input, outp, target);
     }
-    if (strcmp(cmd, "emit-ir") == 0) {
-        if (argc != 3) { fprintf(stderr, "relicc: error: emit-ir requires <file.rl>\n"); return 1; }
-        return cmd_emit_ir(argv[2]);
+    if (strcmp(cmd,"run")==0) {
+        const char *target = get_flag(argc, argv, "--target");
+        const char *input = (argc >= 3 && argv[2][0] != '-') ? argv[2] : NULL;
+        if (!input && access("src/main.rl", R_OK)==0) input = "src/main.rl";
+        if (!input) { fprintf(stderr,"relicc: error: run requires <file.rl> (or src/main.rl)\n"); return 1; }
+        return cmd_run(input, target);
     }
-    if (strcmp(cmd, "emit-asm") == 0) {
-        if (argc == 3) return cmd_emit_asm(argv[2], NULL);
-        if (argc == 5 && strcmp(argv[3], "-o") == 0) return cmd_emit_asm(argv[2], argv[4]);
-        fprintf(stderr, "relicc: error: usage: relicc emit-asm <file.rl> [-o out.s]\n");
-        return 1;
-    }
-    if (strcmp(cmd, "build") == 0) {
-        if (argc == 5 && strcmp(argv[3], "-o") == 0) return cmd_build(argv[2], argv[4]);
-        fprintf(stderr, "relicc: error: usage: relicc build <file.rl> -o <output>\n");
-        return 1;
-    }
-    if (strcmp(cmd, "run") == 0) {
-        if (argc != 3) { fprintf(stderr, "relicc: error: run requires <file.rl>\n"); return 1; }
-        return cmd_run(argv[2]);
+    if (strcmp(cmd,"bind")==0) {
+        if (argc < 4) { fprintf(stderr,"relicc: error: usage: relicc bind <header.h> -o <out.rl>\n"); return 1; }
+        const char *outp = get_flag(argc, argv, "-o");
+        return cmd_bind(argv[2], outp);
     }
 
     fprintf(stderr, "relicc: error: unknown command '%s'\n", cmd);

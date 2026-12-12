@@ -47,6 +47,7 @@ typedef enum {
     TOK_COLON,
     TOK_COLONCOLON,
     TOK_ARROW,
+    TOK_FATARROW,
     TOK_DOT,
     TOK_AMP,
     TOK_PLUS,

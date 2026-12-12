@@ -4,6 +4,7 @@ LDFLAGS :=
 
 SRCS := $(wildcard src/*.c)
 OBJS := $(SRCS:.c=.o)
+HDRS := $(wildcard src/*.h)
 TARGET := relicc
 
 .PHONY: all clean test
@@ -13,7 +14,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/%.o: src/%.c
+src/%.o: src/%.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

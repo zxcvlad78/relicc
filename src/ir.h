@@ -33,6 +33,9 @@ typedef enum {
     IR_OP_RET,
     IR_OP_STORE_LOCAL,
     IR_OP_LOAD_LOCAL,
+    IR_OP_ADDR_LOCAL,   // dst = &local[a]
+    IR_OP_LOAD_PTR,     // dst = *addr(a)
+    IR_OP_STORE_PTR,    // *addr(a) = value(b)
 } IROp;
 
 typedef struct {

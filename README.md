@@ -1,109 +1,131 @@
 # Relic
 
-**Relic** — маленький системный язык в стиле “C with templates” с современным touch (tail-expression) и нативным компилятором.
+**Relic** — системный C-like язык с zero-overhead фокусом и компилятором `relicc` (написан на C).
 
-Это prod-ready skeleton: полный пайплайн `source -> lexer -> parser -> AST -> sema -> IR -> x86_64 asm -> native binary`.
-
-## Особенности (MVP)
-
-- Компилятор `relicc` написан на C
-- Цель: Linux x86_64 (System V ABI)
-- Собственный codegen в AT&T asm (`.s`) + линковка через `cc`
+Цели проекта:
 - C-like синтаксис
-- Const по умолчанию, мутабельность через `mut`
-- Generic-функции (monomorphization, zero-cost на уровне рантайма)
-- Tail-expression (последнее выражение в блоке без `;` возвращает значение)
-- Понятные диагностики `file:line:col: error: ...`
+- ручная память / C-like модель
+- zero overhead (no GC, no VM, no hidden runtime)
+- быстрая компиляция (native-first)
+- удобный C FFI
+- максимальная совместимость (native + C-backend)
 
-## Требования
+## Что уже реализовано
 
-- Linux x86_64
-- `cc` (gcc/clang)
-- `make`
+### Компилятор / toolchain
+- `relicc check|emit-ir|emit-asm|emit-c|build|run|bind`
+- Native backend: **x86_64 SysV (Linux)** (AT&T asm)
+- Portable backend: **C codegen** (`--target c`) для максимальной совместимости
+- Многофайловая сборка через `import`
+
+### Язык (текущий рабочий срез)
+- C-like функции, блоки, `if/while`, `return`, tail-expression
+- `mut` (const по умолчанию) + проверки мутабельности
+- Типы: `i8/i16/i32/i64/u8/u16/u32/u64/isize/usize/bool/char/void` (базовая поддержка)
+- Указатели в синтаксисе/AST: `*T`, `*mut T`, `&x`, `*p`
+- `struct` (декларации, литералы, доступ к полям)
+- `enum` + `match` (синтаксис/AST; частичный lowering, активно развивается)
+- Generics для функций (мономорфизация) + явные type args (`id<i32>(x)`)
+- `extern "C"` функции (FFI)
+- `import foo.bar;` / `import "path.rl";` (hybrid module system)
 
 ## Сборка
 
 ```bash
 make
+make test
 ```
 
-## CLI
+## Быстрый старт
 
 ```bash
-./relicc help
-./relicc check examples/hello.rl
-./relicc emit-ir examples/generic_id.rl
-./relicc emit-asm examples/fib.rl -o build/fib.s
-./relicc build examples/fib.rl -o build/fib
-./relicc run examples/fib.rl
+./relicc run examples/fib.rl                 # native
+./relicc build examples/ffi_puts.rl -o /tmp/ffi --target c
+/tmp/ffi
+./relicc build examples/modules/main.rl -o /tmp/mod --target c
 ```
 
-## Пример синтаксиса
+## Примеры
 
+### Базовый
 ```rl
 i32 add(i32 a, i32 b) {
     a + b
 }
 
-T id<T>(T x) {
-    x
-}
-
 i32 main() {
-    mut i32 x = id<i32>(41);
-    i32 y = 1;      // const по умолчанию
-
-    if (x > 0) {
-        x = add(x, y);
-    } else {
-        x = 0;
-    }
-
-    while (x < 43) {
-        x = x + 1;
-    }
-
-    x               // tail-expression
+    mut i32 x = 40;
+    x = add(x, 2);
+    x
 }
 ```
 
-## Правила языка (MVP)
+### FFI (C backend)
+```rl
+extern "C" i32 puts(*char s);
 
-- Функции: `RetType name(Type a, Type b) { ... }`
-- Generic-функции: `RetType name<T>(T x) { ... }`
-- Вызов generic: `name<i32>(x)` (явные type args)
-- Переменные: `i32 x = 1;` (const), `mut i32 x = 1;` (mutable)
-- Присваивание разрешено только для `mut`
-- Управление потоком: `if (cond) { ... } else { ... }`, `while (cond) { ... }`
-- `return expr;` поддерживается; также работает tail-expression
-- Типы: `i32`, `i64`, `bool`, `void`
+i32 main() {
+    puts("Hello from Relic FFI");
+    0
+}
+```
 
-## Архитектура
+### Struct (C backend)
+```rl
+struct Point {
+    i32 x;
+    i32 y;
+}
 
-- `src/lexer.*` — токенизация
-- `src/parser.*` / `src/ast.*` — парсинг и AST
-- `src/sema.*` / `src/types.*` — проверка типов, mutability, мономорфизация generic-функций
-- `src/ir.*` — низкоуровневый IR
-- `src/codegen_x64.*` — генерация x86_64 AT&T asm
-- `src/main.c` — CLI/driver
+i32 sum_point(Point p) {
+    p.x + p.y
+}
 
-## Ограничения MVP
+i32 main() {
+    mut Point p = Point { x: 20, y: 22 };
+    sum_point(p)
+}
+```
 
-- Только Linux x86_64
-- Только целочисленные типы + `bool` + `void`
-- Generic только для функций, только явные type args
-- До 6 аргументов функции (регистры SysV)
-- Нет строк, struct, массивов, модулей, float
-- Минимальные оптимизации (peephole/простая генерация)
+### Modules
+`examples/modules/math.rl`
+```rl
+pub i32 add(i32 a, i32 b) { a + b }
+```
+
+`examples/modules/main.rl`
+```rl
+import math;
+
+i32 main() { add(40, 2) }
+```
+
+## Модули / проект (гибридная модель)
+
+- **Name-based import:** `import net.http;` -> `net/http.rl` (относительно файла или `src/`)
+- **Path import:** `import "foo.rl";`
+- **Без манифеста (простая сборка):** `relicc build src/main.rl -o app`
+- **Cargo-like режим (план/совместимый формат):** `relic.toml` + `relicc build/run/test` (минимальный workflow)
+
+## FFI
+
+- `extern "C"` декларации поддерживаются
+- Для биндингов есть команда:
+  ```bash
+  ./relicc bind /usr/include/stdio.h -o build/stdio_bind.rl
+  ```
+  (best-effort генератор на базе `clang -ast-dump=json`; требует доработки под полный маппинг типов)
+
+## Ограничения текущей версии
+
+- Native x86_64 backend пока полностью покрывает базовое подмножество (арифметика/ветвления/функции/generics)
+- Struct/enum/match/pointer-heavy код сейчас наиболее стабильно собирать через `--target c`
+- `enum/match` lowering пока частичный (парсинг/AST есть)
+- Нет полноценного пакетного менеджера/registry
 
 ## Тесты
 
 ```bash
 make test
-```
-
-или
-
-```bash
-bash tests/smoke.sh
+bash tests/smoke_full.sh
 ```

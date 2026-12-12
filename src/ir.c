@@ -6,7 +6,10 @@
 typedef struct Local {
     const char *name;
     size_t name_len;
-    int slot;
+    int slot; /* base slot */
+    const char *type_name;
+    size_t type_name_len;
+    bool is_struct;
     struct Local *next;
 } Local;
 
@@ -59,21 +62,46 @@ static bool name_eq(const char *a, size_t al, const char *b, size_t bl) {
     return al == bl && memcmp(a, b, al) == 0;
 }
 
-static void add_local(IRCtx *c, const char *name, size_t len, int slot) {
+static StructDecl *find_struct(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd=prog->structs.items[i];
+        if (name_eq(sd->name, sd->name_len, name, len)) return sd;
+    }
+    return NULL;
+}
+
+static EnumDecl *find_enum(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->enums.count;i++) {
+        EnumDecl *ed=prog->enums.items[i];
+        if (name_eq(ed->name, ed->name_len, name, len)) return ed;
+    }
+    return NULL;
+}
+
+static bool enum_has_payload(EnumDecl *ed) {
+    if (!ed) return false;
+    for(size_t i=0;i<ed->variants.count;i++) if (ed->variants.items[i].has_payload) return true;
+    return false;
+}
+
+static void add_local(IRCtx *c, const char *name, size_t len, int slot, const char *type_name, size_t type_name_len, bool is_struct) {
     Local *l = (Local *)arena_alloc(c->arena, sizeof(Local), sizeof(void *));
-    l->name = name; l->name_len = len; l->slot = slot; l->next = c->scope->locals;
+    l->name = name; l->name_len = len; l->slot = slot;
+    l->type_name = type_name; l->type_name_len = type_name_len; l->is_struct = is_struct;
+    l->next = c->scope->locals;
     c->scope->locals = l;
 }
 
-static int find_local(IRCtx *c, const char *name, size_t len) {
+static Local *find_local(IRCtx *c, const char *name, size_t len) {
     for (LocalScope *s = c->scope; s; s = s->parent) {
         for (Local *l = s->locals; l; l = l->next) {
-            if (name_eq(l->name, l->name_len, name, len)) return l->slot;
+            if (name_eq(l->name, l->name_len, name, len)) return l;
         }
     }
-    return -1;
+    return NULL;
 }
 
+static void gen_stmt(IRCtx *c, Stmt *s);
 static int gen_expr(IRCtx *c, Expr *e);
 
 static int gen_call(IRCtx *c, Expr *e) {
@@ -82,7 +110,30 @@ static int gen_call(IRCtx *c, Expr *e) {
     int *args = NULL;
     if (n > 0) {
         args = (int *)arena_alloc(c->arena, n * sizeof(int), sizeof(void *));
-        for (size_t i = 0; i < n; i++) args[i] = gen_expr(c, e->as.call.args.items[i]);
+        for (size_t i = 0; i < n; i++) {
+            Expr *a = e->as.call.args.items[i];
+            if (a->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, a->as.ident.name, a->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd2 = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    int base_slot = loc->slot;
+                    if (sd2 && sd2->fields.count>0) base_slot = loc->slot + (int)(sd2->fields.count - 1);
+                    int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_ADDR_LOCAL; ins.dst=t; ins.a=base_slot; emit(c,ins);
+                    args[i]=t; continue;
+                }
+                if (loc && loc->type_name) {
+                    EnumDecl *ed2 = find_enum(c->prog, loc->type_name, loc->type_name_len);
+                    if (ed2 && enum_has_payload(ed2)) {
+                        int payload_slots=1;
+                        for(size_t vi=0;vi<ed2->variants.count;vi++){ EnumVariant *vv=&ed2->variants.items[vi]; if(vv->has_payload && vv->payload.count>0){ TypeRef tr=vv->payload.items[0]; StructDecl *psd=(!tr.is_ptr&&tr.name)?find_struct(c->prog,tr.name,tr.name_len):NULL; if(psd && (int)psd->fields.count>payload_slots) payload_slots=(int)psd->fields.count; } }
+                        int base_slot = loc->slot + payload_slots;
+                        int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_ADDR_LOCAL; ins.dst=t; ins.a=base_slot; emit(c,ins);
+                        args[i]=t; continue;
+                    }
+                }
+            }
+            args[i] = gen_expr(c, a);
+        }
     }
     int dst = new_temp(c);
     IRInst ins; memset(&ins, 0, sizeof(ins));
@@ -108,10 +159,10 @@ static int gen_expr(IRCtx *c, Expr *e) {
             emit(c, ins); return t;
         }
         case EXPR_IDENT: {
-            int slot = find_local(c, e->as.ident.name, e->as.ident.len);
+            Local *loc = find_local(c, e->as.ident.name, e->as.ident.len);
             int t = new_temp(c);
             IRInst ins; memset(&ins,0,sizeof(ins));
-            if (slot >= 0) { ins.op = IR_OP_LOAD_LOCAL; ins.dst = t; ins.a = slot; }
+            if (loc) { ins.op = IR_OP_LOAD_LOCAL; ins.dst = t; ins.a = loc->slot; }
             else { ins.op = IR_OP_IMM; ins.dst = t; ins.imm = 0; }
             emit(c, ins); return t;
         }
@@ -181,9 +232,32 @@ static int gen_expr(IRCtx *c, Expr *e) {
         }
         case EXPR_ASSIGN: {
             int val = gen_expr(c, e->as.assign.value);
-            int slot = find_local(c, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
-            if (slot >= 0) {
-                IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=val; emit(c,ins);
+            if (e->as.assign.left->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
+                if (loc) {
+                    IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=loc->slot; ins.b=val; emit(c,ins);
+                }
+                return val;
+            }
+            if (e->as.assign.left->kind == EXPR_DEREF) {
+                int addr = gen_expr(c, e->as.assign.left->as.deref);
+                IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_PTR; ins.a=addr; ins.b=val; emit(c,ins);
+                return val;
+            }
+            if (e->as.assign.left->kind == EXPR_FIELD && e->as.assign.left->as.field.base->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, e->as.assign.left->as.field.base->as.ident.name, e->as.assign.left->as.field.base->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd) {
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, e->as.assign.left->as.field.name, e->as.assign.left->as.field.name_len)) {
+                                int slot = loc->slot + (int)(sd->fields.count - 1 - i);
+                                IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=val; emit(c,ins);
+                                return val;
+                            }
+                        }
+                    }
+                }
             }
             return val;
         }
@@ -195,12 +269,55 @@ static int gen_expr(IRCtx *c, Expr *e) {
         case EXPR_STRING: {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; emit(c,ins); return t; /* stub */
         }
-        case EXPR_ADDR:
-            return gen_expr(c, e->as.addr); /* stub */
-        case EXPR_DEREF:
-            return gen_expr(c, e->as.deref); /* stub */
-        case EXPR_FIELD:
-            return gen_expr(c, e->as.field.base); /* stub */
+        case EXPR_ADDR: {
+            if (e->as.addr->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, e->as.addr->as.ident.name, e->as.addr->as.ident.len);
+                int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins));
+                if (loc) {
+                    int slot = loc->slot;
+                    if (loc->is_struct) {
+                        StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                        if (sd && sd->fields.count>0) slot = loc->slot + (int)(sd->fields.count - 1);
+                    }
+                    ins.op=IR_OP_ADDR_LOCAL; ins.dst=t; ins.a=slot;
+                } else { ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; }
+                emit(c,ins); return t;
+            }
+            /* fallback */
+            return gen_expr(c, e->as.addr);
+        }
+        case EXPR_DEREF: {
+            int addr = gen_expr(c, e->as.deref);
+            int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_LOAD_PTR; ins.dst=t; ins.a=addr; emit(c,ins); return t;
+        }
+        case EXPR_FIELD: {
+            /* enum variant: Color.Red */
+            if (e->as.field.base->kind == EXPR_IDENT) {
+                const char *bn=e->as.field.base->as.ident.name; size_t bl=e->as.field.base->as.ident.len;
+                EnumDecl *ed = find_enum(c->prog, bn, bl);
+                if (ed) {
+                    for (size_t i=0;i<ed->variants.count;i++) {
+                        if (name_eq(ed->variants.items[i].name, ed->variants.items[i].name_len, e->as.field.name, e->as.field.name_len)) {
+                            int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=(long long)i; emit(c,ins); return t;
+                        }
+                    }
+                }
+                Local *loc = find_local(c, e->as.field.base->as.ident.name, e->as.field.base->as.ident.len);
+                if (loc && loc->is_struct) {
+                    StructDecl *sd = find_struct(c->prog, loc->type_name, loc->type_name_len);
+                    if (sd) {
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            if (name_eq(sd->fields.items[i].name, sd->fields.items[i].name_len, e->as.field.name, e->as.field.name_len)) {
+                                int slot = loc->slot + (int)(sd->fields.count - 1 - i);
+                                int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_LOAD_LOCAL; ins.dst=t; ins.a=slot; emit(c,ins); return t;
+                            }
+                        }
+                    }
+                }
+            }
+            /* fallback */
+            return gen_expr(c, e->as.field.base);
+        }
         case EXPR_INDEX: {
             gen_expr(c, e->as.index.index);
             return gen_expr(c, e->as.index.base);
@@ -216,10 +333,96 @@ static int gen_expr(IRCtx *c, Expr *e) {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=8; emit(c,ins); return t;
         }
         case EXPR_MATCH: {
-            /* minimal: evaluate expr and return 0 */
-            gen_expr(c, e->as.match.expr);
-            for(size_t i=0;i<e->as.match.arms.count;i++) gen_expr(c, e->as.match.arms.items[i].value);
-            int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; emit(c,ins); return t;
+            /* support matching on enum local with payload (2 slots) */
+            int mv = -1;
+            Local *enum_local = NULL;
+            EnumDecl *enum_local_ed = NULL;
+            if (e->as.match.expr->kind == EXPR_IDENT) {
+                enum_local = find_local(c, e->as.match.expr->as.ident.name, e->as.match.expr->as.ident.len);
+                if (enum_local && enum_local->type_name) enum_local_ed = find_enum(c->prog, enum_local->type_name, enum_local->type_name_len);
+                if (enum_local && enum_local_ed && enum_has_payload(enum_local_ed)) {
+                    int payload_slots=1;
+                    for(size_t vi=0;vi<enum_local_ed->variants.count;vi++){ EnumVariant *vv=&enum_local_ed->variants.items[vi]; if(vv->has_payload && vv->payload.count>0){ TypeRef tr=vv->payload.items[0]; StructDecl *psd=(!tr.is_ptr&&tr.name)?find_struct(c->prog,tr.name,tr.name_len):NULL; if(psd && (int)psd->fields.count>payload_slots) payload_slots=(int)psd->fields.count; } }
+                    mv = new_temp(c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_LOCAL; ld.dst=mv; ld.a=enum_local->slot+payload_slots; emit(c,ld);
+                } else {
+                    enum_local = NULL; enum_local_ed = NULL;
+                }
+            }
+            if (mv < 0) mv = gen_expr(c, e->as.match.expr);
+            int res = new_temp(c);
+            IRInst init; memset(&init,0,sizeof(init)); init.op=IR_OP_IMM; init.dst=res; init.imm=0; emit(c,init);
+            char *endL = new_label(c, "match_end");
+            for(size_t i=0;i<e->as.match.arms.count;i++) {
+                MatchArm *a=&e->as.match.arms.items[i];
+                char *nextL = new_label(c, "match_next");
+                bool is_default = (a->pat.kind==PAT_WILDCARD) || (a->pat.kind==PAT_IDENT && !(a->pat.name_len==1 && a->pat.name[0]=='_'));
+                if (!is_default) {
+                    int cond = new_temp(c);
+                    if (a->pat.kind==PAT_INT || (a->pat.kind==PAT_BOOL)) {
+                        int pv=new_temp(c); IRInst pi; memset(&pi,0,sizeof(pi)); pi.op=IR_OP_IMM; pi.dst=pv; pi.imm = (a->pat.kind==PAT_INT)?a->pat.int_value:(a->pat.bool_value?1:0); emit(c,pi);
+                        IRInst eq; memset(&eq,0,sizeof(eq)); eq.op=IR_OP_EQ; eq.dst=cond; eq.a=mv; eq.b=pv; emit(c,eq);
+                    } else if (a->pat.kind==PAT_ENUM_VARIANT) {
+                        long long idx=0;
+                        EnumDecl *ed=find_enum(c->prog, a->pat.name, a->pat.name_len);
+                        if (ed) {
+                            for(size_t k=0;k<ed->variants.count;k++) if(name_eq(ed->variants.items[k].name,ed->variants.items[k].name_len,a->pat.variant,a->pat.variant_len)) { idx=(long long)k; break; }
+                        }
+                        int pv=new_temp(c); IRInst pi; memset(&pi,0,sizeof(pi)); pi.op=IR_OP_IMM; pi.dst=pv; pi.imm=idx; emit(c,pi);
+                        IRInst eq; memset(&eq,0,sizeof(eq)); eq.op=IR_OP_EQ; eq.dst=cond; eq.a=mv; eq.b=pv; emit(c,eq);
+                    } else {
+                        IRInst pi; memset(&pi,0,sizeof(pi)); pi.op=IR_OP_IMM; pi.dst=cond; pi.imm=1; emit(c,pi);
+                    }
+                    IRInst brz; memset(&brz,0,sizeof(brz)); brz.op=IR_OP_BRZ; brz.a=cond; brz.label=nextL; emit(c,brz);
+                }
+                /* bind payload if needed */
+                if (a->pat.kind==PAT_ENUM_VARIANT && a->pat.has_binding && enum_local && enum_local_ed && enum_has_payload(enum_local_ed)) {
+                    push_scope(c);
+                    /* find variant payload type */
+                    EnumVariant *mvar=NULL; for(size_t vi2=0;vi2<enum_local_ed->variants.count;vi2++) if(name_eq(enum_local_ed->variants.items[vi2].name,enum_local_ed->variants.items[vi2].name_len,a->pat.variant,a->pat.variant_len)) { mvar=&enum_local_ed->variants.items[vi2]; break; }
+                    StructDecl *psd=NULL; int payload_slots=1;
+                    if (mvar && mvar->has_payload && mvar->payload.count>0) {
+                        TypeRef tr=mvar->payload.items[0]; psd = (!tr.is_ptr && tr.name)?find_struct(c->prog,tr.name,tr.name_len):NULL;
+                        /* compute max payload slots */
+                        for(size_t vi3=0;vi3<enum_local_ed->variants.count;vi3++){ EnumVariant *vv=&enum_local_ed->variants.items[vi3]; if(vv->has_payload && vv->payload.count>0){ TypeRef tr2=vv->payload.items[0]; StructDecl *psd2=(!tr2.is_ptr&&tr2.name)?find_struct(c->prog,tr2.name,tr2.name_len):NULL; int n=psd2?(int)psd2->fields.count:1; if(n>payload_slots) payload_slots=n; } }
+                    }
+                    if (psd) {
+                        /* bind as struct local pointing into enum payload slots */
+                        int base2 = c->fn->local_count;
+                        for(size_t fi=0;fi<psd->fields.count;fi++) new_local(c);
+                        add_local(c, a->pat.binding, a->pat.binding_len, base2, psd->name, psd->name_len, true);
+                        for(size_t fi=0; fi<psd->fields.count; fi++) {
+                            int src_slot = enum_local->slot + (payload_slots - 1 - (int)fi);
+                            int dst_slot = base2 + (int)(psd->fields.count - 1 - fi);
+                            int pv = new_temp(c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_LOCAL; ld.dst=pv; ld.a=src_slot; emit(c,ld);
+                            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=dst_slot; st.b=pv; emit(c,st);
+                        }
+                    } else {
+                        int slot = new_local(c);
+                        add_local(c, a->pat.binding, a->pat.binding_len, slot, "i64", 3, false);
+                        int src_slot = enum_local->slot + (payload_slots - 1);
+                        int pv = new_temp(c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_LOCAL; ld.dst=pv; ld.a=src_slot; emit(c,ld);
+                        IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=pv; emit(c,st);
+                    }
+                    int av = gen_expr(c, a->value);
+                    IRInst mvres; memset(&mvres,0,sizeof(mvres)); mvres.op=IR_OP_MOV; mvres.dst=res; mvres.a=av; emit(c,mvres);
+                    pop_scope(c);
+                } else if (a->pat.kind==PAT_IDENT && a->pat.name && !(a->pat.name_len==1 && a->pat.name[0]=='_')) {
+                    push_scope(c);
+                    int slot = new_local(c);
+                    add_local(c, a->pat.name, a->pat.name_len, slot, "i64", 3, false);
+                    IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=mv; emit(c,st);
+                    int av = gen_expr(c, a->value);
+                    IRInst mvres; memset(&mvres,0,sizeof(mvres)); mvres.op=IR_OP_MOV; mvres.dst=res; mvres.a=av; emit(c,mvres);
+                    pop_scope(c);
+                } else {
+                    int av = gen_expr(c, a->value);
+                    IRInst mvres; memset(&mvres,0,sizeof(mvres)); mvres.op=IR_OP_MOV; mvres.dst=res; mvres.a=av; emit(c,mvres);
+                }
+                IRInst jmp; memset(&jmp,0,sizeof(jmp)); jmp.op=IR_OP_JMP; jmp.label=endL; emit(c,jmp);
+                IRInst labn; memset(&labn,0,sizeof(labn)); labn.op=IR_OP_LABEL; labn.label=nextL; emit(c,labn);
+            }
+            IRInst labe; memset(&labe,0,sizeof(labe)); labe.op=IR_OP_LABEL; labe.label=endL; emit(c,labe);
+            return res;
         }
         case EXPR_BLOCK: {
             /* evaluate block statements and tail */
@@ -227,7 +430,7 @@ static int gen_expr(IRCtx *c, Expr *e) {
             if (e->as.block.tail) return gen_expr(c, e->as.block.tail);
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; emit(c,ins); return t;
         }
-        case EXPR_IF:
+        default:
             break;
     }
     int t = new_temp(c);
@@ -258,8 +461,99 @@ static void gen_block(IRCtx *c, Block *b, bool is_func_body, Type ret_type) {
 static void gen_stmt(IRCtx *c, Stmt *s) {
     switch (s->kind) {
         case STMT_LET: {
+            /* struct local? */
+            if (s->as.let.has_type && !s->as.let.type.is_ptr && s->as.let.type.name) {
+                EnumDecl *ed = find_enum(c->prog, s->as.let.type.name, s->as.let.type.name_len);
+                if (ed && enum_has_payload(ed)) {
+                    /* compute max payload slots (scalar=1, struct=field count) */
+                    int payload_slots = 1;
+                    for (size_t vi=0; vi<ed->variants.count; vi++) {
+                        EnumVariant *vv=&ed->variants.items[vi];
+                        if (vv->has_payload && vv->payload.count>0) {
+                            TypeRef tr = vv->payload.items[0];
+                            StructDecl *psd = (!tr.is_ptr && tr.name) ? find_struct(c->prog,tr.name,tr.name_len) : NULL;
+                            if (psd && (int)psd->fields.count > payload_slots) payload_slots = (int)psd->fields.count;
+                        }
+                    }
+                    int base = c->fn->local_count;
+                    for (int si=0; si<payload_slots+1; si++) new_local(c); /* tag + payload slots */
+                    add_local(c, s->as.let.name, s->as.let.name_len, base, s->as.let.type.name, s->as.let.type.name_len, false);
+                    if (s->as.let.init) {
+                        if (s->as.let.init->kind == EXPR_CALL && s->as.let.init->as.call.callee->kind == EXPR_FIELD && s->as.let.init->as.call.callee->as.field.base->kind == EXPR_IDENT) {
+                            const char *vn=s->as.let.init->as.call.callee->as.field.name; size_t vnl=s->as.let.init->as.call.callee->as.field.name_len;
+                            long long tag=0; EnumVariant *variant=NULL;
+                            for(size_t i=0;i<ed->variants.count;i++) if(name_eq(ed->variants.items[i].name,ed->variants.items[i].name_len,vn,vnl)){ tag=(long long)i; variant=&ed->variants.items[i]; break; }
+                            int tv=new_temp(c); IRInst ti; memset(&ti,0,sizeof(ti)); ti.op=IR_OP_IMM; ti.dst=tv; ti.imm=tag; emit(c,ti);
+                            IRInst stt; memset(&stt,0,sizeof(stt)); stt.op=IR_OP_STORE_LOCAL; stt.a=base+payload_slots; stt.b=tv; emit(c,stt); /* tag at top slot */
+                            /* payload */
+                            if (variant && variant->has_payload && variant->payload.count>0 && s->as.let.init->as.call.args.count>0) {
+                                TypeRef tr = variant->payload.items[0];
+                                StructDecl *psd = (!tr.is_ptr && tr.name) ? find_struct(c->prog,tr.name,tr.name_len) : NULL;
+                                Expr *arg0 = s->as.let.init->as.call.args.items[0];
+                                if (psd && arg0->kind == EXPR_IDENT) {
+                                    Local *src = find_local(c, arg0->as.ident.name, arg0->as.ident.len);
+                                    if (src && src->is_struct) {
+                                        StructDecl *ssd = find_struct(c->prog, src->type_name, src->type_name_len);
+                                        if (ssd) {
+                                            for (size_t fi=0; fi<ssd->fields.count && fi<psd->fields.count; fi++) {
+                                                int src_slot = src->slot + (int)(ssd->fields.count - 1 - fi);
+                                                int dst_slot = base + (int)(payload_slots - 1 - (int)fi);
+                                                int vtmp=new_temp(c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_LOCAL; ld.dst=vtmp; ld.a=src_slot; emit(c,ld);
+                                                IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=dst_slot; st.b=vtmp; emit(c,st);
+                                            }
+                                        }
+                                    } else {
+                                        int pv = gen_expr(c, arg0);
+                                        IRInst stp; memset(&stp,0,sizeof(stp)); stp.op=IR_OP_STORE_LOCAL; stp.a=base+payload_slots-1; stp.b=pv; emit(c,stp);
+                                    }
+                                } else {
+                                    int pv = gen_expr(c, arg0);
+                                    IRInst stp; memset(&stp,0,sizeof(stp)); stp.op=IR_OP_STORE_LOCAL; stp.a=base+payload_slots-1; stp.b=pv; emit(c,stp);
+                                }
+                            }
+                        } else if (s->as.let.init->kind == EXPR_FIELD && s->as.let.init->as.field.base->kind == EXPR_IDENT) {
+                            const char *vn=s->as.let.init->as.field.name; size_t vnl=s->as.let.init->as.field.name_len;
+                            long long tag=0; for(size_t i=0;i<ed->variants.count;i++) if(name_eq(ed->variants.items[i].name,ed->variants.items[i].name_len,vn,vnl)){ tag=(long long)i; break; }
+                            int tv=new_temp(c); IRInst ti; memset(&ti,0,sizeof(ti)); ti.op=IR_OP_IMM; ti.dst=tv; ti.imm=tag; emit(c,ti);
+                            IRInst stt; memset(&stt,0,sizeof(stt)); stt.op=IR_OP_STORE_LOCAL; stt.a=base+payload_slots; stt.b=tv; emit(c,stt);
+                        } else {
+                            int v = gen_expr(c, s->as.let.init);
+                            IRInst stt; memset(&stt,0,sizeof(stt)); stt.op=IR_OP_STORE_LOCAL; stt.a=base+payload_slots; stt.b=v; emit(c,stt);
+                        }
+                    }
+                    break;
+                }
+                StructDecl *sd = find_struct(c->prog, s->as.let.type.name, s->as.let.type.name_len);
+                if (sd && sd->fields.count > 0) {
+                    int base = c->fn->local_count;
+                    for (size_t i=0;i<sd->fields.count;i++) new_local(c);
+                    add_local(c, s->as.let.name, s->as.let.name_len, base, s->as.let.type.name, s->as.let.type.name_len, true);
+                    /* init */
+                    if (s->as.let.init && s->as.let.init->kind == EXPR_STRUCT_LIT) {
+                        Expr *lit = s->as.let.init;
+                        for (size_t i=0;i<sd->fields.count;i++) {
+                            /* find init value for this field */
+                            int v = -1;
+                            for (size_t j=0;j<lit->as.struct_lit.fields.count;j++) {
+                                if (name_eq(lit->as.struct_lit.fields.items[j].name, lit->as.struct_lit.fields.items[j].name_len, sd->fields.items[i].name, sd->fields.items[i].name_len)) {
+                                    v = gen_expr(c, lit->as.struct_lit.fields.items[j].value);
+                                    break;
+                                }
+                            }
+                            if (v < 0) { v = new_temp(c); IRInst imm; memset(&imm,0,sizeof(imm)); imm.op=IR_OP_IMM; imm.dst=v; imm.imm=0; emit(c, imm); }
+                            int slot = base + (int)(sd->fields.count - 1 - i);
+                            IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=v; emit(c,ins);
+                        }
+                    } else if (s->as.let.init) {
+                        /* fallback: single value */
+                        int v = gen_expr(c, s->as.let.init);
+                        IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=base; ins.b=v; emit(c,ins);
+                    }
+                    break;
+                }
+            }
             int slot = new_local(c);
-            add_local(c, s->as.let.name, s->as.let.name_len, slot);
+            add_local(c, s->as.let.name, s->as.let.name_len, slot, s->as.let.has_type ? s->as.let.type.name : NULL, s->as.let.has_type ? s->as.let.type.name_len : 0, false);
             if (s->as.let.init) {
                 int v = gen_expr(c, s->as.let.init);
                 IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STORE_LOCAL; ins.a=slot; ins.b=v; emit(c,ins);
@@ -320,7 +614,9 @@ static void gen_stmt(IRCtx *c, Stmt *s) {
     }
 }
 
+static bool name_is3(const char *name,size_t len,const char*s){ return len==strlen(s)&&memcmp(name,s,len)==0; }
 static Type resolve_type_simple(FuncDecl *decl, TypeRef ref, Type *type_args, size_t type_arg_count) {
+    if (ref.is_ptr) { Type *inner=(Type*)0; (void)inner; return type_i64(); }
     if (decl && decl->generic_params.count > 0) {
         for (size_t i = 0; i < decl->generic_params.count; i++) {
             if (name_eq(decl->generic_params.items[i].name, decl->generic_params.items[i].name_len, ref.name, ref.name_len)) {
@@ -328,11 +624,20 @@ static Type resolve_type_simple(FuncDecl *decl, TypeRef ref, Type *type_args, si
             }
         }
     }
-    if (ref.name_len == 4 && memcmp(ref.name, "void", 4) == 0) return type_void();
-    if (ref.name_len == 4 && memcmp(ref.name, "bool", 4) == 0) return type_bool();
-    if (ref.name_len == 3 && memcmp(ref.name, "i32", 3) == 0) return type_i32();
-    if (ref.name_len == 3 && memcmp(ref.name, "i64", 3) == 0) return type_i64();
-    return type_i32();
+    if (name_is3(ref.name,ref.name_len,"void")) return type_void();
+    if (name_is3(ref.name,ref.name_len,"bool")) return type_bool();
+    if (name_is3(ref.name,ref.name_len,"char")) return type_char();
+    if (name_is3(ref.name,ref.name_len,"i8")) return type_int_signed(8);
+    if (name_is3(ref.name,ref.name_len,"i16")) return type_int_signed(16);
+    if (name_is3(ref.name,ref.name_len,"i32")) return type_int_signed(32);
+    if (name_is3(ref.name,ref.name_len,"i64")) return type_int_signed(64);
+    if (name_is3(ref.name,ref.name_len,"u8")) return type_int_unsigned(8);
+    if (name_is3(ref.name,ref.name_len,"u16")) return type_int_unsigned(16);
+    if (name_is3(ref.name,ref.name_len,"u32")) return type_int_unsigned(32);
+    if (name_is3(ref.name,ref.name_len,"u64")) return type_int_unsigned(64);
+    if (name_is3(ref.name,ref.name_len,"isize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_ISIZE; t.name="isize"; t.name_len=5; return t; }
+    if (name_is3(ref.name,ref.name_len,"usize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_USIZE; t.name="usize"; t.name_len=5; return t; }
+    return type_struct(ref.name, ref.name_len);
 }
 
 static void gen_func(IRGen *g, FuncInstance *inst) {
@@ -359,11 +664,56 @@ static void gen_func(IRGen *g, FuncInstance *inst) {
     // params -> locals
     for (size_t i = 0; i < inst->decl->params.count; i++) {
         Param *p = &inst->decl->params.items[i];
-        int slot = new_local(&c);
-        add_local(&c, p->name, p->name_len, slot);
-        int t = new_temp(&c);
-        IRInst ip; memset(&ip,0,sizeof(ip)); ip.op=IR_OP_PARAM; ip.dst=t; ip.imm=(long long)i; emit(&c, ip);
-        IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=t; emit(&c, st);
+        EnumDecl *ped = (!p->type.is_ptr && p->type.name) ? find_enum(g->prog, p->type.name, p->type.name_len) : NULL;
+        if (ped && enum_has_payload(ped)) {
+            int payload_slots = 1;
+            for (size_t vi=0; vi<ped->variants.count; vi++) { EnumVariant *vv=&ped->variants.items[vi]; if(vv->has_payload && vv->payload.count>0){ TypeRef tr=vv->payload.items[0]; StructDecl *psd=(!tr.is_ptr&&tr.name)?find_struct(g->prog,tr.name,tr.name_len):NULL; if(psd && (int)psd->fields.count>payload_slots) payload_slots=(int)psd->fields.count; } }
+            int base = c.fn->local_count;
+            for(int si=0; si<payload_slots+1; si++) new_local(&c);
+            add_local(&c, p->name, p->name_len, base, p->type.name, p->type.name_len, false);
+            int tptr = new_temp(&c);
+            IRInst ip; memset(&ip,0,sizeof(ip)); ip.op=IR_OP_PARAM; ip.dst=tptr; ip.imm=(long long)i; emit(&c, ip);
+            /* layout in memory: [tag][payload0]...[payloadN-1] contiguous */
+            /* load tag */
+            int vtag = new_temp(&c); IRInst ld0; memset(&ld0,0,sizeof(ld0)); ld0.op=IR_OP_LOAD_PTR; ld0.dst=vtag; ld0.a=tptr; emit(&c, ld0);
+            IRInst st0; memset(&st0,0,sizeof(st0)); st0.op=IR_OP_STORE_LOCAL; st0.a=base+payload_slots; st0.b=vtag; emit(&c, st0);
+            for(int pi2=0; pi2<payload_slots; pi2++) {
+                int off=new_temp(&c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_IMM; io.dst=off; io.imm=(long long)((pi2+1)*8); emit(&c,io);
+                int addr2=new_temp(&c); IRInst ad; memset(&ad,0,sizeof(ad)); ad.op=IR_OP_ADD; ad.dst=addr2; ad.a=tptr; ad.b=off; emit(&c,ad);
+                int vpay=new_temp(&c); IRInst ld1; memset(&ld1,0,sizeof(ld1)); ld1.op=IR_OP_LOAD_PTR; ld1.dst=vpay; ld1.a=addr2; emit(&c,ld1);
+                int slot = base + (payload_slots - 1 - pi2);
+                IRInst st1; memset(&st1,0,sizeof(st1)); st1.op=IR_OP_STORE_LOCAL; st1.a=slot; st1.b=vpay; emit(&c,st1);
+            }
+        } else {
+        StructDecl *sd = (!p->type.is_ptr && p->type.name) ? find_struct(g->prog, p->type.name, p->type.name_len) : NULL;
+        if (sd && sd->fields.count > 0) {
+            /* struct param passed as pointer to contiguous fields (simplified native ABI) */
+            int base = c.fn->local_count;
+            for (size_t k=0;k<sd->fields.count;k++) new_local(&c);
+            add_local(&c, p->name, p->name_len, base, p->type.name, p->type.name_len, true);
+            int tptr = new_temp(&c);
+            IRInst ip; memset(&ip,0,sizeof(ip)); ip.op=IR_OP_PARAM; ip.dst=tptr; ip.imm=(long long)i; emit(&c, ip);
+            /* load fields from pointer (memory order field0..fieldN) */
+            for (size_t k=0;k<sd->fields.count;k++) {
+                int addr = new_temp(&c);
+                IRInst ai; memset(&ai,0,sizeof(ai)); ai.op=IR_OP_MOV; ai.dst=addr; ai.a=tptr; emit(&c, ai);
+                if (k > 0) {
+                    int off = new_temp(&c); IRInst io; memset(&io,0,sizeof(io)); io.op=IR_OP_IMM; io.dst=off; io.imm=(long long)(k*8); emit(&c, io);
+                    int addv = new_temp(&c); IRInst ad; memset(&ad,0,sizeof(ad)); ad.op=IR_OP_ADD; ad.dst=addv; ad.a=tptr; ad.b=off; emit(&c, ad);
+                    addr = addv;
+                }
+                int val = new_temp(&c); IRInst ld; memset(&ld,0,sizeof(ld)); ld.op=IR_OP_LOAD_PTR; ld.dst=val; ld.a=addr; emit(&c, ld);
+                int slot = base + (int)(sd->fields.count - 1 - k);
+                IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=val; emit(&c, st);
+            }
+        } else {
+            int slot = new_local(&c);
+            add_local(&c, p->name, p->name_len, slot, p->type.name, p->type.name_len, false);
+            int t = new_temp(&c);
+            IRInst ip; memset(&ip,0,sizeof(ip)); ip.op=IR_OP_PARAM; ip.dst=t; ip.imm=(long long)i; emit(&c, ip);
+            IRInst st; memset(&st,0,sizeof(st)); st.op=IR_OP_STORE_LOCAL; st.a=slot; st.b=t; emit(&c, st);
+        }
+        }
     }
 
     // body
@@ -418,6 +768,9 @@ static const char *op_name(IROp op) {
         case IR_OP_RET: return "ret";
         case IR_OP_STORE_LOCAL: return "store";
         case IR_OP_LOAD_LOCAL: return "load";
+        case IR_OP_ADDR_LOCAL: return "addr";
+        case IR_OP_LOAD_PTR: return "loadp";
+        case IR_OP_STORE_PTR: return "storep";
     }
     return "?";
 }
@@ -452,6 +805,9 @@ void ir_print(FILE *out, IRProgram *p) {
                     break;
                 case IR_OP_STORE_LOCAL: fprintf(out, " local[%d], t%d", ins->a, ins->b); break;
                 case IR_OP_LOAD_LOCAL: fprintf(out, " t%d, local[%d]", ins->dst, ins->a); break;
+                case IR_OP_ADDR_LOCAL: fprintf(out, " t%d, &local[%d]", ins->dst, ins->a); break;
+                case IR_OP_LOAD_PTR: fprintf(out, " t%d, [t%d]", ins->dst, ins->a); break;
+                case IR_OP_STORE_PTR: fprintf(out, " [t%d], t%d", ins->a, ins->b); break;
                 default: break;
             }
             fprintf(out, "\n");

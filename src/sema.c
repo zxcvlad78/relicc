@@ -75,8 +75,13 @@ static void scope_add(Ctx *c, const char *name, size_t len, Type type, bool is_m
     s->count++;
 }
 
+static bool name_is2(const char *name,size_t len,const char*s){ return len==strlen(s)&&memcmp(name,s,len)==0; }
 static Type resolve_type(Ctx *c, TypeRef ref) {
-    // check generic params binding
+    if (ref.is_ptr) {
+        Type *inner = (Type*)arena_alloc(c->arena, sizeof(Type), sizeof(void*));
+        *inner = resolve_type(c, *ref.inner);
+        return type_ptr(inner, ref.ptr_mut);
+    }
     if (c->cur_func && c->cur_func->generic_params.count > 0) {
         for (size_t i = 0; i < c->cur_func->generic_params.count; i++) {
             GenericParam *gp = &c->cur_func->generic_params.items[i];
@@ -86,15 +91,29 @@ static Type resolve_type(Ctx *c, TypeRef ref) {
             }
         }
     }
-    // builtins
-    if (ref.name_len == 4 && memcmp(ref.name, "void", 4) == 0) return type_void();
-    if (ref.name_len == 4 && memcmp(ref.name, "bool", 4) == 0) return type_bool();
-    if (ref.name_len == 3 && memcmp(ref.name, "i32", 3) == 0) return type_i32();
-    if (ref.name_len == 3 && memcmp(ref.name, "i64", 3) == 0) return type_i64();
-    char buf[128];
-    const char *n = type_name((Type){.kind=TY_PARAM,.name=ref.name,.name_len=ref.name_len}, buf, sizeof(buf));
-    diag_error(c->diag, ref.loc, "unknown type '%s'", n);
-    return type_i32();
+    if (name_is2(ref.name,ref.name_len,"void")) return type_void();
+    if (name_is2(ref.name,ref.name_len,"bool")) return type_bool();
+    if (name_is2(ref.name,ref.name_len,"char")) return type_char();
+    if (name_is2(ref.name,ref.name_len,"i8")) return type_int_signed(8);
+    if (name_is2(ref.name,ref.name_len,"i16")) return type_int_signed(16);
+    if (name_is2(ref.name,ref.name_len,"i32")) return type_int_signed(32);
+    if (name_is2(ref.name,ref.name_len,"i64")) return type_int_signed(64);
+    if (name_is2(ref.name,ref.name_len,"u8")) return type_int_unsigned(8);
+    if (name_is2(ref.name,ref.name_len,"u16")) return type_int_unsigned(16);
+    if (name_is2(ref.name,ref.name_len,"u32")) return type_int_unsigned(32);
+    if (name_is2(ref.name,ref.name_len,"u64")) return type_int_unsigned(64);
+    if (name_is2(ref.name,ref.name_len,"isize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_ISIZE; t.name="isize"; t.name_len=5; return t; }
+    if (name_is2(ref.name,ref.name_len,"usize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_USIZE; t.name="usize"; t.name_len=5; return t; }
+    /* struct/enum lookup */
+    for (size_t i=0;i<c->sema->prog->structs.count;i++) {
+        StructDecl *sd=c->sema->prog->structs.items[i];
+        if (name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) return type_struct(ref.name, ref.name_len);
+    }
+    for (size_t i=0;i<c->sema->prog->enums.count;i++) {
+        EnumDecl *ed=c->sema->prog->enums.items[i];
+        if (name_eq(ed->name, ed->name_len, ref.name, ref.name_len)) return type_enum(ref.name, ref.name_len);
+    }
+    return type_struct(ref.name, ref.name_len); /* unknown named */
 }
 
 static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args, size_t arg_count) {
@@ -108,11 +127,12 @@ static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args
         buf[pos++] = '$'; buf[pos++] = '$';
         const char *tn = "T";
         switch (args[i].kind) {
-            case TY_I32: tn = "i32"; break;
-            case TY_I64: tn = "i64"; break;
-            case TY_BOOL: tn = "bool"; break;
-            case TY_VOID: tn = "void"; break;
-            case TY_PARAM: tn = "param"; break;
+            case TY_I8: tn="i8"; break; case TY_I16: tn="i16"; break; case TY_I32: tn="i32"; break; case TY_I64: tn="i64"; break;
+            case TY_U8: tn="u8"; break; case TY_U16: tn="u16"; break; case TY_U32: tn="u32"; break; case TY_U64: tn="u64"; break;
+            case TY_ISIZE: tn="isize"; break; case TY_USIZE: tn="usize"; break;
+            case TY_BOOL: tn="bool"; break; case TY_CHAR: tn="char"; break; case TY_VOID: tn="void"; break;
+            case TY_PTR: tn="ptr"; break; case TY_STRUCT: tn="struct"; break; case TY_ENUM: tn="enum"; break;
+            case TY_PARAM: tn="param"; break; case TY_UNKNOWN: tn="unknown"; break;
         }
         size_t l = strlen(tn);
         memcpy(buf + pos, tn, l); pos += l;
@@ -162,8 +182,43 @@ FuncInstance *sema_find_instance(Sema *s, const char *name, size_t name_len, Typ
 }
 
 static Type check_expr(Ctx *c, Expr *e);
+static void check_stmt(Ctx *c, Stmt *s);
 
 static Type check_call(Ctx *c, Expr *e) {
+    /* enum variant constructor: Option.Some(x) */
+    if (e->as.call.callee->kind == EXPR_FIELD && e->as.call.callee->as.field.base->kind == EXPR_IDENT) {
+        const char *en = e->as.call.callee->as.field.base->as.ident.name;
+        size_t enl = e->as.call.callee->as.field.base->as.ident.len;
+        for (size_t i=0;i<c->sema->prog->enums.count;i++) {
+            EnumDecl *ed=c->sema->prog->enums.items[i];
+            if (name_eq(ed->name, ed->name_len, en, enl)) {
+                const char *vn=e->as.call.callee->as.field.name; size_t vnl=e->as.call.callee->as.field.name_len;
+                for (size_t j=0;j<ed->variants.count;j++) {
+                    EnumVariant *v=&ed->variants.items[j];
+                    if (name_eq(v->name,v->name_len,vn,vnl)) {
+                        if (v->has_payload) {
+                            if (e->as.call.args.count != v->payload.count) {
+                                diag_error(c->diag, e->loc, "variant '%.*s.%.*s' expects %zu payload value(s), got %zu", (int)enl,en,(int)vnl,vn,v->payload.count,e->as.call.args.count);
+                            }
+                            size_t n = e->as.call.args.count < v->payload.count ? e->as.call.args.count : v->payload.count;
+                            for (size_t k=0;k<n;k++) {
+                                Type at=check_expr(c,e->as.call.args.items[k]);
+                                Type pt=resolve_type(c,v->payload.items[k]);
+                                if(!type_eq(at,pt)) {
+                                    char ab[64],pb[64]; diag_error(c->diag, e->as.call.args.items[k]->loc, "payload type mismatch: expected %s, got %s", type_name(pt,pb,sizeof(pb)), type_name(at,ab,sizeof(ab)));
+                                }
+                            }
+                        } else {
+                            if (e->as.call.args.count != 0) diag_error(c->diag, e->loc, "variant '%.*s.%.*s' has no payload", (int)enl,en,(int)vnl,vn);
+                        }
+                        return type_enum(ed->name, ed->name_len);
+                    }
+                }
+                diag_error(c->diag, e->loc, "unknown enum variant '%.*s'", (int)vnl, vn);
+                return type_enum(ed->name, ed->name_len);
+            }
+        }
+    }
     if (e->as.call.callee->kind != EXPR_IDENT) {
         diag_error(c->diag, e->loc, "callee must be a function name");
         return type_i32();
@@ -296,59 +351,110 @@ static Type check_expr(Ctx *c, Expr *e) {
             return lt;
         }
         case EXPR_ASSIGN: {
-            if (e->as.assign.left->kind != EXPR_IDENT) {
+            if (e->as.assign.left->kind == EXPR_IDENT) {
+                VarSym *v = scope_find(c->scope, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
+                if (!v) {
+                    diag_error(c->diag, e->loc, "undefined variable '%.*s'",
+                        (int)e->as.assign.left->as.ident.len, e->as.assign.left->as.ident.name);
+                    check_expr(c, e->as.assign.value);
+                    return type_i32();
+                }
+                if (!v->is_mut) {
+                    diag_error(c->diag, e->loc, "cannot assign to immutable variable '%.*s'",
+                        (int)v->name_len, v->name);
+                }
+                Type vt = check_expr(c, e->as.assign.value);
+                if (!type_eq(v->type, vt) && !(v->type.kind==TY_I64 && vt.kind==TY_I64)) {
+                    char eb[64], vb[64];
+                    diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
+                        type_name(v->type, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
+                }
+                return v->type;
+            } else if (e->as.assign.left->kind == EXPR_FIELD || e->as.assign.left->kind == EXPR_DEREF || e->as.assign.left->kind == EXPR_INDEX) {
+                check_expr(c, e->as.assign.left);
+                Type vt = check_expr(c, e->as.assign.value);
+                return vt;
+            } else {
                 diag_error(c->diag, e->loc, "left side of assignment must be identifier");
                 check_expr(c, e->as.assign.value);
                 return type_i32();
             }
-            VarSym *v = scope_find(c->scope, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
-            if (!v) {
-                diag_error(c->diag, e->loc, "undefined variable '%.*s'",
-                    (int)e->as.assign.left->as.ident.len, e->as.assign.left->as.ident.name);
-                check_expr(c, e->as.assign.value);
-                return type_i32();
-            }
-            if (!v->is_mut) {
-                diag_error(c->diag, e->loc, "cannot assign to immutable variable '%.*s'",
-                    (int)v->name_len, v->name);
-            }
-            Type vt = check_expr(c, e->as.assign.value);
-            if (!type_eq(v->type, vt)) {
-                char eb[64], vb[64];
-                diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
-                    type_name(v->type, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
-            }
-            return v->type;
         }
         case EXPR_CALL:
             return check_call(c, e);
         case EXPR_CHAR:
-            return type_i32();
-        case EXPR_STRING:
-            // treat as *u8 / *char pointer-like in MVP
-            return type_i64();
+            return type_char();
+        case EXPR_STRING: {
+            Type *inner = (Type*)arena_alloc(c->arena, sizeof(Type), sizeof(void*));
+            *inner = type_char();
+            return type_ptr(inner, false);
+        }
         case EXPR_ADDR: {
             Type inner = check_expr(c, e->as.addr);
-            (void)inner;
-            return type_i64();
+            Type *copy = (Type*)arena_alloc(c->arena, sizeof(Type), sizeof(void*));
+            *copy = inner;
+            return type_ptr(copy, true);
         }
         case EXPR_DEREF: {
-            Type inner = check_expr(c, e->as.deref);
-            (void)inner;
+            Type pt = check_expr(c, e->as.deref);
+            if (pt.kind == TY_PTR && pt.inner) return *pt.inner;
+            /* lenient */
             return type_i64();
         }
         case EXPR_FIELD: {
-            check_expr(c, e->as.field.base);
+            /* enum variant construction: Color.Red */
+            if (e->as.field.base->kind == EXPR_IDENT) {
+                const char *bn=e->as.field.base->as.ident.name; size_t bl=e->as.field.base->as.ident.len;
+                for (size_t i=0;i<c->sema->prog->enums.count;i++) {
+                    EnumDecl *ed=c->sema->prog->enums.items[i];
+                    if (name_eq(ed->name, ed->name_len, bn, bl)) {
+                        /* verify variant exists */
+                        for (size_t j=0;j<ed->variants.count;j++) {
+                            if (name_eq(ed->variants.items[j].name, ed->variants.items[j].name_len, e->as.field.name, e->as.field.name_len)) {
+                                return type_enum(ed->name, ed->name_len);
+                            }
+                        }
+                        diag_error(c->diag, e->loc, "unknown enum variant '%.*s'", (int)e->as.field.name_len, e->as.field.name);
+                        return type_enum(ed->name, ed->name_len);
+                    }
+                }
+            }
+            Type bt = check_expr(c, e->as.field.base);
+            if (bt.kind == TY_STRUCT) {
+                for (size_t i=0;i<c->sema->prog->structs.count;i++) {
+                    StructDecl *sd=c->sema->prog->structs.items[i];
+                    if (name_eq(sd->name, sd->name_len, bt.name, bt.name_len)) {
+                        for (size_t j=0;j<sd->fields.count;j++) {
+                            if (name_eq(sd->fields.items[j].name, sd->fields.items[j].name_len, e->as.field.name, e->as.field.name_len)) {
+                                return resolve_type(c, sd->fields.items[j].type);
+                            }
+                        }
+                        diag_error(c->diag, e->loc, "unknown field '%.*s'", (int)e->as.field.name_len, e->as.field.name);
+                        return type_i32();
+                    }
+                }
+            }
             return type_i64();
         }
         case EXPR_INDEX: {
-            check_expr(c, e->as.index.base);
+            Type bt = check_expr(c, e->as.index.base);
             check_expr(c, e->as.index.index);
+            if (bt.kind == TY_PTR && bt.inner) return *bt.inner;
             return type_i64();
         }
         case EXPR_STRUCT_LIT: {
-            for (size_t i=0;i<e->as.struct_lit.fields.count;i++) check_expr(c, e->as.struct_lit.fields.items[i].value);
-            return type_i64();
+            /* resolve struct type */
+            Type st = type_struct(e->as.struct_lit.name, e->as.struct_lit.name_len);
+            for (size_t i=0;i<c->sema->prog->structs.count;i++) {
+                StructDecl *sd=c->sema->prog->structs.items[i];
+                if (name_eq(sd->name, sd->name_len, st.name, st.name_len)) { st = type_struct(sd->name, sd->name_len); break; }
+            }
+            for (size_t i=0;i<e->as.struct_lit.fields.count;i++) {
+                FieldInit *fi=&e->as.struct_lit.fields.items[i];
+                Type vt = check_expr(c, fi->value);
+                (void)vt;
+            }
+            return st;
         }
         case EXPR_CAST: {
             check_expr(c, e->as.cast.expr);
@@ -358,30 +464,63 @@ static Type check_expr(Ctx *c, Expr *e) {
         case EXPR_SIZEOF:
             return type_i64();
         case EXPR_MATCH: {
-            check_expr(c, e->as.match.expr);
+            Type mt = check_expr(c, e->as.match.expr);
             Type rt = type_void();
+            bool saw_default = false;
+            size_t covered = 0;
             for (size_t i=0;i<e->as.match.arms.count;i++) {
                 MatchArm *a = &e->as.match.arms.items[i];
+                if (a->pat.kind == PAT_IDENT && a->pat.name && (a->pat.name_len==1 && a->pat.name[0]=='_')) saw_default = true;
                 if (a->pat.kind == PAT_IDENT && a->pat.name && !(a->pat.name_len==1 && a->pat.name[0]=='_')) {
-                    // bind as i64 placeholder in a scope
+                    saw_default = true;
                     push_scope(c);
-                    scope_add(c, a->pat.name, a->pat.name_len, type_i64(), false, a->pat.loc);
+                    scope_add(c, a->pat.name, a->pat.name_len, mt, false, a->pat.loc);
                     rt = check_expr(c, a->value);
                     pop_scope(c);
-                } else if (a->pat.kind == PAT_ENUM_VARIANT && a->pat.has_binding) {
+                } else if (a->pat.kind == PAT_ENUM_VARIANT) {
+                    covered++;
+                    EnumDecl *ed = NULL;
+                    for (size_t ei=0; ei<c->sema->prog->enums.count; ei++) {
+                        if (name_eq(c->sema->prog->enums.items[ei]->name, c->sema->prog->enums.items[ei]->name_len, a->pat.name, a->pat.name_len)) { ed=c->sema->prog->enums.items[ei]; break; }
+                    }
+                    Type bind_t = type_i64();
+                    if (ed) {
+                        for (size_t vi=0; vi<ed->variants.count; vi++) {
+                            EnumVariant *v=&ed->variants.items[vi];
+                            if (name_eq(v->name,v->name_len,a->pat.variant,a->pat.variant_len)) {
+                                if (v->has_payload && v->payload.count>0) bind_t = resolve_type(c, v->payload.items[0]);
+                                break;
+                            }
+                        }
+                    }
                     push_scope(c);
-                    scope_add(c, a->pat.binding, a->pat.binding_len, type_i64(), false, a->pat.loc);
+                    if (a->pat.has_binding) scope_add(c, a->pat.binding, a->pat.binding_len, bind_t, false, a->pat.loc);
                     rt = check_expr(c, a->value);
                     pop_scope(c);
                 } else {
+                    if (a->pat.kind == PAT_WILDCARD) saw_default = true;
                     rt = check_expr(c, a->value);
+                }
+            }
+            /* basic exhaustiveness for enums */
+            if (mt.kind == TY_ENUM && !saw_default) {
+                EnumDecl *ed=NULL;
+                for (size_t ei=0; ei<c->sema->prog->enums.count; ei++) {
+                    if (name_eq(c->sema->prog->enums.items[ei]->name, c->sema->prog->enums.items[ei]->name_len, mt.name, mt.name_len)) { ed=c->sema->prog->enums.items[ei]; break; }
+                }
+                if (ed && covered < ed->variants.count) {
+                    diag_error(c->diag, e->loc, "non-exhaustive match: %zu/%zu variants covered (add '_' arm)", covered, ed->variants.count);
                 }
             }
             return rt;
         }
-        case EXPR_BLOCK:
-        case EXPR_IF:
-            diag_error(c->diag, e->loc, "unsupported expression form");
+        case EXPR_BLOCK: {
+            // block expression
+            for(size_t i=0;i<e->as.block.count;i++) check_stmt(c, e->as.block.items[i]);
+            if (e->as.block.tail) return check_expr(c, e->as.block.tail);
+            return type_void();
+        }
+        default:
             return type_i32();
     }
     return type_i32();
@@ -571,7 +710,8 @@ bool sema_analyze(Sema *s) {
         if (name_eq(it->name, it->name_len, "main", 4) && !it->is_generic_inst) {
             if (it->decl->params.count != 0) diag_error(s->diag, it->decl->loc, "'main' must take no parameters");
             // allow i32 or void
-            Type rt = type_from_ref(it->decl->ret_type, NULL);
+            Ctx tmp; memset(&tmp,0,sizeof(tmp)); tmp.arena=s->arena; tmp.diag=s->diag; tmp.sema=s; tmp.cur_func=it->decl;
+            Type rt = resolve_type(&tmp, it->decl->ret_type);
             if (!(rt.kind == TY_I32 || rt.kind == TY_VOID || rt.kind == TY_I64)) {
                 diag_error(s->diag, it->decl->loc, "'main' must return i32 or void");
             }

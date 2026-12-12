@@ -50,6 +50,7 @@ const char *token_kind_name(TokenKind k) {
         case TOK_COLON: return ":";
         case TOK_COLONCOLON: return "::";
         case TOK_ARROW: return "->";
+        case TOK_FATARROW: return "=>";
         case TOK_DOT: return ".";
         case TOK_AMP: return "&";
         case TOK_PLUS: return "+";

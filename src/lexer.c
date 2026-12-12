@@ -217,6 +217,7 @@ Token lexer_next(Lexer *l) {
             return make_token(l, TOK_BANG, start, 1, line, col);
         case '=':
             if (match(l, '=')) return make_token(l, TOK_EQ, start, 2, line, col);
+            if (match(l, '>')) return make_token(l, TOK_FATARROW, start, 2, line, col);
             return make_token(l, TOK_ASSIGN, start, 1, line, col);
         case '<':
             if (match(l, '=')) return make_token(l, TOK_LE, start, 2, line, col);

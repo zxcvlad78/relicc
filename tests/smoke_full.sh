@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+BIN="$ROOT/relicc"
+mkdir -p build
+
+echo "[1] build"
+make -s
+
+echo "[2] baseline examples (native)"
+"$BIN" build examples/hello.rl -o build/hello
+./build/hello
+"$BIN" build examples/fib.rl -o build/fib
+set +e; ./build/fib; rc=$?; set -e; [ "$rc" -eq 55 ]
+"$BIN" build examples/generic_id.rl -o build/generic_id
+set +e; ./build/generic_id; rc=$?; set -e; [ "$rc" -eq 42 ]
+
+echo "[3] C backend"
+"$BIN" build examples/hello.rl -o build/hello_c --target c
+./build/hello_c
+"$BIN" build examples/struct_point.rl -o build/struct_point --target c
+set +e; ./build/struct_point; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[4] modules"
+"$BIN" build examples/modules/main.rl -o build/mod_main --target c
+set +e; ./build/mod_main; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[5] FFI"
+"$BIN" build examples/ffi_puts.rl -o build/ffi_puts --target c
+./build/ffi_puts | grep -q "Hello from Relic FFI"
+
+echo "[6] emit-c"
+"$BIN" emit-c examples/struct_point.rl >/dev/null
+
+echo "[6b] enum/match (c backend)"
+"$BIN" build examples/enum_match.rl -o build/enum_match --target c
+set +e; ./build/enum_match; rc=$?; set -e
+[ "$rc" -eq 30 ]
+
+echo "[6c] enum/match (native)"
+"$BIN" build examples/enum_match.rl -o build/enum_match_n
+set +e; ./build/enum_match_n; rc=$?; set -e
+[ "$rc" -eq 30 ]
+
+echo "[6d] struct (native + c)"
+"$BIN" build examples/struct_point.rl -o build/struct_n
+set +e; ./build/struct_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/struct_point.rl -o build/struct_c --target c
+set +e; ./build/struct_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6e] pointers (native + c)"
+"$BIN" build examples/ptr_basic.rl -o build/ptr_n
+set +e; ./build/ptr_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/ptr_basic.rl -o build/ptr_c --target c
+set +e; ./build/ptr_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6f] payload enum/match (native + c)"
+"$BIN" build examples/enum_payload.rl -o build/ep_n
+set +e; ./build/ep_n; rc=$?; set -e
+[ "$rc" -eq 47 ]
+"$BIN" build examples/enum_payload.rl -o build/ep_c --target c
+set +e; ./build/ep_c; rc=$?; set -e
+[ "$rc" -eq 47 ]
+
+echo "[6g] enum exhaustiveness (negative)"
+set +e
+"$BIN" check examples/enum_payload_bad.rl >build/enum_bad.out 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q "non-exhaustive match" build/enum_bad.out
+
+echo "[6h] combined (struct+enum+pointer, native+c)"
+"$BIN" build examples/combined.rl -o build/comb_n
+set +e; ./build/comb_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/combined.rl -o build/comb_c --target c
+set +e; ./build/comb_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6i] struct-payload enum (native + c)"
+"$BIN" build examples/enum_struct_payload.rl -o build/esp_n
+set +e; ./build/esp_n; rc=$?; set -e
+[ "$rc" -eq 7 ]
+"$BIN" build examples/enum_struct_payload.rl -o build/esp_c --target c
+set +e; ./build/esp_c; rc=$?; set -e
+[ "$rc" -eq 7 ]
+
+echo "[6j] workflow (struct+enum+ptr+loop, native+c)"
+"$BIN" build examples/workflow.rl -o build/wf_n
+set +e; ./build/wf_n; rc=$?; set -e
+[ "$rc" -eq 31 ]
+"$BIN" build examples/workflow.rl -o build/wf_c --target c
+set +e; ./build/wf_c; rc=$?; set -e
+[ "$rc" -eq 31 ]
+
+echo "[6k] ffi numeric (native+c)"
+"$BIN" build examples/ffi_abs.rl -o build/ffi_abs_n
+set +e; ./build/ffi_abs_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/ffi_abs.rl -o build/ffi_abs_c --target c
+set +e; ./build/ffi_abs_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[7] bind command (best-effort)"
+"$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
+[ -f build/stdio_bind.rl ]
+grep -q 'extern "C"' build/stdio_bind.rl
+
+echo "[7b] bind e2e (generate + link + run)"
+cat > build/bind_api.h << 'H'
+int add(int a, int b);
+const char *greet(const char *name);
+int printf(const char *fmt, ...);
+H
+"$BIN" bind build/bind_api.h -o build/bind_api.rl
+grep -q 'extern "C" i32 add(i32 a0, i32 a1);' build/bind_api.rl
+grep -q 'greet' build/bind_api.rl
+grep -q 'skipped variadic: printf' build/bind_api.rl
+cat > build/use_bind.rl << 'RL'
+import "bind_api.rl";
+
+i32 main() {
+    add(20, 22)
+}
+RL
+cat > build/add_impl.c << 'C'
+int add(int a,int b){return a+b;}
+const char *greet(const char *name){ (void)name; return "ok"; }
+C
+"$BIN" emit-c build/use_bind.rl -o build/use_bind.c
+cc -O2 -o build/use_bind build/use_bind.c build/add_impl.c
+set +e; ./build/use_bind; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[8] stdlib import"
+"$BIN" build examples/std_math.rl -o build/stdtest --target c
+set +e; ./build/stdtest; rc=$?; set -e
+[ "$rc" -eq 20 ]
+
+echo "ALL FULL TESTS PASSED"

@@ -161,6 +161,20 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_load_slot(out, ins->a, "%rax");
                 emit_store_temp(out, f, "%rax", ins->dst);
                 break;
+            case IR_OP_ADDR_LOCAL:
+                fprintf(out, "    leaq %d(%%rbp), %%rax\n", slot_offset(ins->a, 0));
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            case IR_OP_LOAD_PTR:
+                emit_load_temp(out, f, ins->a, "%rax");
+                fprintf(out, "    movq (%%rax), %%rax\n");
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
+            case IR_OP_STORE_PTR:
+                emit_load_temp(out, f, ins->a, "%rax");
+                emit_load_temp(out, f, ins->b, "%rcx");
+                fprintf(out, "    movq %%rcx, (%%rax)\n");
+                break;
         }
     }
 
