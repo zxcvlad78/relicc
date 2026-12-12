@@ -40,6 +40,7 @@
 
 ## Known limits / notes
 - Native aggregate ABI is simplified (sret-style lowering for aggregate returns / pointer-based aggregate passing). Verified on covered cases.
+- Nested aggregate struct fields are diagnosed on native backend (C backend supported) to avoid silent miscompile.
 - Bind mapping is best-effort for complex C APIs/macros/variadics (unsupported cases are skipped/commented).
 - Function-pointer *parameters* are auto-lowered by `relicc bind` into opaque callback wrapper + generated C shim (`<out>.shim.c`) (verified cross-target, `-Wall -Werror`). Function-pointer returns/complex callback signatures may still be skipped.
 - Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).

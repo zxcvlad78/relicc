@@ -196,6 +196,28 @@ static bool cu_load(CompileUnit *cu, const char *path) {
 static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
 static int cmd_emit_ir(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) ir_print(stdout,&cu.irgen.ir); cu_free(&cu); return ok?0:1; }
 
+static bool is_aggregate_name(Program *prog, const char *name, size_t len) {
+    for (size_t i=0;i<prog->structs.count;i++) { StructDecl *sd=prog->structs.items[i]; if (sd->name_len==len && memcmp(sd->name,name,len)==0) return true; }
+    for (size_t i=0;i<prog->enums.count;i++) { EnumDecl *ed=prog->enums.items[i]; if (ed->name_len==len && memcmp(ed->name,name,len)==0) return true; }
+    return false;
+}
+
+static bool has_unsupported_nested_aggregate_fields(Program *prog, const char *path) {
+    for (size_t i=0;i<prog->structs.count;i++) {
+        StructDecl *sd = prog->structs.items[i];
+        for (size_t j=0;j<sd->fields.count;j++) {
+            StructField *fd = &sd->fields.items[j];
+            if (fd->type.is_ptr || !fd->type.name) continue;
+            if (is_aggregate_name(prog, fd->type.name, fd->type.name_len)) {
+                fprintf(stderr, "%s:%zu:%zu: error: native backend: nested aggregate struct fields not supported yet; use --target c\n",
+                        fd->loc.file?fd->loc.file:path, fd->loc.line, fd->loc.col);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int write_asm(CompileUnit *cu, const char *out_path) {
     FILE *f=fopen(out_path,"w"); if(!f){ diag_errorf(&cu->diag, "cannot open output file: %s", out_path); return 1; }
     bool ok=codegen_x64_emit(f,&cu->irgen.ir); fclose(f); return ok?0:1;
@@ -205,7 +227,7 @@ static int write_c(CompileUnit *cu, const char *out_path) {
     bool ok=codegen_c_emit(f,&cu->prog,&cu->sema); fclose(f); return ok?0:1;
 }
 
-static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
+static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
 static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
 static int run_process(char *const argv[]) {
@@ -235,6 +257,7 @@ static int cmd_build(const char *path, const char *out_path, const char *target)
             if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
             unlink(cpath); free(cpath);
         } else {
+            if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);
@@ -362,7 +385,6 @@ static int cmd_bind(const char *header, const char *out_path) {
                 map_c_type(retc, retbuf, sizeof(retbuf));
                 char *ae = strrchr(paren, ')');
                 /* collect args; for fnptr params generate opaque *mut u8 + shim */
-                char shim_params[2048]={0};
                 char shim_call[2048]={0};
                 char shim_decl_params[2048]={0};
                 bool needs_shim = false;

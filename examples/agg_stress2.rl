@@ -1,5 +1,4 @@
 struct Pair { i32 a; i32 b; }
-struct Box { Pair p; i32 extra; }
 enum MaybePair { Some(Pair), None }
 
 Pair mk(i32 a, i32 b) { Pair { a: a, b: b } }
