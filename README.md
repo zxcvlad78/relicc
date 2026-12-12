@@ -1,4 +1,4 @@
-# Relic
+# Relic <img src="docs/icon-256.png" alt="Relic" height="32">
 
 A small C-like systems language/compiler focused on zero-overhead output, direct C FFI, and dual backends.
 
