@@ -4,6 +4,11 @@
 
 static void emit_type(FILE *out, TypeRef t) {
     if (t.is_ptr) {
+        /* map void* (represented as *mut u8) to C void* for better FFI compat */
+        if (t.inner && !t.inner->is_ptr && t.inner->name_len == 2 && memcmp(t.inner->name, "u8", 2) == 0) {
+            fprintf(out, "void*");
+            return;
+        }
         emit_type(out, *t.inner);
         fprintf(out, "*");
         return;

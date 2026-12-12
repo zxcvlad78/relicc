@@ -8,6 +8,9 @@
 - combined scenario: struct + enum + pointer
 - workflow scenario: struct + payload-enum + loop + calls
 - numeric FFI (`extern "C"`) on native and C
+- FFI + enum payload workflow (native + C)
+- module + FFI + struct + enum workflow (native + C)
+- string literals in native codegen (used by libc FFI calls)
 
 ## Verified (C backend / FFI)
 - `extern "C"` calls to libc (`puts`)
@@ -19,11 +22,15 @@
 - module imports: `import foo.bar;` and `import "path.rl";`
 - cargo-like default: `src/main.rl`
 
-## Bind
-- best-effort C signature mapping via `clang -Xclang -ast-dump=json`
-- maps common C types (`int/char/long/unsigned/size_t/pointers`) to Relic extern declarations
+## Bind (best-effort, hardened)
+- parses clang AST JSON and emits typed `extern "C"` declarations
+- maps common C types (`int/long/short/char/_Bool/size_t/ssize_t/ptrdiff_t/(u)intptr_t/fixed-width`, pointers)
+- skips variadic signatures (with comment) and function-pointer signatures
+- dedupes declarations
+- verified e2e: generated bindings imported/compiled/linked/run (stub + libc-like subset)
+- representative libc-like bind case compiles with `cc -Wall -Werror` (C backend emit) and runs cross-target
 
 ## Known limits
 - native aggregate ABI is simplified for Relic-to-Relic calls (works for verified cases)
-- bind mapping is best-effort for complex C signatures/macros
-- stdlib is minimal (core/math/io starter modules)
+- bind mapping is best-effort for complex C APIs/macros/variadics/function-pointer callbacks
+- stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`)

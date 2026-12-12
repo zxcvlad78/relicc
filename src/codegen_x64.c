@@ -29,6 +29,19 @@ static void emit_store_temp(FILE *out, IRFunc *f, const char *reg, int temp) {
     emit_store_slot(out, reg, temp_slot(f, temp));
 }
 
+static void emit_asm_string(FILE *out, const char *s) {
+    fputc('"', out);
+    for (const unsigned char *p = (const unsigned char*)s; *p; p++) {
+        if (*p == '\\') { fputs("\\\\", out); }
+        else if (*p == '"') { fputs("\\\"", out); }
+        else if (*p == '\n') { fputs("\\n", out); }
+        else if (*p == '\t') { fputs("\\t", out); }
+        else if (*p >= 32 && *p < 127) { fputc(*p, out); }
+        else { fprintf(out, "\\%03o", *p); }
+    }
+    fputc('"', out);
+}
+
 static void emit_func(FILE *out, IRFunc *f) {
     fprintf(out, ".globl %s\n", f->name);
     fprintf(out, ".type %s, @function\n", f->name);
@@ -175,6 +188,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_load_temp(out, f, ins->b, "%rcx");
                 fprintf(out, "    movq %%rcx, (%%rax)\n");
                 break;
+            case IR_OP_STR:
+                fprintf(out, "    leaq .Lstr_%lld(%%rip), %%rax\n", ins->imm);
+                emit_store_temp(out, f, "%rax", ins->dst);
+                break;
         }
     }
 
@@ -187,6 +204,15 @@ static void emit_func(FILE *out, IRFunc *f) {
 }
 
 bool codegen_x64_emit(FILE *out, IRProgram *prog) {
+    if (prog->strings.count > 0) {
+        fprintf(out, "    .section .rodata\n");
+        for (size_t i = 0; i < prog->strings.count; i++) {
+            fprintf(out, ".Lstr_%zu:\n", i);
+            fprintf(out, "    .asciz ");
+            emit_asm_string(out, prog->strings.items[i]);
+            fprintf(out, "\n");
+        }
+    }
     fprintf(out, "    .text\n");
     for (size_t i = 0; i < prog->funcs.count; i++) {
         emit_func(out, &prog->funcs.items[i]);

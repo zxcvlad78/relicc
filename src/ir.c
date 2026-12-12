@@ -23,6 +23,7 @@ typedef struct {
     Diag *diag;
     Program *prog;
     Sema *sema;
+    IRGen *g;
     IRFunc *fn;
     LocalScope *scope;
     int label_id;
@@ -44,8 +45,9 @@ static int new_temp(IRCtx *c) { return c->fn->temp_count++; }
 static int new_local(IRCtx *c) { return c->fn->local_count++; }
 
 static char *new_label(IRCtx *c, const char *prefix) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), ".L%s_%d", prefix, c->label_id++);
+    char buf[128];
+    int id = c->g ? c->g->label_id++ : c->label_id++;
+    snprintf(buf, sizeof(buf), ".L%s_%d", prefix, id);
     return arena_strdup(c->arena, buf, strlen(buf));
 }
 
@@ -144,6 +146,23 @@ static int gen_call(IRCtx *c, Expr *e) {
     ins.arg_count = n;
     emit(c, ins);
     return dst;
+}
+
+static int add_string(IRGen *g, const char *data, size_t len) {
+    IRStringList *sl = &g->ir.strings;
+    if (sl->count == sl->cap) {
+        size_t ncap = sl->cap ? sl->cap * 2 : 8;
+        char **n = (char**)realloc(sl->items, ncap * sizeof(char*));
+        if (!n) return -1;
+        sl->items = n; sl->cap = ncap;
+    }
+    /* lexer stores string token including quotes */
+    if (len >= 2 && data[0] == '"' && data[len-1] == '"') { data++; len -= 2; }
+    char *copy = (char*)arena_alloc(g->arena, len + 1, 1);
+    memcpy(copy, data, len);
+    copy[len] = 0;
+    sl->items[sl->count] = copy;
+    return (int)sl->count++;
 }
 
 static int gen_expr(IRCtx *c, Expr *e) {
@@ -267,7 +286,8 @@ static int gen_expr(IRCtx *c, Expr *e) {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=e->as.int_lit; emit(c,ins); return t;
         }
         case EXPR_STRING: {
-            int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_IMM; ins.dst=t; ins.imm=0; emit(c,ins); return t; /* stub */
+            int idx = add_string(c->g, e->as.str.value, e->as.str.len);
+            int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STR; ins.dst=t; ins.imm=idx; emit(c,ins); return t;
         }
         case EXPR_ADDR: {
             if (e->as.addr->kind == EXPR_IDENT) {
@@ -658,7 +678,7 @@ static void gen_func(IRGen *g, FuncInstance *inst) {
     IRFunc *fptr = &g->ir.funcs.items[g->ir.funcs.count++];
 
     IRCtx c; memset(&c,0,sizeof(c));
-    c.arena = g->arena; c.diag = g->diag; c.prog = g->prog; c.sema = g->sema; c.fn = fptr; c.label_id = 0;
+    c.arena = g->arena; c.diag = g->diag; c.prog = g->prog; c.sema = g->sema; c.g = g; c.fn = fptr; c.label_id = 0;
     push_scope(&c);
 
     // params -> locals
@@ -771,6 +791,7 @@ static const char *op_name(IROp op) {
         case IR_OP_ADDR_LOCAL: return "addr";
         case IR_OP_LOAD_PTR: return "loadp";
         case IR_OP_STORE_PTR: return "storep";
+        case IR_OP_STR: return "str";
     }
     return "?";
 }
@@ -808,6 +829,7 @@ void ir_print(FILE *out, IRProgram *p) {
                 case IR_OP_ADDR_LOCAL: fprintf(out, " t%d, &local[%d]", ins->dst, ins->a); break;
                 case IR_OP_LOAD_PTR: fprintf(out, " t%d, [t%d]", ins->dst, ins->a); break;
                 case IR_OP_STORE_PTR: fprintf(out, " [t%d], t%d", ins->a, ins->b); break;
+                case IR_OP_STR: fprintf(out, " t%d, str[%lld]", ins->dst, ins->imm); break;
                 default: break;
             }
             fprintf(out, "\n");

@@ -109,6 +109,22 @@ set +e; ./build/ffi_abs_n; rc=$?; set -e
 set +e; ./build/ffi_abs_c; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
+echo "[6l] ffi + enum payload (native+c)"
+"$BIN" build examples/ffi_enum.rl -o build/ffi_enum_n
+set +e; ./build/ffi_enum_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/ffi_enum.rl -o build/ffi_enum_c --target c
+set +e; ./build/ffi_enum_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
+echo "[6m] module + ffi + struct + enum (native+c)"
+"$BIN" build examples/modules/main_ffi.rl -o build/modffi_n
+set +e; ./build/modffi_n; rc=$?; set -e
+[ "$rc" -eq 42 ]
+"$BIN" build examples/modules/main_ffi.rl -o build/modffi_c --target c
+set +e; ./build/modffi_c; rc=$?; set -e
+[ "$rc" -eq 42 ]
+
 echo "[7] bind command (best-effort)"
 "$BIN" bind /usr/include/stdio.h -o build/stdio_bind.rl >/dev/null || true
 [ -f build/stdio_bind.rl ]
@@ -140,9 +156,42 @@ cc -O2 -o build/use_bind build/use_bind.c build/add_impl.c
 set +e; ./build/use_bind; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[8] stdlib import"
+echo "[7c] bind representative C API subset (libc-like, native+c)"
+cat > build/libc_like.h << 'H'
+int abs(int x);
+unsigned long strlen(const char *s);
+int puts(const char *s);
+void *memcpy(void *dst, const void *src, unsigned long n);
+H
+"$BIN" bind build/libc_like.h -o build/libc_like.rl
+grep -q 'extern "C" i32 abs(i32 a0);' build/libc_like.rl
+grep -q 'strlen' build/libc_like.rl
+grep -q 'memcpy' build/libc_like.rl
+cat > build/use_libc_like.rl << 'RL'
+import "libc_like.rl";
+i32 main() {
+    mut i32 a = abs(0 - 20);
+    mut usize n = strlen("hello");
+    a + (n as i32)
+}
+RL
+"$BIN" build build/use_libc_like.rl -o build/use_libc_like_c --target c
+set +e; ./build/use_libc_like_c; rc=$?; set -e
+[ "$rc" -eq 25 ]
+"$BIN" emit-c build/use_libc_like.rl -o build/use_libc_like.c
+cc -Wall -Werror -O2 -o build/use_libc_like_werror build/use_libc_like.c
+set +e; ./build/use_libc_like_werror; rc=$?; set -e
+[ "$rc" -eq 25 ]
+"$BIN" build build/use_libc_like.rl -o build/use_libc_like_n
+set +e; ./build/use_libc_like_n; rc=$?; set -e
+[ "$rc" -eq 25 ]
+
+echo "[8] stdlib import (c + native)"
 "$BIN" build examples/std_math.rl -o build/stdtest --target c
 set +e; ./build/stdtest; rc=$?; set -e
+[ "$rc" -eq 20 ]
+"$BIN" build examples/std_math.rl -o build/stdtest_n
+set +e; ./build/stdtest_n; rc=$?; set -e
 [ "$rc" -eq 20 ]
 
 echo "ALL FULL TESTS PASSED"

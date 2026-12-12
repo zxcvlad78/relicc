@@ -36,6 +36,7 @@ typedef enum {
     IR_OP_ADDR_LOCAL,   // dst = &local[a]
     IR_OP_LOAD_PTR,     // dst = *addr(a)
     IR_OP_STORE_PTR,    // *addr(a) = value(b)
+    IR_OP_STR,          // dst = &string_table[imm]
 } IROp;
 
 typedef struct {
@@ -73,7 +74,14 @@ typedef struct {
 } IRFuncList;
 
 typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} IRStringList;
+
+typedef struct {
     IRFuncList funcs;
+    IRStringList strings;
 } IRProgram;
 
 typedef struct {
@@ -82,6 +90,7 @@ typedef struct {
     Program *prog;
     Sema *sema;
     IRProgram ir;
+    int label_id;
 } IRGen;
 
 void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema);

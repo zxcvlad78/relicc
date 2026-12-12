@@ -260,7 +260,7 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     const char *star = strrchr(c, '*');
     if (star) {
         /* char* / const char* */
-        if (strstr(c, "char")) { snprintf(out, outsz, "*mut i8"); return; }
+        if (strstr(c, "char")) { snprintf(out, outsz, "*char"); return; }
         if (strstr(c, "void")) { snprintf(out, outsz, "*mut u8"); return; }
         snprintf(out, outsz, "*mut i64"); return;
     }
@@ -276,8 +276,17 @@ static void map_c_type(const char *c, char *out, size_t outsz) {
     if (strcmp(c, "_Bool") == 0 || strcmp(c, "bool") == 0) { snprintf(out,outsz,"bool"); return; }
     if (strcmp(c, "float") == 0) { snprintf(out,outsz,"f32"); return; }
     if (strcmp(c, "double") == 0) { snprintf(out,outsz,"f64"); return; }
-    if (strcmp(c, "size_t") == 0) { snprintf(out,outsz,"usize"); return; }
-    if (strcmp(c, "ssize_t") == 0) { snprintf(out,outsz,"isize"); return; }
+    if (strcmp(c, "size_t") == 0 || strcmp(c, "__size_t") == 0 || strcmp(c, "uintptr_t") == 0) { snprintf(out,outsz,"usize"); return; }
+    if (strcmp(c, "ssize_t") == 0 || strcmp(c, "__ssize_t") == 0 || strcmp(c, "ptrdiff_t") == 0 || strcmp(c, "intptr_t") == 0) { snprintf(out,outsz,"isize"); return; }
+    if (strcmp(c, "int8_t") == 0 || strcmp(c, "__int8_t") == 0) { snprintf(out,outsz,"i8"); return; }
+    if (strcmp(c, "uint8_t") == 0 || strcmp(c, "__uint8_t") == 0) { snprintf(out,outsz,"u8"); return; }
+    if (strcmp(c, "int16_t") == 0 || strcmp(c, "__int16_t") == 0) { snprintf(out,outsz,"i16"); return; }
+    if (strcmp(c, "uint16_t") == 0 || strcmp(c, "__uint16_t") == 0) { snprintf(out,outsz,"u16"); return; }
+    if (strcmp(c, "int32_t") == 0 || strcmp(c, "__int32_t") == 0) { snprintf(out,outsz,"i32"); return; }
+    if (strcmp(c, "uint32_t") == 0 || strcmp(c, "__uint32_t") == 0) { snprintf(out,outsz,"u32"); return; }
+    if (strcmp(c, "int64_t") == 0 || strcmp(c, "__int64_t") == 0) { snprintf(out,outsz,"i64"); return; }
+    if (strcmp(c, "uint64_t") == 0 || strcmp(c, "__uint64_t") == 0) { snprintf(out,outsz,"u64"); return; }
+    /* fallback: unknown C type */
     snprintf(out,outsz,"i64");
 }
 
@@ -314,10 +323,17 @@ static int cmd_bind(const char *header, const char *out_path) {
         if (name[0] && qual[0] && strchr(qual,'(')) {
             /* skip compiler builtins */
             bool skip_builtin = (strncmp(name, "__builtin", 9) == 0);
+            /* skip function-pointer-heavy signatures (best-effort) */
+            bool has_fnptr = (strstr(qual, "(*") != NULL);
             /* dedupe */
             bool dup = false;
             for (size_t i=0;i<emitted_count && !dup;i++) { if (strcmp(emitted[i], name)==0) dup=true; }
-            if (!dup && !skip_builtin) {
+            if (dup || skip_builtin) {
+                /* silently skip duplicates/builtins */
+            } else if (has_fnptr) {
+                fprintf(out, "// skipped function-pointer signature: %s %s\n", name, qual);
+                if (emitted_count < 1024) { snprintf(emitted[emitted_count], sizeof(emitted[emitted_count]), "%s", name); emitted_count++; }
+            } else {
                 char retbuf[256]={0}; char argsbuf[1024]={0};
                 bool skip=false;
                 char *paren = strchr(qual, '(');
@@ -340,9 +356,15 @@ static int cmd_bind(const char *header, const char *out_path) {
                             size_t tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
                             char *lastsp = strrchr(tcopy,' ');
                             if (lastsp && lastsp[1] && lastsp[1]!='*') {
+                                char *last = lastsp + 1;
+                                bool last_is_type_kw = (strcmp(last,"int")==0||strcmp(last,"char")==0||strcmp(last,"void")==0||strcmp(last,"long")==0||strcmp(last,"short")==0||strcmp(last,"unsigned")==0||strcmp(last,"signed")==0||strcmp(last,"double")==0||strcmp(last,"float")==0||strcmp(last,"const")==0||strcmp(last,"struct")==0||strcmp(last,"union")==0||strcmp(last,"enum")==0||strcmp(last,"__restrict")==0||strcmp(last,"restrict")==0);
                                 char before[256]={0}; size_t bl=(size_t)(lastsp-tcopy); memcpy(before,tcopy,bl); before[bl]=0;
-                                if (strchr(before,' ') || strcmp(before,"int")==0||strcmp(before,"char")==0||strcmp(before,"void")==0||strcmp(before,"long")==0||strcmp(before,"short")==0||strcmp(before,"unsigned")==0||strcmp(before,"signed")==0||strcmp(before,"double")==0||strcmp(before,"float")==0||strchr(before,'*')||strcmp(before,"const")==0)
-                                    tcopy[bl]=0;
+                                /* strip only if last token looks like a param name (not a type keyword) */
+                                if (!last_is_type_kw) {
+                                    bool before_is_type = (strchr(before,' ')!=NULL) || strchr(before,'*')!=NULL ||
+                                        strcmp(before,"int")==0||strcmp(before,"char")==0||strcmp(before,"void")==0||strcmp(before,"long")==0||strcmp(before,"short")==0||strcmp(before,"unsigned")==0||strcmp(before,"signed")==0||strcmp(before,"double")==0||strcmp(before,"float")==0||strcmp(before,"const")==0||strcmp(before,"struct")==0||strcmp(before,"union")==0||strcmp(before,"enum")==0;
+                                    if (before_is_type) tcopy[bl]=0;
+                                }
                             }
                             tl=strlen(tcopy); while(tl>0 && tcopy[tl-1]==' ') tcopy[--tl]=0;
                             char mapped[64]; map_c_type(tcopy, mapped, sizeof(mapped));

@@ -1,131 +1,69 @@
 # Relic
 
-**Relic** — системный C-like язык с zero-overhead фокусом и компилятором `relicc` (написан на C).
+Relic is a small C-like systems language/compiler (`.rl`, `relicc`) focused on:
+- C-like syntax and memory model (`*T`, `*mut T`, `&`, `*`)
+- zero-overhead output (no GC/VM/hidden runtime)
+- direct C FFI (`extern "C"`)
+- dual backends: native x86_64 (`--target native`) and portable C (`--target c`)
 
-Цели проекта:
-- C-like синтаксис
-- ручная память / C-like модель
-- zero overhead (no GC, no VM, no hidden runtime)
-- быстрая компиляция (native-first)
-- удобный C FFI
-- максимальная совместимость (native + C-backend)
-
-## Что уже реализовано
-
-### Компилятор / toolchain
-- `relicc check|emit-ir|emit-asm|emit-c|build|run|bind`
-- Native backend: **x86_64 SysV (Linux)** (AT&T asm)
-- Portable backend: **C codegen** (`--target c`) для максимальной совместимости
-- Многофайловая сборка через `import`
-
-### Язык (текущий рабочий срез)
-- C-like функции, блоки, `if/while`, `return`, tail-expression
-- `mut` (const по умолчанию) + проверки мутабельности
-- Типы: `i8/i16/i32/i64/u8/u16/u32/u64/isize/usize/bool/char/void` (базовая поддержка)
-- Указатели в синтаксисе/AST: `*T`, `*mut T`, `&x`, `*p`
-- `struct` (декларации, литералы, доступ к полям)
-- `enum` + `match` (синтаксис/AST; частичный lowering, активно развивается)
-- Generics для функций (мономорфизация) + явные type args (`id<i32>(x)`)
-- `extern "C"` функции (FFI)
-- `import foo.bar;` / `import "path.rl";` (hybrid module system)
-
-## Сборка
+## Build
 
 ```bash
 make
-make test
 ```
 
-## Быстрый старт
+## CLI
 
 ```bash
-./relicc run examples/fib.rl                 # native
-./relicc build examples/ffi_puts.rl -o /tmp/ffi --target c
-/tmp/ffi
-./relicc build examples/modules/main.rl -o /tmp/mod --target c
+./relicc check examples/hello.rl
+./relicc build examples/hello.rl -o build/hello
+./relicc run examples/fib.rl
+./relicc emit-asm examples/hello.rl -o build/hello.s
+./relicc emit-c examples/struct_point.rl -o build/struct_point.c
+./relicc bind /usr/include/stdio.h -o build/stdio_bind.rl
 ```
 
-## Примеры
+## Language/features (verified)
 
-### Базовый
-```rl
-i32 add(i32 a, i32 b) {
-    a + b
-}
+- functions, `if/while/return`, mutability, integers/bool/char
+- pointers (`&`, deref, deref assignment)
+- structs (decl/literal/field access/pass to functions)
+- enums + `match` (no-payload, scalar payload, struct payload) + basic exhaustiveness check
+- modules/imports (`import foo.bar;`, `import "path.rl";`)
+- C FFI (`extern "C"`) and `bind` (best-effort C header binding)
 
-i32 main() {
-    mut i32 x = 40;
-    x = add(x, 2);
-    x
-}
-```
-
-### FFI (C backend)
-```rl
-extern "C" i32 puts(*char s);
-
-i32 main() {
-    puts("Hello from Relic FFI");
-    0
-}
-```
-
-### Struct (C backend)
-```rl
-struct Point {
-    i32 x;
-    i32 y;
-}
-
-i32 sum_point(Point p) {
-    p.x + p.y
-}
-
-i32 main() {
-    mut Point p = Point { x: 20, y: 22 };
-    sum_point(p)
-}
-```
-
-### Modules
-`examples/modules/math.rl`
-```rl
-pub i32 add(i32 a, i32 b) { a + b }
-```
-
-`examples/modules/main.rl`
-```rl
-import math;
-
-i32 main() { add(40, 2) }
-```
-
-## Модули / проект (гибридная модель)
-
-- **Name-based import:** `import net.http;` -> `net/http.rl` (относительно файла или `src/`)
-- **Path import:** `import "foo.rl";`
-- **Без манифеста (простая сборка):** `relicc build src/main.rl -o app`
-- **Cargo-like режим (план/совместимый формат):** `relic.toml` + `relicc build/run/test` (минимальный workflow)
-
-## FFI
-
-- `extern "C"` декларации поддерживаются
-- Для биндингов есть команда:
-  ```bash
-  ./relicc bind /usr/include/stdio.h -o build/stdio_bind.rl
-  ```
-  (best-effort генератор на базе `clang -ast-dump=json`; требует доработки под полный маппинг типов)
-
-## Ограничения текущей версии
-
-- Native x86_64 backend пока полностью покрывает базовое подмножество (арифметика/ветвления/функции/generics)
-- Struct/enum/match/pointer-heavy код сейчас наиболее стабильно собирать через `--target c`
-- `enum/match` lowering пока частичный (парсинг/AST есть)
-- Нет полноценного пакетного менеджера/registry
-
-## Тесты
+## Cross-target examples
 
 ```bash
-make test
+./relicc build examples/struct_point.rl -o /tmp/sp_n && /tmp/sp_n; echo $?
+./relicc build examples/struct_point.rl -o /tmp/sp_c --target c && /tmp/sp_c; echo $?
+
+./relicc build examples/enum_struct_payload.rl -o /tmp/e_n && /tmp/e_n; echo $?
+./relicc build examples/enum_struct_payload.rl -o /tmp/e_c --target c && /tmp/e_c; echo $?
+```
+
+## Bind (best-effort)
+
+```bash
+cat > /tmp/api.h << 'H'
+int add(int a, int b);
+int printf(const char *fmt, ...);
+H
+./relicc bind /tmp/api.h -o /tmp/api.rl
+cat /tmp/api.rl
+```
+
+Generated bindings are a starting point (variadic/complex C signatures/macros may require manual adjustment).
+
+## Tests
+
+```bash
+bash tests/smoke.sh
 bash tests/smoke_full.sh
 ```
+
+## Known limits
+
+- Native aggregate ABI is simplified (works for verified Relic-to-Relic cases).
+- Bind mapping is best-effort for complex C APIs/macros/variadics.
+- Stdlib is minimal (`std/core.rl`, `std/math.rl`, `std/io.rl`).
