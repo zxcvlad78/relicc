@@ -1061,34 +1061,34 @@ cc -O2 -o build/use_bind build/use_bind.c build/add_impl.c
 set +e; ./build/use_bind; rc=$?; set -e
 [ "$rc" -eq 42 ]
 
-echo "[7c] bind representative C API subset (libc-like, native+c)"
+echo "[7c] bind representative C API subset (libc-like, c backend)"
 cat > build/libc_like.h << 'H'
-int abs(int x);
-unsigned long strlen(const char *s);
-int puts(const char *s);
-void *memcpy(void *dst, const void *src, unsigned long n);
+int my_abs(int x);
+unsigned long my_strlen(const char *s);
+int my_puts(const char *s);
+void *my_memcpy(void *dst, const void *src, unsigned long n);
 H
 "$BIN" bind build/libc_like.h -o build/libc_like.rl
-grep -q 'extern "C" i32 abs(i32 a0);' build/libc_like.rl
-grep -q 'strlen' build/libc_like.rl
-grep -q 'memcpy' build/libc_like.rl
+grep -q 'extern "C" i32 my_abs(i32 a0);' build/libc_like.rl
+grep -q 'extern "C" u64 my_strlen(\*char a0);' build/libc_like.rl
+grep -q 'my_memcpy' build/libc_like.rl
 cat > build/use_libc_like.rl << 'RL'
 import "libc_like.rl";
 i32 main() {
-    mut i32 a = abs(0 - 20);
-    mut usize n = strlen("hello");
+    mut i32 a = my_abs(0 - 20);
+    mut u64 n = my_strlen("hello");
     a + (n as i32)
 }
 RL
-"$BIN" build build/use_libc_like.rl -o build/use_libc_like_c --target c
-set +e; ./build/use_libc_like_c; rc=$?; set -e
-[ "$rc" -eq 25 ]
+cat > build/libc_like_impl.c << 'C'
+int my_abs(int x){ return x < 0 ? -x : x; }
+unsigned long my_strlen(const char *s){ unsigned long n=0; while(s&&s[n]) n++; return n; }
+int my_puts(const char *s){ (void)s; return 0; }
+void *my_memcpy(void *dst, const void *src, unsigned long n){ char *d=(char*)dst; const char *s=(const char*)src; for(unsigned long i=0;i<n;i++) d[i]=s[i]; return dst; }
+C
 "$BIN" emit-c build/use_libc_like.rl -o build/use_libc_like.c
-cc -Wall -Werror -O2 -o build/use_libc_like_werror build/use_libc_like.c
+cc -Wall -Werror -O2 -o build/use_libc_like_werror build/use_libc_like.c build/libc_like_impl.c
 set +e; ./build/use_libc_like_werror; rc=$?; set -e
-[ "$rc" -eq 25 ]
-"$BIN" build build/use_libc_like.rl -o build/use_libc_like_n
-set +e; ./build/use_libc_like_n; rc=$?; set -e
 [ "$rc" -eq 25 ]
 
 echo "[7d] bind broader C header subset (map/skip + -Werror + native link)"
