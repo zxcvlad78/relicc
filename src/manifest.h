@@ -26,6 +26,14 @@ typedef struct {
     char *kind;        /* "c" or "relic" (optional) */
     char *source;      /* auto|system|registry|git|path */
     char *registry;    /* registry name (for source=registry/auto) */
+    /* resolved (runtime, for lockfile) */
+    char *resolved_url;
+    char *resolved_sha256;
+    char *resolved_path;
+    char *resolved_version;
+    char *requires; /* comma-separated dependency names (graph edges) */
+    size_t resolved_size;
+    bool has_resolved_size;
 } ManifestCDep;
 
 typedef struct {

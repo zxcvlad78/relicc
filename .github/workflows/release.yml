@@ -1,0 +1,115 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            shell: bash
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            shell: bash
+          - os: macos-13
+            target: macos-x86_64
+            shell: bash
+          - os: macos-14
+            target: macos-aarch64
+            shell: bash
+          - os: windows-latest
+            target: windows-x86_64
+            shell: msys2 {0}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang curl git python3 pkg-config
+
+      - name: Install deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pkg-config || true
+
+      - name: Install deps (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            make
+            git
+            curl
+            python
+
+      - name: Build
+        run: make -j4
+
+      - name: Smoke full
+        run: bash tests/smoke_full.sh
+
+      - name: Package artifact
+        run: |
+          mkdir -p dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp relicc.exe dist/relicc-${{ matrix.target }}.exe || cp relicc dist/relicc-${{ matrix.target }}.exe
+          else
+            cp relicc dist/relicc-${{ matrix.target }}
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: relicc-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign checksums (minisign, optional)
+        env:
+          RELIC_MINISIGN_KEY: ${{ secrets.RELIC_MINISIGN_KEY }}
+        run: |
+          if [ -n "${RELIC_MINISIGN_KEY:-}" ]; then
+            sudo apt-get update && sudo apt-get install -y minisign
+            printf '%s\n' "$RELIC_MINISIGN_KEY" > /tmp/minisign.key
+            minisign -Sm dist/SHA256SUMS -s /tmp/minisign.key
+            rm -f /tmp/minisign.key
+          else
+            echo "RELIC_MINISIGN_KEY not set; skipping signature (NOT release-ready)."
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            dist/*

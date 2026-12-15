@@ -27,6 +27,7 @@
 #include "codegen_c.h"
 #include "manifest.h"
 #include "platform.h"
+#include "pkg.h"
 
 static void usage(FILE *out) {
     fprintf(out,
@@ -41,7 +42,10 @@ static void usage(FILE *out) {
         "  relicc run [file.rl] [--target native|c]\n"
         "  relicc bind <header.h> -o <out.rl> [-I <dir> ...]\n"
         "  relicc init [name]\n"
-        "  relicc add <name> [--header H ...] [--pkg-config P] [--link L] [-I dir] [-L dir]\n",
+        "  relicc add <name> [--header H ...] [--pkg-config P] [--link L] [-I dir] [-L dir]\n"
+        "  relicc lock|fetch [--locked] [--update] [--offline]\n"
+        "  relicc tree\n"
+        "  relicc doctor\n",
         RELIC_NAME, RELIC_VERSION);
 }
 
@@ -641,6 +645,7 @@ static bool manifest_prepare_cdeps(const Manifest *m, ArgList *cc_args, ArgList 
         ManifestCDep *d = &m->c_deps[i];
         bool is_relic = (d->path || d->git || (d->kind && strcmp(d->kind,"relic")==0));
         if (is_relic) continue; /* relic crates handled separately */
+        if (d->resolved_path && d->resolved_path[0]) continue; /* resolved by pkg module */
 
         /* official-only: install and apply */
         if (source_is_official_only(d)) {
@@ -834,6 +839,9 @@ static bool project_ctx_load(ProjectCtx *p, const char *start_dir, bool required
     }
     free(m);
     p->has_manifest = true;
+    if (!pkg_prepare_manifest(&p->manifest, (PkgStrList*)&p->cc_args, (PkgStrList*)&p->link_args, (PkgStrList*)&p->bind_sources, (PkgStrList*)&p->shim_c_files, err, errsz)) return false;
+    /* make resolved registry package modules discoverable by import name */
+    for(size_t i=0;i<p->manifest.c_dep_count;i++){ ManifestCDep*d=&p->manifest.c_deps[i]; if(d->resolved_path && d->resolved_path[0]){ arglist_push(&p->import_dirs, d->resolved_path); char *bd = path_join2(d->resolved_path, "bind"); if(file_exists(bd)) arglist_push(&p->import_dirs, bd); free(bd); } }
     if (!manifest_prepare_cdeps(&p->manifest, &p->cc_args, &p->link_args, &p->bind_sources, &p->shim_c_files, err, errsz)) return false;
     {
         StrList seen; memset(&seen,0,sizeof(seen));
@@ -843,7 +851,6 @@ static bool project_ctx_load(ProjectCtx *p, const char *start_dir, bool required
         arglist_free(&relic_sources);
         for(size_t i=0;i<seen.count;i++) free(seen.items[i]); free(seen.items);
     }
-    write_lockfile(&p->manifest);
     return true;
 }
 
@@ -2602,6 +2609,12 @@ static int cmd_build_project_or_file(int argc, char **argv, bool run_mode) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(stderr); return 1; }
+    bool off=false,locked=false,upd=false;
+    for(int i=1;i<argc;i++){ if(strcmp(argv[i],"--offline")==0) off=true; if(strcmp(argv[i],"--locked")==0) locked=true; if(strcmp(argv[i],"--update")==0) upd=true; }
+    pkg_set_mode_flags(off,locked,upd);
+    if(off) setenv("RELIC_OFFLINE","1",1);
+    if(locked) setenv("RELIC_LOCKED","1",1);
+    if(upd) setenv("RELIC_UPDATE","1",1);
     const char *cmd = argv[1];
     if (strcmp(cmd,"help")==0||strcmp(cmd,"--help")==0||strcmp(cmd,"-h")==0) { usage(stdout); return 0; }
     if (strcmp(cmd,"version")==0||strcmp(cmd,"--version")==0) { printf("%s %s\n", RELIC_NAME, RELIC_VERSION); return 0; }
@@ -2645,6 +2658,36 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd,"run")==0) {
         return cmd_build_project_or_file(argc, argv, true);
+    }
+    if (strcmp(cmd,"lock")==0 || strcmp(cmd,"fetch")==0) {
+        char *mf = manifest_find(".");
+        if(!mf){ fprintf(stderr,"relicc: error: relic.toml not found\n"); return 1; }
+        Manifest m; manifest_init(&m); char err[512]; err[0]=0;
+        if(!manifest_load(mf,&m,err,sizeof(err))){ fprintf(stderr,"relicc: error: %s\n",err[0]?err:"failed to load manifest"); free(mf); return 1; }
+        PkgStrList cc={0}, ld={0}, bs={0}, sh={0};
+        bool ok = pkg_prepare_manifest(&m,&cc,&ld,&bs,&sh,err,sizeof(err));
+        pkg_strlist_free(&cc); pkg_strlist_free(&ld); pkg_strlist_free(&bs); pkg_strlist_free(&sh);
+        if(!ok){ fprintf(stderr,"relicc: error: %s\n", err[0]?err:"dependency resolution failed"); manifest_free(&m); free(mf); return 1; }
+        printf("OK: %s/relic.lock\n", m.dir?m.dir:".");
+        manifest_free(&m); free(mf); return 0;
+    }
+    if (strcmp(cmd,"tree")==0) {
+        char *mf = manifest_find("."); if(!mf){ fprintf(stderr,"relicc: error: relic.toml not found\n"); return 1; }
+        Manifest m; manifest_init(&m); char err[512]; err[0]=0;
+        if(!manifest_load(mf,&m,err,sizeof(err))){ fprintf(stderr,"relicc: error: %s\n",err[0]?err:"failed to load manifest"); free(mf); return 1; }
+        printf("%s %s\n", m.name?m.name:"(app)", m.version?m.version:"");
+        for(size_t i=0;i<m.c_dep_count;i++){ ManifestCDep*d=&m.c_deps[i]; printf("- %s", d->name); if(d->version&&d->version[0]) printf(" %s", d->version); printf(" (%s", d->source?d->source:"auto"); if(d->registry) printf(", registry=%s", d->registry); printf(")\n"); }
+        manifest_free(&m); free(mf); return 0;
+    }
+    if (strcmp(cmd,"doctor")==0) {
+        printf("relicc 0.1.0\n");
+        printf("cc: %s\n", system("cc --version >/dev/null 2>&1")==0?"ok":"missing");
+        printf("clang: %s\n", system("clang --version >/dev/null 2>&1")==0?"ok":"missing");
+        printf("git: %s\n", system("git --version >/dev/null 2>&1")==0?"ok":"missing");
+        printf("curl: %s\n", system("curl --version >/dev/null 2>&1")==0?"ok":"missing");
+        printf("pkg-config: %s\n", system("pkg-config --version >/dev/null 2>&1")==0?"ok":"missing");
+        const char*e=getenv("RELIC_REGISTRY"); printf("RELIC_REGISTRY: %s\n", e&&e[0]?e:"(unset)");
+        return 0;
     }
     if (strcmp(cmd,"bind")==0) {
         if (argc < 4) { fprintf(stderr,"relicc: error: usage: relicc bind <header.h> -o <out.rl> [-I <dir> ...]\n"); return 1; }

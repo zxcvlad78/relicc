@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RELICC="$ROOT/relicc"
+TMP="$(mktemp -d /tmp/relic_pkg_graph.XXXXXX)"
+cleanup(){ rm -rf "$TMP"; }
+trap cleanup EXIT
+
+mkdir -p "$TMP/index/v1/packages/mymath/1.0.0" "$TMP/index/v1/packages/mymath/1.1.0" "$TMP/index/v1/packages/libb/1.0.0" "$TMP/pkgm" "$TMP/pkgb"
+
+cat > "$TMP/pkgm/mymath.rl" << 'RL'
+pub i32 add(i32 a, i32 b) { return a + b; }
+RL
+printf 'schema = "1"\n' > "$TMP/pkgm/package.toml"
+tar -cf "$TMP/m.tar" -C "$TMP/pkgm" package.toml mymath.rl
+SHA_M=$(sha256sum "$TMP/m.tar" | awk '{print $1}')
+
+cat > "$TMP/pkgb/libb.rl" << 'RL'
+import mymath;
+pub i32 add2(i32 a, i32 b) { return mymath::add(a,b); }
+RL
+printf 'schema = "1"\n' > "$TMP/pkgb/package.toml"
+cat > "$TMP/pkgb/relic.toml" << 'TOML'
+[package]
+name = "libb"
+version = "1.0.0"
+[dependencies]
+mymath = "^1.0.0"
+TOML
+tar -cf "$TMP/b.tar" -C "$TMP/pkgb" package.toml libb.rl relic.toml
+SHA_B=$(sha256sum "$TMP/b.tar" | awk '{print $1}')
+
+cat > "$TMP/index/v1/packages/mymath/versions.json" << 'JSON'
+{"versions":["1.0.0","1.1.0","2.0.0"]}
+JSON
+cat > "$TMP/index/v1/packages/mymath/1.1.0/resolve.json" << JSON
+{"schema":"1","version":"1.1.0","url":"file://$TMP/m.tar","sha256":"$SHA_M"}
+JSON
+cat > "$TMP/index/v1/packages/libb/versions.json" << 'JSON'
+{"versions":["1.0.0"]}
+JSON
+cat > "$TMP/index/v1/packages/libb/1.0.0/resolve.json" << JSON
+{"schema":"1","version":"1.0.0","url":"file://$TMP/b.tar","sha256":"$SHA_B"}
+JSON
+
+mkdir -p "$TMP/proj/src"
+cat > "$TMP/proj/relic.toml" << TOML
+[package]
+name = "demo"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+libb = "1.0.0"
+TOML
+cat > "$TMP/proj/src/main.rl" << 'RL'
+import libb;
+i32 main() { return libb::add2(40, 2); }
+RL
+
+cd "$TMP/proj"
+"$RELICC" lock >"$TMP/lock.out" 2>&1
+grep -q 'lock_schema = 1' relic.lock
+grep -q 'name = "libb"' relic.lock
+grep -q 'name = "mymath"' relic.lock
+grep -q 'resolved_version = "1.1.0"' relic.lock
+grep -q 'requires = "mymath"' relic.lock
+grep -q "sha256 = \"$SHA_B\"" relic.lock
+grep -q "sha256 = \"$SHA_M\"" relic.lock
+cp relic.lock relic.lock.first
+"$RELICC" lock >"$TMP/lock2.out" 2>&1
+diff -u relic.lock.first relic.lock >"$TMP/lock.diff"
+
+set +e
+"$RELICC" run --offline --locked >"$TMP/run.out" 2>&1
+RC=$?
+set -e
+[ "$RC" = "42" ]
+
+# --locked without lock fails
+mkdir -p "$TMP/proj2/src"
+cp "$TMP/proj/relic.toml" "$TMP/proj2/relic.toml"
+cp "$TMP/proj/src/main.rl" "$TMP/proj2/src/main.rl"
+set +e
+(cd "$TMP/proj2" && "$RELICC" lock --locked >"$TMP/nolock.out" 2>&1)
+RC2=$?
+set -e
+[ "$RC2" != "0" ]
+grep -q "requires relic.lock" "$TMP/nolock.out"
+
+# transitive conflict fails (root requires ^2.0.0, libb requires ^1.0.0)
+mkdir -p "$TMP/index/v1/packages/mymath/2.0.0"
+cat > "$TMP/index/v1/packages/mymath/2.0.0/resolve.json" << JSON
+{"schema":"1","version":"2.0.0","url":"file://$TMP/m.tar","sha256":"$SHA_M"}
+JSON
+mkdir -p "$TMP/proj3/src"
+cat > "$TMP/proj3/relic.toml" << TOML
+[package]
+name = "demo3"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "^2.0.0"
+libb = "1.0.0"
+TOML
+cat > "$TMP/proj3/src/main.rl" << 'RL'
+import libb;
+i32 main() { return libb::add2(1, 2); }
+RL
+set +e
+(cd "$TMP/proj3" && "$RELICC" lock >"$TMP/conflict.out" 2>&1)
+RC3=$?
+set -e
+[ "$RC3" != "0" ]
+grep -q "transitive dependency conflict for 'mymath'" "$TMP/conflict.out"
+
+# index-git backend smoke (local git repo)
+mkdir -p "$TMP/gitrepo/v1/packages/mymath/1.1.0"
+cp "$TMP/index/v1/packages/mymath/versions.json" "$TMP/gitrepo/v1/packages/mymath/versions.json"
+cp "$TMP/index/v1/packages/mymath/1.1.0/resolve.json" "$TMP/gitrepo/v1/packages/mymath/1.1.0/resolve.json"
+(cd "$TMP/gitrepo" && git init -q && git add . && git -c user.email=t@t -c user.name=t commit -qm init)
+
+mkdir -p "$TMP/projgit/src"
+cat > "$TMP/projgit/relic.toml" << TOML
+[package]
+name = "demogit"
+version = "0.1.0"
+[registries.localgit]
+kind = "index-git"
+url = "$TMP/gitrepo"
+default = true
+[dependencies]
+mymath = "1.1.0"
+TOML
+cat > "$TMP/projgit/src/main.rl" << 'RL'
+import mymath;
+i32 main() { return mymath::add(40, 2); }
+RL
+(cd "$TMP/projgit" && "$RELICC" lock >"$TMP/gitlock.out" 2>&1)
+grep -q 'name = "mymath"' "$TMP/projgit/relic.lock"
+grep -q 'resolved_version = "1.1.0"' "$TMP/projgit/relic.lock"
+set +e
+(cd "$TMP/projgit" && "$RELICC" run --offline --locked >"$TMP/gitrun.out" 2>&1)
+RC4=$?
+set -e
+[ "$RC4" = "42" ]
+
+# bad resolve schema fails
+mkdir -p "$TMP/badindex/v1/packages/bad/1.0.0"
+cat > "$TMP/badindex/v1/packages/bad/versions.json" << 'JSON'
+{"versions":["1.0.0"]}
+JSON
+cat > "$TMP/badindex/v1/packages/bad/1.0.0/resolve.json" << JSON
+{"schema":"2","version":"1.0.0","url":"file://$TMP/m.tar","sha256":"$SHA_M"}
+JSON
+mkdir -p "$TMP/projbad/src"
+cat > "$TMP/projbad/relic.toml" << TOML
+[package]
+name = "bad"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/badindex"
+default = true
+[dependencies]
+bad = "1.0.0"
+TOML
+cat > "$TMP/projbad/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbad" && "$RELICC" lock >"$TMP/badschema.out" 2>&1)
+RC5=$?
+set -e
+[ "$RC5" != "0" ]
+grep -q "unsupported resolve schema" "$TMP/badschema.out"
+
+# bad lock schema fails
+mkdir -p "$TMP/projbadlock/src"
+cp "$TMP/proj/relic.toml" "$TMP/projbadlock/relic.toml"
+cp "$TMP/proj/src/main.rl" "$TMP/projbadlock/src/main.rl"
+cat > "$TMP/projbadlock/relic.lock" << 'LOCK'
+lock_schema = 2
+target = "native"
+LOCK
+set +e
+(cd "$TMP/projbadlock" && "$RELICC" lock --locked >"$TMP/badlock.out" 2>&1)
+RC7=$?
+set -e
+[ "$RC7" != "0" ]
+grep -q "unsupported lock schema" "$TMP/badlock.out"
+
+# index-http backend smoke (local python server)
+PORT_HTTP=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()")
+mkdir -p "$TMP/httpindex/v1/packages/mymath/1.1.0"
+cat > "$TMP/httpindex/v1/packages/mymath/versions.json" << 'JSON'
+{"versions":["1.1.0"]}
+JSON
+cat > "$TMP/httpindex/v1/packages/mymath/1.1.0/resolve.json" << JSON
+{"schema":"1","version":"1.1.0","url":"http://127.0.0.1:$PORT_HTTP/m.tar","sha256":"$SHA_M"}
+JSON
+mkdir -p "$TMP/projhttp/src"
+cat > "$TMP/projhttp/relic.toml" << TOML
+[package]
+name = "demohttp"
+version = "0.1.0"
+[registries.localhttp]
+kind = "index-http"
+url = "http://127.0.0.1:$PORT_HTTP/httpindex"
+default = true
+[dependencies]
+mymath = "1.1.0"
+TOML
+cat > "$TMP/projhttp/src/main.rl" << 'RL'
+import mymath;
+i32 main() { return mymath::add(40, 2); }
+RL
+
+python3 -m http.server "$PORT_HTTP" --bind 127.0.0.1 --directory "$TMP" >"$TMP/http.log" 2>&1 &
+SRV_PID=$!
+trap 'kill $SRV_PID 2>/dev/null || true; cleanup' EXIT
+sleep 0.2
+(cd "$TMP/projhttp" && "$RELICC" lock >"$TMP/httplock.out" 2>&1)
+grep -q 'name = "mymath"' "$TMP/projhttp/relic.lock"
+grep -q 'resolved_version = "1.1.0"' "$TMP/projhttp/relic.lock"
+set +e
+(cd "$TMP/projhttp" && "$RELICC" run --offline --locked >"$TMP/httprun.out" 2>&1)
+RC6=$?
+set -e
+[ "$RC6" = "42" ]
+kill $SRV_PID 2>/dev/null || true
+trap cleanup EXIT
+
+# bad lock requires unknown dep fails
+mkdir -p "$TMP/projbadreq/src"
+cp "$TMP/proj/relic.toml" "$TMP/projbadreq/relic.toml"
+cp "$TMP/proj/src/main.rl" "$TMP/projbadreq/src/main.rl"
+cp "$TMP/proj/relic.lock" "$TMP/projbadreq/relic.lock"
+python3 -c "p='$TMP/projbadreq/relic.lock'; s=open(p).read(); s=s.replace('requires = \"mymath\"','requires = \"ghost\"',1); open(p,'w').write(s)"
+set +e
+(cd "$TMP/projbadreq" && "$RELICC" lock --locked >"$TMP/badreq.out" 2>&1)
+RC8=$?
+set -e
+[ "$RC8" != "0" ]
+grep -q "requires unknown dep" "$TMP/badreq.out"
+
+echo "OK: pkg graph smoke"
+
+

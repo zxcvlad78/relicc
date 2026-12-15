@@ -2751,4 +2751,5 @@ set -e
 [ "$rc" -ne 0 ]
 grep -q "extern aggregate-by-value" build/agg_ssef32_bad.out
 
+bash "$(dirname "$0")/pkg_graph_smoke.sh"
 echo "ALL FULL TESTS PASSED"

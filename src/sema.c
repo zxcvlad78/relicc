@@ -112,15 +112,23 @@ static Type resolve_type(Ctx *c, TypeRef ref) {
     for (size_t i=0;i<c->sema->prog->structs.count;i++) {
         StructDecl *sd=c->sema->prog->structs.items[i];
         if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
-        if (ref.ns_len > 0) { if (!(sd->module_len==ref.ns_len && memcmp(sd->module?sd->module:"", ref.ns, ref.ns_len)==0)) continue; }
-        else { if (!(sd->module_len==0 || (sd->module_len==curmod_len && (curmod_len==0 || memcmp(sd->module,curmod,curmod_len)==0)))) continue; }
+        if (ref.ns_len > 0) {
+            if (!(sd->module_len==ref.ns_len && memcmp(sd->module?sd->module:"", ref.ns, ref.ns_len)==0)) continue;
+            if (!sd->is_pub) { diag_error(c->diag, ref.loc, "type '%.*s::%.*s' is private", (int)ref.ns_len, ref.ns, (int)ref.name_len, ref.name); return type_unknown(); }
+        } else {
+            if (!(sd->module_len==0 || (sd->module_len==curmod_len && (curmod_len==0 || memcmp(sd->module,curmod,curmod_len)==0)))) continue;
+        }
         return type_struct(ref.name, ref.name_len);
     }
     for (size_t i=0;i<c->sema->prog->enums.count;i++) {
         EnumDecl *ed=c->sema->prog->enums.items[i];
         if (!name_eq(ed->name, ed->name_len, ref.name, ref.name_len)) continue;
-        if (ref.ns_len > 0) { if (!(ed->module_len==ref.ns_len && memcmp(ed->module?ed->module:"", ref.ns, ref.ns_len)==0)) continue; }
-        else { if (!(ed->module_len==0 || (ed->module_len==curmod_len && (curmod_len==0 || memcmp(ed->module,curmod,curmod_len)==0)))) continue; }
+        if (ref.ns_len > 0) {
+            if (!(ed->module_len==ref.ns_len && memcmp(ed->module?ed->module:"", ref.ns, ref.ns_len)==0)) continue;
+            if (!ed->is_pub) { diag_error(c->diag, ref.loc, "type '%.*s::%.*s' is private", (int)ref.ns_len, ref.ns, (int)ref.name_len, ref.name); return type_unknown(); }
+        } else {
+            if (!(ed->module_len==0 || (ed->module_len==curmod_len && (curmod_len==0 || memcmp(ed->module,curmod,curmod_len)==0)))) continue;
+        }
         return type_enum(ref.name, ref.name_len);
     }
     return type_struct(ref.name, ref.name_len); /* unknown named */
@@ -152,12 +160,14 @@ static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args
     return buf;
 }
 
-static FuncDecl *find_func_decl(Sema *s, const char *name, size_t len, const char *ns, size_t ns_len, const char *curmod, size_t curmod_len) {
+static FuncDecl *find_func_decl(Sema *s, const char *name, size_t len, const char *ns, size_t ns_len, const char *curmod, size_t curmod_len, bool *out_private) {
+    if (out_private) *out_private = false;
     for (size_t i = 0; i < s->prog->funcs.count; i++) {
         FuncDecl *f = s->prog->funcs.items[i];
         if (!name_eq(f->name, f->name_len, name, len)) continue;
         if (ns_len > 0) {
             if (!(f->module_len==ns_len && memcmp(f->module?f->module:"", ns, ns_len)==0)) continue;
+            if (!f->is_pub && !(f->module_len==curmod_len && (curmod_len==0 || memcmp(f->module?f->module:"",curmod,curmod_len)==0))) { if (out_private) *out_private=true; continue; }
         } else {
             if (!(f->module_len==0 || (f->module_len==curmod_len && (curmod_len==0 || memcmp(f->module,curmod,curmod_len)==0)))) continue;
         }
@@ -217,6 +227,7 @@ static Type check_call(Ctx *c, Expr *e) {
             if (ensl > 0) mod_ok = (ed->module_len==ensl && memcmp(ed->module?ed->module:"",ens,ensl)==0);
             else mod_ok = (ed->module_len==0 || (ed->module_len==curmod2_len && (curmod2_len==0 || memcmp(ed->module,curmod2,curmod2_len)==0)));
             if (name_ok && mod_ok) {
+                if (ensl > 0 && !ed->is_pub) { diag_error(c->diag, e->loc, "enum '%.*s::%.*s' is private", (int)ensl, ens, (int)enl, en); return type_unknown(); }
                 const char *vn=e->as.call.callee->as.field.name; size_t vnl=e->as.call.callee->as.field.name_len;
                 for (size_t j=0;j<ed->variants.count;j++) {
                     EnumVariant *v=&ed->variants.items[j];
@@ -254,9 +265,17 @@ static Type check_call(Ctx *c, Expr *e) {
     size_t ns_len = e->as.call.callee->as.ident.ns_len;
     const char *curmod = (c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
     size_t curmod_len = c->cur_func ? c->cur_func->module_len : 0;
-    FuncDecl *decl = find_func_decl(c->sema, name, name_len, ns, ns_len, curmod, curmod_len);
+    bool priv=false;
+    FuncDecl *decl = find_func_decl(c->sema, name, name_len, ns, ns_len, curmod, curmod_len, &priv);
     if (!decl) {
-        diag_error(c->diag, e->loc, "unknown function '%.*s'", (int)name_len, name);
+        if (priv) {
+            if (ns_len>0) diag_error(c->diag, e->loc, "function '%.*s::%.*s' is private", (int)ns_len, ns, (int)name_len, name);
+            else diag_error(c->diag, e->loc, "function '%.*s' is private", (int)name_len, name);
+        } else if (ns_len>0) {
+            diag_error(c->diag, e->loc, "unknown function '%.*s::%.*s'", (int)ns_len, ns, (int)name_len, name);
+        } else {
+            diag_error(c->diag, e->loc, "unknown function '%.*s'", (int)name_len, name);
+        }
         // still check args
         for (size_t i = 0; i < e->as.call.args.count; i++) check_expr(c, e->as.call.args.items[i]);
         return type_i32();
@@ -491,9 +510,22 @@ static Type check_expr(Ctx *c, Expr *e) {
         case EXPR_STRUCT_LIT: {
             /* resolve struct type */
             Type st = type_struct(e->as.struct_lit.name, e->as.struct_lit.name_len);
+            bool found=false;
             for (size_t i=0;i<c->sema->prog->structs.count;i++) {
                 StructDecl *sd=c->sema->prog->structs.items[i];
-                if (name_eq(sd->name, sd->name_len, st.name, st.name_len)) { st = type_struct(sd->name, sd->name_len); break; }
+                if (!name_eq(sd->name, sd->name_len, e->as.struct_lit.name, e->as.struct_lit.name_len)) continue;
+                if (e->as.struct_lit.ns_len > 0) {
+                    if (!(sd->module_len==e->as.struct_lit.ns_len && memcmp(sd->module?sd->module:"", e->as.struct_lit.ns, e->as.struct_lit.ns_len)==0)) continue;
+                    if (!sd->is_pub) { diag_error(c->diag, e->loc, "struct '%.*s::%.*s' is private", (int)e->as.struct_lit.ns_len, e->as.struct_lit.ns, (int)e->as.struct_lit.name_len, e->as.struct_lit.name); return type_unknown(); }
+                } else {
+                    const char *curmod = (c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
+                    size_t curmod_len = c->cur_func ? c->cur_func->module_len : 0;
+                    if (!(sd->module_len==0 || (sd->module_len==curmod_len && (curmod_len==0 || memcmp(sd->module,curmod,curmod_len)==0)))) continue;
+                }
+                st = type_struct(sd->name, sd->name_len); found=true; break;
+            }
+            if (!found && e->as.struct_lit.ns_len>0) {
+                diag_error(c->diag, e->loc, "unknown struct '%.*s::%.*s'", (int)e->as.struct_lit.ns_len, e->as.struct_lit.ns, (int)e->as.struct_lit.name_len, e->as.struct_lit.name);
             }
             for (size_t i=0;i<e->as.struct_lit.fields.count;i++) {
                 FieldInit *fi=&e->as.struct_lit.fields.items[i];
@@ -527,7 +559,17 @@ static Type check_expr(Ctx *c, Expr *e) {
                     covered++;
                     EnumDecl *ed = NULL;
                     for (size_t ei=0; ei<c->sema->prog->enums.count; ei++) {
-                        if (name_eq(c->sema->prog->enums.items[ei]->name, c->sema->prog->enums.items[ei]->name_len, a->pat.name, a->pat.name_len)) { ed=c->sema->prog->enums.items[ei]; break; }
+                        EnumDecl *cand = c->sema->prog->enums.items[ei];
+                        if (!name_eq(cand->name, cand->name_len, a->pat.name, a->pat.name_len)) continue;
+                        if (a->pat.ns_len > 0) {
+                            if (!(cand->module_len==a->pat.ns_len && memcmp(cand->module?cand->module:"", a->pat.ns, a->pat.ns_len)==0)) continue;
+                            if (!cand->is_pub) { diag_error(c->diag, a->pat.loc, "enum '%.*s::%.*s' is private", (int)a->pat.ns_len, a->pat.ns, (int)a->pat.name_len, a->pat.name); }
+                        } else {
+                            const char *curmod = (c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
+                            size_t curmod_len = c->cur_func ? c->cur_func->module_len : 0;
+                            if (!(cand->module_len==0 || (cand->module_len==curmod_len && (curmod_len==0 || memcmp(cand->module,curmod,curmod_len)==0)))) continue;
+                        }
+                        ed=cand; break;
                     }
                     Type bind_t = type_i64();
                     if (ed) {

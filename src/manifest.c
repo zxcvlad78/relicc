@@ -48,7 +48,7 @@ static void cdep_free(ManifestCDep *d) {
     strlist_free(&d->headers);
     strlist_free(&d->link); strlist_free(&d->include_dirs); strlist_free(&d->lib_dirs);
     strlist_free(&d->cflags); strlist_free(&d->ldflags);
-    free(d->path); free(d->git); free(d->rev); free(d->tag); free(d->branch); free(d->kind); free(d->source); free(d->registry);
+    free(d->path); free(d->git); free(d->rev); free(d->tag); free(d->branch); free(d->kind); free(d->source); free(d->registry); free(d->resolved_url); free(d->resolved_sha256); free(d->resolved_path); free(d->resolved_version); free(d->requires);
 }
 
 static void reg_free(ManifestRegistry *r) {
