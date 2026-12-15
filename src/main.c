@@ -3,11 +3,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <errno.h>
+#include <ctype.h>
+#ifndef _WIN32
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
-#include <errno.h>
 #include <libgen.h>
+#else
+#include <direct.h>
+#include <io.h>
+#endif
 
 #include "version.h"
 #include "diag.h"
@@ -19,19 +25,23 @@
 #include "ir.h"
 #include "codegen_x64.h"
 #include "codegen_c.h"
+#include "manifest.h"
+#include "platform.h"
 
 static void usage(FILE *out) {
     fprintf(out,
         "%s %s - Relic compiler\n\n"
         "Usage:\n"
         "  relicc help\n"
-        "  relicc check <file.rl>\n"
+        "  relicc check [file.rl]\n"
         "  relicc emit-ir <file.rl>\n"
         "  relicc emit-asm <file.rl> [-o out.s]\n"
         "  relicc emit-c <file.rl> [-o out.c]\n"
-        "  relicc build <file.rl> -o <output> [--target native|c]\n"
-        "  relicc run <file.rl> [--target native|c]\n"
-        "  relicc bind <header.h> -o <out.rl>\n",
+        "  relicc build [file.rl] [-o <output>] [--target native|c]\n"
+        "  relicc run [file.rl] [--target native|c]\n"
+        "  relicc bind <header.h> -o <out.rl> [-I <dir> ...]\n"
+        "  relicc init [name]\n"
+        "  relicc add <name> [--header H ...] [--pkg-config P] [--link L] [-I dir] [-L dir]\n",
         RELIC_NAME, RELIC_VERSION);
 }
 
@@ -66,10 +76,18 @@ static char *path_join2(const char *a, const char *b) {
 
 static char *dirname_dup(const char *path) {
     char *tmp = strdup(path);
-    char *d = dirname(tmp);
-    char *r = strdup(d);
-    free(tmp);
-    return r;
+    if (!tmp) return NULL;
+    size_t n = strlen(tmp);
+    while (n > 0 && (tmp[n-1]=='/' || tmp[n-1]=='\\')) tmp[--n]=0;
+    char *sl = strrchr(tmp, '/');
+#ifdef _WIN32
+    char *bsl = strrchr(tmp, '\\');
+    if (!sl || (bsl && bsl > sl)) sl = bsl;
+#endif
+    if (!sl) { free(tmp); return strdup("."); }
+    if (sl == tmp) { sl[1]=0; return tmp; }
+    *sl = 0;
+    return tmp;
 }
 
 static char *module_to_relpath(const char *name, size_t len) {
@@ -81,9 +99,24 @@ static char *module_to_relpath(const char *name, size_t len) {
     return r;
 }
 
-static bool file_exists(const char *path) { return access(path, R_OK) == 0; }
+static bool file_exists(const char *path) { return plat_file_exists(path); }
 
-static char *resolve_import(const char *importer_path, const char *mod, size_t mod_len) {
+typedef struct {
+    char *src;
+    size_t src_len;
+    Arena arena;
+    Diag diag;
+    Lexer lx;
+    Parser parser;
+    Program prog;
+    Sema sema;
+    IRGen irgen;
+    bool ok;
+    StrList loaded;
+    StrList import_dirs;
+} CompileUnit;
+
+static char *resolve_import(CompileUnit *cu, const char *importer_path, const char *mod, size_t mod_len) {
     // if ends with .rl or contains /, treat as path
     bool looks_path = false;
     for (size_t i=0;i<mod_len;i++) if (mod[i]=='/' || mod[i]=='\\') looks_path = true;
@@ -103,24 +136,46 @@ static char *resolve_import(const char *importer_path, const char *mod, size_t m
     // try cwd relative
     if (file_exists(rel)) { free(p1); free(p2); return rel; }
     free(p2);
+    /* try extra import dirs (crate deps) */
+    for (size_t i=0;i<cu->import_dirs.count;i++) {
+        char *p3 = path_join2(cu->import_dirs.items[i], rel);
+        if (p3 && file_exists(p3)) { free(p1); free(rel); return p3; }
+        free(p3);
+        /* also try <dir>/src/<rel> */
+        char *srcdir = path_join2(cu->import_dirs.items[i], "src");
+        char *p4 = path_join2(srcdir, rel);
+        free(srcdir);
+        if (p4 && file_exists(p4)) { free(p1); free(rel); return p4; }
+        free(p4);
+        /* crate-name import: import mylib; -> <depdir>/src/lib.rl */
+        if (!looks_path && !has_ext) {
+            const char *base = strrchr(cu->import_dirs.items[i], '/');
+            base = base ? base+1 : cu->import_dirs.items[i];
+            if (strlen(base) == mod_len && memcmp(base, mod, mod_len) == 0) {
+                char *srcd = path_join2(cu->import_dirs.items[i], "src");
+                char *pl = path_join2(srcd, "lib.rl");
+                free(srcd);
+                if (pl && file_exists(pl)) { free(p1); free(rel); return pl; }
+                free(pl);
+                char *pl2 = path_join2(cu->import_dirs.items[i], "lib.rl");
+                if (pl2 && file_exists(pl2)) { free(p1); free(rel); return pl2; }
+                free(pl2);
+            }
+        }
+    }
+    /* fallback: C dep bind cache (e.g. import raylib; when raylib is a bound C dep) */
+    if (!looks_path && !has_ext) {
+        char namebuf[256]; size_t n = mod_len < sizeof(namebuf)-1 ? mod_len : sizeof(namebuf)-1;
+        memcpy(namebuf, mod, n); namebuf[n]=0;
+        char bindrel[512]; snprintf(bindrel,sizeof(bindrel), ".relicc/cache/bind_%s.rl", namebuf);
+        if (file_exists(bindrel)) { free(p1); free(rel); return strdup(bindrel); }
+    }
     /* return p1 as default (will fail to read with good error) */
     free(rel);
     return p1;
 }
 
-typedef struct {
-    char *src;
-    size_t src_len;
-    Arena arena;
-    Diag diag;
-    Lexer lx;
-    Parser parser;
-    Program prog;
-    Sema sema;
-    IRGen irgen;
-    bool ok;
-    StrList loaded;
-} CompileUnit;
+
 
 static void cu_init(CompileUnit *cu, const char *path) {
     memset(cu,0,sizeof(*cu));
@@ -131,6 +186,8 @@ static void cu_free(CompileUnit *cu) {
     if (cu->src) free(cu->src);
     for(size_t i=0;i<cu->loaded.count;i++) free(cu->loaded.items[i]);
     free(cu->loaded.items);
+    for(size_t i=0;i<cu->import_dirs.count;i++) free(cu->import_dirs.items[i]);
+    free(cu->import_dirs.items);
     arena_free(&cu->arena);
 }
 
@@ -139,8 +196,28 @@ static void cu_free(CompileUnit *cu) {
 typedef struct { char **items; size_t count; size_t cap; } SrcBufs;
 static void srcbufs_push(SrcBufs *b, char *s){ if(b->count+1>b->cap){size_t nc=b->cap?b->cap*2:8; b->items=(char**)realloc(b->items,nc*sizeof(char*)); b->cap=nc;} b->items[b->count++]=s; }
 
-static bool parse_and_merge(CompileUnit *cu, const char *path, Program *out, SrcBufs *bufs) {
-    char *real = realpath(path, NULL);
+static const char *import_default_ns(const char *path, size_t len) {
+    /* last segment, strip .rl; foo.bar -> bar */
+    const char *s = path;
+    for (const char *q=path; q<path+len; q++) { if (*q=='/'||*q=='\\') s=q+1; }
+    const char *end = path+len;
+    if ((size_t)(end-s) > 3 && memcmp(end-3, ".rl", 3)==0) end -= 3;
+    const char *dot = s;
+    for (const char *q=s; q<end; q++) if (*q=='.') dot=q+1;
+    return dot; /* NOTE: not null-terminated; length is (end-dot) */
+}
+static size_t import_default_ns_len(const char *path, size_t len) {
+    const char *s = path;
+    for (const char *q=path; q<path+len; q++) { if (*q=='/'||*q=='\\') s=q+1; }
+    const char *end = path+len;
+    if ((size_t)(end-s) > 3 && memcmp(end-3, ".rl", 3)==0) end -= 3;
+    const char *dot = s;
+    for (const char *q=s; q<end; q++) if (*q=='.') dot=q+1;
+    return (size_t)(end-dot);
+}
+
+static bool parse_and_merge(CompileUnit *cu, const char *path, Program *out, SrcBufs *bufs, const char *module_ns, size_t module_ns_len) {
+    char *real = plat_realpath(path);
     const char *key = real ? real : path;
     if (strlist_has(&cu->loaded, key)) { free(real); return true; }
     strlist_push(&cu->loaded, key);
@@ -159,25 +236,68 @@ static bool parse_and_merge(CompileUnit *cu, const char *path, Program *out, Src
     // load imports first (so deps available) - but simple merge is enough
     for (size_t i=0;i<sub.imports.count;i++) {
         ImportDecl *imp = &sub.imports.items[i];
-        char *resolved = resolve_import(path, imp->path, imp->path_len);
+        char *resolved = resolve_import(cu, path, imp->path, imp->path_len);
         if (!resolved) { diag_errorf(&cu->diag, "cannot resolve import '%.*s' from %s", (int)imp->path_len, imp->path, path); return false; }
-        bool ok = parse_and_merge(cu, resolved, out, bufs);
+        const char *ns = NULL;
+        size_t ns_len = 0;
+        bool is_quoted_path = (imp->path_len > 0 && (memchr(imp->path, '/', imp->path_len) || memchr(imp->path, '\\', imp->path_len) || (imp->path_len > 3 && memcmp(imp->path+imp->path_len-3, ".rl", 3)==0)));
+        if (imp->has_alias) {
+            ns = imp->alias; ns_len = imp->alias_len;
+        } else if (is_quoted_path) {
+            /* quoted/path import without alias: merge into local scope for ergonomics (bind/generated files) */
+            ns = ""; ns_len = 0;
+        } else {
+            /* module/crate import: manual namespace by default */
+            ns = import_default_ns(imp->path, imp->path_len);
+            ns_len = import_default_ns_len(imp->path, imp->path_len);
+        }
+        bool ok = parse_and_merge(cu, resolved, out, bufs, ns, ns_len);
         free(resolved);
         if (!ok) return false;
     }
 
-    // merge decls
-    for (size_t j=0;j<sub.structs.count;j++) structlist_push(&cu->arena, &out->structs, sub.structs.items[j]);
-    for (size_t j=0;j<sub.enums.count;j++) enumlist_push(&cu->arena, &out->enums, sub.enums.items[j]);
-    for (size_t j=0;j<sub.funcs.count;j++) funclist_push(&cu->arena, &out->funcs, sub.funcs.items[j]);
+    // merge decls (tag module)
+    for (size_t j=0;j<sub.structs.count;j++) { sub.structs.items[j]->module = module_ns; sub.structs.items[j]->module_len = module_ns_len; structlist_push(&cu->arena, &out->structs, sub.structs.items[j]); }
+    for (size_t j=0;j<sub.enums.count;j++) { sub.enums.items[j]->module = module_ns; sub.enums.items[j]->module_len = module_ns_len; enumlist_push(&cu->arena, &out->enums, sub.enums.items[j]); }
+    for (size_t j=0;j<sub.funcs.count;j++) { sub.funcs.items[j]->module = module_ns; sub.funcs.items[j]->module_len = module_ns_len; funclist_push(&cu->arena, &out->funcs, sub.funcs.items[j]); }
     return true;
 }
 
-static bool cu_load(CompileUnit *cu, const char *path) {
+static bool cu_load_ex(CompileUnit *cu, const char *path, char **extra_sources, size_t extra_count, char **import_dirs, size_t import_dir_count) {
     if (!ensure_rl(path)) { diag_errorf(&cu->diag, "expected .rl source file: %s", path); return false; }
+    for(size_t i=0;i<import_dir_count;i++) if(import_dirs[i]) strlist_push(&cu->import_dirs, import_dirs[i]);
     SrcBufs bufs; memset(&bufs,0,sizeof(bufs));
     Program prog; memset(&prog,0,sizeof(prog));
-    if (!parse_and_merge(cu, path, &prog, &bufs)) { for(size_t i=0;i<bufs.count;i++) free(bufs.items[i]); free(bufs.items); return false; }
+    for (size_t i=0;i<extra_count;i++) {
+        if (!extra_sources[i]) continue;
+        /* derive module namespace from crate dir name: .../<name>/src/lib.rl -> <name> */
+        const char *p = extra_sources[i];
+        const char *slash = strrchr(p,'/');
+        char modbuf[256]; modbuf[0]=0; const char *modns=NULL; size_t modnslen=0;
+        bool is_bind = (strstr(p, "/.relicc/cache/bind_") != NULL) || (strstr(p, "/bind/") != NULL) || (strstr(p, "\\.relicc\\cache\\bind_") != NULL);
+        if (slash && !is_bind) {
+            /* take parent dir name */
+            char *dir = dirname_dup(p);
+            char *base = strrchr(dir,'/');
+            const char *bn = base ? base+1 : dir;
+            /* if base is "src", go up one more */
+            if (strcmp(bn, "src")==0) {
+                char *dir2 = dirname_dup(dir);
+                char *base2 = strrchr(dir2,'/');
+                bn = base2 ? base2+1 : dir2;
+                snprintf(modbuf,sizeof(modbuf),"%s",bn);
+                free(dir2);
+            } else {
+                snprintf(modbuf,sizeof(modbuf),"%s",bn);
+            }
+            free(dir);
+            modns = modbuf; modnslen = strlen(modbuf);
+        } else if (is_bind) {
+            modns = ""; modnslen = 0; /* C binds are global */
+        }
+        if (!parse_and_merge(cu, extra_sources[i], &prog, &bufs, modns, modnslen)) { for(size_t k=0;k<bufs.count;k++) free(bufs.items[k]); free(bufs.items); return false; }
+    }
+    if (!parse_and_merge(cu, path, &prog, &bufs, "", 0)) { for(size_t i=0;i<bufs.count;i++) free(bufs.items[i]); free(bufs.items); return false; }
     cu->prog = prog;
     // keep source buffers alive (tokens/names point into them)
     if (bufs.count > 0) cu->src = bufs.items[0];
@@ -191,6 +311,556 @@ static bool cu_load(CompileUnit *cu, const char *path) {
     if (!irgen_build(&cu->irgen)) return false;
     cu->ok = true;
     return true;
+}
+
+static bool cu_load(CompileUnit *cu, const char *path) { return cu_load_ex(cu, path, NULL, 0, NULL, 0); }
+
+typedef struct { char **items; size_t count; size_t cap; } ArgList;
+static void arglist_push(ArgList *a, const char *s) {
+    if (!s || !*s) return;
+    if (a->count + 2 > a->cap) { size_t nc=a->cap?a->cap*2:16; char **ni=(char**)realloc(a->items,nc*sizeof(char*)); if(!ni) return; a->items=ni; a->cap=nc; }
+    a->items[a->count++] = strdup(s);
+    a->items[a->count] = NULL;
+}
+static void arglist_push_owned(ArgList *a, char *s) {
+    if (!s || !*s) { free(s); return; }
+    if (a->count + 2 > a->cap) { size_t nc=a->cap?a->cap*2:16; char **ni=(char**)realloc(a->items,nc*sizeof(char*)); if(!ni){ free(s); return; } a->items=ni; a->cap=nc; }
+    a->items[a->count++] = s;
+    a->items[a->count] = NULL;
+}
+static void arglist_free(ArgList *a) { for(size_t i=0;i<a->count;i++) free(a->items[i]); free(a->items); a->items=NULL; a->count=a->cap=0; }
+
+static void push_words_from_string(ArgList *a, const char *s) {
+    if (!s) return;
+    const char *p = s;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        size_t n = (size_t)(p - start);
+        char *w = (char*)malloc(n+1); if(!w) return;
+        memcpy(w,start,n); w[n]=0;
+        arglist_push_owned(a,w);
+    }
+}
+static char *run_capture(const char *cmd) { return plat_run_capture(cmd); }
+
+static bool pkg_config_query(const char *pkg, bool cflags, ArgList *out) {
+    const char *tool = getenv("PKG_CONFIG"); if (!tool || !*tool) tool = "pkg-config";
+    char *tmp = plat_make_temp_path(".txt");
+    if (!tmp) return false;
+    char *const argv[] = { (char*)tool, (char*)(cflags?"--cflags":"--libs"), (char*)pkg, NULL };
+    int rc = plat_run_argv_capture(argv, tmp);
+    if (rc != 0) { plat_unlink(tmp); free(tmp); return false; }
+    FILE *f = fopen(tmp, "rb");
+    if (!f) { plat_unlink(tmp); free(tmp); return false; }
+    char buf[8192]; size_t n = fread(buf,1,sizeof(buf)-1,f); buf[n]=0; fclose(f);
+    plat_unlink(tmp); free(tmp);
+    push_words_from_string(out, buf);
+    return true;
+}
+static int cmd_bind(const char *header, const char *out_path, char **include_dirs, size_t include_dir_count);
+
+static void ensure_dir(const char *path) {
+    (void)plat_mkdir_p(path);
+}
+
+static char *manifest_cache_dir(const Manifest *m) {
+    return path_join2(m->dir, ".relicc/cache");
+}
+
+static char *resolve_dep_path(const Manifest *m, const ManifestCDep *d) {
+    if (!d->path) return NULL;
+    if (d->path[0] == '/' || !m->dir) return strdup(d->path);
+    return path_join2(m->dir, d->path);
+}
+
+static char *dep_cache_git_dir(const Manifest *m, const ManifestCDep *d) {
+    char *base = path_join2(m->dir, ".relicc/deps/git");
+    ensure_dir(base);
+    /* simple name-based dir; good enough for MVP */
+    char *p = path_join2(base, d->name);
+    free(base);
+    return p;
+}
+
+static bool ensure_git_dep(const Manifest *m, const ManifestCDep *d, char *out_dir, size_t outsz, char *err, size_t errsz) {
+    char *dir = dep_cache_git_dir(m,d);
+    if (!dir) { if(err&&errsz) snprintf(err,errsz,"oom"); return false; }
+    if (!file_exists(dir)) {
+        ensure_dir(dir);
+        /* clone */
+        char *const argv[] = { "git", "clone", "--depth", "1", (char*)d->git, dir, NULL };
+        int rc = plat_run_process(argv);
+        if (rc != 0) { if(err&&errsz) snprintf(err,errsz,"git clone failed for dependency '%s'", d->name); free(dir); return false; }
+    }
+    /* checkout rev/tag/branch if specified */
+    const char *ref = d->rev ? d->rev : (d->tag ? d->tag : d->branch);
+    if (ref && ref[0]) {
+        /* run git -C dir fetch/checkout */
+        char *const fetch[] = { "git", "-C", dir, "fetch", "--depth", "1", "origin", (char*)ref, NULL };
+        (void)plat_run_process(fetch);
+        char *const co[] = { "git", "-C", dir, "checkout", (char*)ref, NULL };
+        int rc = plat_run_process(co);
+        if (rc != 0) { if(err&&errsz) snprintf(err,errsz,"git checkout failed for dependency '%s' (%s)", d->name, ref); free(dir); return false; }
+    }
+    snprintf(out_dir, outsz, "%s", dir);
+    free(dir);
+    return true;
+}
+
+static char *crate_entry_path(const char *crate_dir) {
+    /* prefer manifest entry, then src/lib.rl, then src/main.rl */
+    char *mf = path_join2(crate_dir, "relic.toml");
+    if (file_exists(mf)) {
+        Manifest m; char em[256]; em[0]=0;
+        if (manifest_load(mf, &m, em, sizeof(em))) {
+            const char *ent = m.entry ? m.entry : "src/lib.rl";
+            char *p = path_join2(crate_dir, ent);
+            manifest_free(&m); free(mf);
+            if (file_exists(p)) return p;
+            free(p);
+        } else {
+            manifest_free(&m);
+        }
+    }
+    free(mf);
+    char *lib = path_join2(crate_dir, "src/lib.rl");
+    if (file_exists(lib)) return lib;
+    free(lib);
+    char *mainp = path_join2(crate_dir, "src/main.rl");
+    if (file_exists(mainp)) return mainp;
+    free(mainp);
+    return NULL;
+}
+
+/* Collect Relic crate dep sources recursively. */
+static bool collect_relic_deps(const Manifest *m, ArgList *extra_sources, ArgList *import_dirs, StrList *seen, char *err, size_t errsz) {
+    for (size_t i=0;i<m->c_dep_count;i++) {
+        ManifestCDep *d = &m->c_deps[i];
+        bool is_relic = (d->path || d->git || (d->kind && strcmp(d->kind,"relic")==0));
+        if (!is_relic) continue;
+        char depdir[4096]; depdir[0]=0;
+        char *p = NULL;
+        if (d->path) {
+            p = resolve_dep_path(m,d);
+            if (!p) { if(err&&errsz) snprintf(err,errsz,"bad path for dependency '%s'", d->name); return false; }
+            snprintf(depdir,sizeof(depdir),"%s",p); free(p);
+        } else if (d->git) {
+            if (!ensure_git_dep(m,d,depdir,sizeof(depdir),err,errsz)) return false;
+        } else {
+            if (err&&errsz) snprintf(err,errsz,"relic dependency '%s' has no path/git", d->name);
+            return false;
+        }
+        char *real = plat_realpath(depdir);
+        if (strlist_has(seen, real?real:depdir)) { free(real); continue; }
+        strlist_push(seen, real?real:depdir);
+        free(real);
+
+        /* load dep manifest (for transitive deps) */
+        char *dmf = path_join2(depdir, "relic.toml");
+        if (file_exists(dmf)) {
+            Manifest dm; char em[256]; em[0]=0;
+            if (manifest_load(dmf, &dm, em, sizeof(em))) {
+                if (!collect_relic_deps(&dm, extra_sources, import_dirs, seen, err, errsz)) { manifest_free(&dm); free(dmf); return false; }
+                manifest_free(&dm);
+            }
+        }
+        free(dmf);
+
+        /* add import dirs */
+        arglist_push(import_dirs, depdir);
+        char *dep_src = path_join2(depdir, "src");
+        arglist_push(import_dirs, dep_src);
+        free(dep_src);
+
+        char *entry = crate_entry_path(depdir);
+        if (!entry) { if(err&&errsz) snprintf(err,errsz,"cannot find crate entry for dependency '%s' (%s)", d->name, depdir); return false; }
+        arglist_push(extra_sources, entry);
+        free(entry);
+    }
+    return true;
+}
+
+static const char *default_registry_url(void) {
+    const char *e = getenv("RELIC_REGISTRY");
+    if (e && e[0]) return e;
+    return "https://packages.relic-lang.org";
+}
+
+static char *json_get_string(const char *json, const char *key) {
+    char pat[256]; snprintf(pat,sizeof(pat),"\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return NULL;
+    p++;
+    while (*p==' '||*p=='\t'||*p=='\n'||*p=='\r') p++;
+    if (*p != '"') return NULL;
+    p++;
+    const char *e = strchr(p,'"');
+    if (!e) return NULL;
+    size_t n = (size_t)(e-p);
+    char *out = (char*)malloc(n+1); if(!out) return NULL;
+    memcpy(out,p,n); out[n]=0; return out;
+}
+
+static bool fetch_to_file(const char *url, const char *out_path) {
+    char *const argv[] = { "curl", "-fsSL", "-o", (char*)out_path, (char*)url, NULL };
+    return plat_run_process(argv) == 0;
+}
+
+static bool sha256_file_matches(const char *path, const char *expected) {
+    if (!expected || !expected[0]) return true; /* no checksum provided */
+    char *tmp = plat_make_temp_path(".sha");
+    if (!tmp) return false;
+    char cmd[2048];
+    snprintf(cmd,sizeof(cmd),"sha256sum '%s' > '%s' 2>/dev/null", path, tmp);
+    /* use sh -c for portability of redirect */
+    char *const argv[] = { "sh", "-c", cmd, NULL };
+    int rc = plat_run_process(argv);
+    if (rc != 0) { plat_unlink(tmp); free(tmp); return true; /* sha256sum may be missing; don't hard-fail MVP */ }
+    FILE *f=fopen(tmp,"rb"); if(!f){ plat_unlink(tmp); free(tmp); return false; }
+    char buf[256]; size_t n=fread(buf,1,sizeof(buf)-1,f); buf[n]=0; fclose(f);
+    plat_unlink(tmp); free(tmp);
+    char got[256]; got[0]=0; sscanf(buf, "%255s", got);
+    return strcmp(got, expected)==0;
+}
+
+static bool extract_archive(const char *archive, const char *out_dir) {
+    char cmd[4096];
+    snprintf(cmd,sizeof(cmd),"mkdir -p '%s' && tar -xf '%s' -C '%s' 2>/dev/null", out_dir, archive, out_dir);
+    char *const argv[] = { "sh", "-c", cmd, NULL };
+    if (plat_run_process(argv) == 0) return true;
+    /* fallback unzip */
+    snprintf(cmd,sizeof(cmd),"mkdir -p '%s' && unzip -oq '%s' -d '%s' 2>/dev/null", out_dir, archive, out_dir);
+    char *const argv2[] = { "sh", "-c", cmd, NULL };
+    return plat_run_process(argv2) == 0;
+}
+
+static char *official_cache_dir(const Manifest *m) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char *base = path_join2(home, ".cache/relicc/packages");
+        (void)plat_mkdir_p(base);
+        return base;
+    }
+    return path_join2(m->dir, ".relicc/packages");
+}
+
+static const char *platform_target_name(void) {
+#if defined(_WIN32)
+    return "windows-x86_64";
+#elif defined(__APPLE__)
+  #if defined(__aarch64__)
+    return "macos-aarch64";
+  #else
+    return "macos-x86_64";
+  #endif
+#else
+  #if defined(__aarch64__)
+    return "linux-aarch64";
+  #else
+    return "linux-x86_64";
+  #endif
+#endif
+}
+
+static bool install_official_dep(const Manifest *m, const ManifestCDep *d, const char *target, char *out_dir, size_t outsz, char *err, size_t errsz) {
+    const char *reg = (m->registry && m->registry[0]) ? m->registry : default_registry_url();
+    const char *ver = (d->version && d->version[0] && strcmp(d->version,"*")!=0) ? d->version : "latest";
+    const char *tgt = (target && target[0] && strcmp(target,"native")!=0 && strcmp(target,"c")!=0) ? target : platform_target_name();
+    char url[2048];
+    snprintf(url,sizeof(url),"%s/v1/packages/%s/%s/resolve?target=%s", reg, d->name, ver, tgt);
+    char *tmp = plat_make_temp_path(".json");
+    if (!tmp) { if(err&&errsz) snprintf(err,errsz,"temp file failed"); return false; }
+    if (!fetch_to_file(url, tmp)) { if(err&&errsz) snprintf(err,errsz,"failed to query registry: %s", url); plat_unlink(tmp); free(tmp); return false; }
+    FILE *f=fopen(tmp,"rb"); if(!f){ if(err&&errsz) snprintf(err,errsz,"cannot read registry response"); plat_unlink(tmp); free(tmp); return false; }
+    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    char *json=(char*)malloc((size_t)sz+1); if(!json){ fclose(f); plat_unlink(tmp); free(tmp); return false; }
+    fread(json,1,(size_t)sz,f); json[sz]=0; fclose(f); plat_unlink(tmp); free(tmp);
+    char *art_url = json_get_string(json, "url");
+    char *sha = json_get_string(json, "sha256");
+    free(json);
+    if (!art_url) { if(err&&errsz) snprintf(err,errsz,"registry response missing 'url' for %s", d->name); free(sha); return false; }
+    char *cache = official_cache_dir(m);
+    char pkgdir[1024]; snprintf(pkgdir,sizeof(pkgdir),"%s/%s/%s", cache, d->name, ver);
+    (void)plat_mkdir_p(pkgdir);
+    char *archive = plat_make_temp_path(".pkg");
+    if (!archive) { free(cache); free(art_url); free(sha); if(err&&errsz) snprintf(err,errsz,"temp file failed"); return false; }
+    if (!fetch_to_file(art_url, archive)) { if(err&&errsz) snprintf(err,errsz,"failed to download package: %s", art_url); plat_unlink(archive); free(archive); free(cache); free(art_url); free(sha); return false; }
+    if (!sha256_file_matches(archive, sha)) { if(err&&errsz) snprintf(err,errsz,"sha256 mismatch for %s", d->name); plat_unlink(archive); free(archive); free(cache); free(art_url); free(sha); return false; }
+    if (!extract_archive(archive, pkgdir)) { if(err&&errsz) snprintf(err,errsz,"failed to extract package for %s", d->name); plat_unlink(archive); free(archive); free(cache); free(art_url); free(sha); return false; }
+    plat_unlink(archive); free(archive); free(cache); free(art_url); free(sha);
+    snprintf(out_dir,outsz,"%s",pkgdir);
+    return true;
+}
+
+static void apply_official_package(const char *pkgdir, ManifestCDep *d, ArgList *cc_args, ArgList *link_args, ArgList *bind_sources) {
+    /* include/ */
+    char *inc = path_join2(pkgdir, "include");
+    if (file_exists(inc)) { char buf[1200]; snprintf(buf,sizeof(buf),"-I%s", inc); arglist_push(cc_args, buf); }
+    free(inc);
+    /* lib/ */
+    char *lib = path_join2(pkgdir, "lib");
+    if (file_exists(lib)) { char buf[1200]; snprintf(buf,sizeof(buf),"-L%s", lib); arglist_push(link_args, buf); }
+    free(lib);
+    /* bind .rl files */
+    char *binddir = path_join2(pkgdir, "bind");
+    /* if no bind dir, try package root */
+    const char *bd = file_exists(binddir) ? binddir : pkgdir;
+    /* pick bind/<name>.rl or any *.rl in bind dir */
+    char guess[1024]; snprintf(guess,sizeof(guess),"%s/%s.rl", bd, d->name);
+    if (file_exists(guess)) { arglist_push(bind_sources, guess); fprintf(stderr, "relicc: note: using official bind %s\n", guess); }
+    else {
+        /* try first .rl in dir via shell ls - not portable; just try common names */
+        char g2[1024]; snprintf(g2,sizeof(g2),"%s/bind.rl", bd);
+        if (file_exists(g2)) { arglist_push(bind_sources, g2); fprintf(stderr, "relicc: note: using official bind %s\n", g2); }
+        else { fprintf(stderr, "relicc: note: no bind found in %s\n", bd); }
+    }
+    /* add link flags */
+    char lbuf[1200]; snprintf(lbuf,sizeof(lbuf),"-l%s", d->name); arglist_push(link_args, lbuf);
+    if (bd == binddir) free(binddir);
+    /* link name default */
+    if (d->link.count == 0) manifest_strlist_push(&d->link, d->name);
+}
+
+static bool should_try_official(const ManifestCDep *d) {
+    const char *s = d->source ? d->source : "auto";
+    return strcmp(s, "official")==0 || strcmp(s, "auto")==0;
+}
+static bool source_is_official_only(const ManifestCDep *d) {
+    return d->source && strcmp(d->source, "official")==0;
+}
+
+/* Resolve deps into args and generate bind files. Returns false on hard error. */
+static bool manifest_prepare_cdeps(const Manifest *m, ArgList *cc_args, ArgList *link_args, ArgList *bind_sources, ArgList *shim_c_files, char *err, size_t errsz) {
+    (void)link_args;
+    for (size_t i=0;i<m->c_dep_count;i++) {
+        ManifestCDep *d = &m->c_deps[i];
+        bool is_relic = (d->path || d->git || (d->kind && strcmp(d->kind,"relic")==0));
+        if (is_relic) continue; /* relic crates handled separately */
+
+        /* official-only: install and apply */
+        if (source_is_official_only(d)) {
+            char pkgdir[4096]; pkgdir[0]=0;
+            if (!install_official_dep(m, d, m->target?m->target:"linux-x86_64", pkgdir, sizeof(pkgdir), err, errsz)) return false;
+            apply_official_package(pkgdir, d, cc_args, link_args, bind_sources);
+            continue;
+        }
+
+        ArgList pkg_cflags; memset(&pkg_cflags,0,sizeof(pkg_cflags));
+        ArgList pkg_libs; memset(&pkg_libs,0,sizeof(pkg_libs));
+        bool pkg_ok = true;
+        bool tried_pkg = false;
+        if (d->pkg_config && d->pkg_config[0]) {
+            tried_pkg = true;
+            if (!pkg_config_query(d->pkg_config, true, &pkg_cflags) || !pkg_config_query(d->pkg_config, false, &pkg_libs)) {
+                pkg_ok = false;
+            }
+        }
+        /* If no system integration info is provided and source allows official, try official package. */
+        bool has_system_hints = (d->pkg_config && d->pkg_config[0]) || d->header || d->headers.count>0 || d->link.count>0 || d->include_dirs.count>0 || d->lib_dirs.count>0;
+        if (!has_system_hints && should_try_official(d)) {
+            char pkgdir[4096]; pkgdir[0]=0;
+            char oerr[512]; oerr[0]=0;
+            if (install_official_dep(m, d, m->target?m->target:"linux-x86_64", pkgdir, sizeof(pkgdir), oerr, sizeof(oerr))) {
+                arglist_free(&pkg_cflags); arglist_free(&pkg_libs);
+                apply_official_package(pkgdir, d, cc_args, link_args, bind_sources);
+                continue;
+            }
+            /* if auto and official failed, fall back to normal (may fail later) */
+            if (source_is_official_only(d)) {
+                if (err&&errsz) snprintf(err,errsz,"official package resolve failed for '%s': %s", d->name, oerr[0]?oerr:"unknown error");
+                arglist_free(&pkg_cflags); arglist_free(&pkg_libs);
+                return false;
+            }
+        }
+        if (tried_pkg && !pkg_ok) {
+            if (should_try_official(d)) {
+                char pkgdir[4096]; pkgdir[0]=0;
+                char oerr[512]; oerr[0]=0;
+                if (install_official_dep(m, d, m->target?m->target:"linux-x86_64", pkgdir, sizeof(pkgdir), oerr, sizeof(oerr))) {
+                    arglist_free(&pkg_cflags); arglist_free(&pkg_libs);
+                    apply_official_package(pkgdir, d, cc_args, link_args, bind_sources);
+                    continue;
+                }
+                if (err&&errsz) snprintf(err,errsz,"pkg-config failed for '%s' and official fallback failed: %s", d->pkg_config, oerr[0]?oerr:"unknown error");
+            } else {
+                if (err&&errsz) snprintf(err,errsz,"pkg-config --cflags/libs failed for '%s'", d->pkg_config);
+            }
+            arglist_free(&pkg_cflags); arglist_free(&pkg_libs);
+            return false;
+        }
+        /* include dirs */
+        for(size_t j=0;j<d->include_dirs.count;j++){
+            const char *inc=d->include_dirs.items[j];
+            char buf[1200];
+            if (inc[0]=='/' || !m->dir) snprintf(buf,sizeof(buf),"-I%s",inc);
+            else { char *rp=path_join2(m->dir,inc); snprintf(buf,sizeof(buf),"-I%s",rp); free(rp); }
+            arglist_push(cc_args,buf);
+        }
+        /* pkg-config cflags (may include -I/-D etc) */
+        for(size_t j=0;j<pkg_cflags.count;j++) arglist_push(cc_args,pkg_cflags.items[j]);
+        for(size_t j=0;j<d->cflags.count;j++) arglist_push(cc_args,d->cflags.items[j]);
+
+        /* lib dirs */
+        for(size_t j=0;j<d->lib_dirs.count;j++){
+            const char *ld=d->lib_dirs.items[j];
+            char buf[1200];
+            if (ld[0]=='/' || !m->dir) snprintf(buf,sizeof(buf),"-L%s",ld);
+            else { char *rp=path_join2(m->dir,ld); snprintf(buf,sizeof(buf),"-L%s",rp); free(rp); }
+            arglist_push(link_args,buf);
+        }
+        /* libs */
+        for(size_t j=0;j<d->link.count;j++){ char buf[1024]; snprintf(buf,sizeof(buf),"-l%s",d->link.items[j]); arglist_push(link_args,buf); }
+        /* pkg-config libs */
+        for(size_t j=0;j<pkg_libs.count;j++) arglist_push(link_args,pkg_libs.items[j]);
+        for(size_t j=0;j<d->ldflags.count;j++) arglist_push(link_args,d->ldflags.items[j]);
+
+        /* auto-bind headers */
+        {
+            /* collect header list (headers[] or legacy header) */
+            size_t hcount = d->headers.count;
+            const char *single = (hcount==0 && d->header && d->header[0]) ? d->header : NULL;
+            if (hcount > 0 || single) {
+                char *cache = manifest_cache_dir(m);
+                ensure_dir(cache);
+                ArgList incs; memset(&incs,0,sizeof(incs));
+                for(size_t j=0;j<d->include_dirs.count;j++) {
+                    const char *inc = d->include_dirs.items[j];
+                    if (inc[0] == '/' || !m->dir) arglist_push(&incs, inc);
+                    else { char *p = path_join2(m->dir, inc); arglist_push_owned(&incs, p); }
+                }
+                for(size_t j=0;j<pkg_cflags.count;j++) {
+                    if (strncmp(pkg_cflags.items[j], "-I", 2)==0 && pkg_cflags.items[j][2]) arglist_push(&incs, pkg_cflags.items[j]+2);
+                }
+                for (size_t hi=0; hi < (hcount>0?hcount:1); hi++) {
+                    const char *hdr = (hcount>0) ? d->headers.items[hi] : single;
+                    if (!hdr || !hdr[0]) continue;
+                    char namebuf[512];
+                    if (hcount > 1) snprintf(namebuf,sizeof(namebuf),"%s/bind_%s_%zu.rl", cache, d->name, hi);
+                    else snprintf(namebuf,sizeof(namebuf),"%s/bind_%s.rl", cache, d->name);
+                    char *header_path = NULL;
+                    if (hdr[0] == '/' || !m->dir) {
+                        header_path = strdup(hdr);
+                    } else {
+                        char *rel = path_join2(m->dir, hdr);
+                        if (rel && file_exists(rel)) header_path = rel;
+                        else { free(rel); header_path = strdup(hdr); }
+                    }
+                    int brc = cmd_bind(header_path, namebuf, incs.items, incs.count);
+                    if (brc != 0) {
+                        bool recovered = false;
+                        if (should_try_official(d)) {
+                            char pkgdir[4096]; pkgdir[0]=0; char oerr[512]; oerr[0]=0;
+                            if (install_official_dep(m, d, m->target?m->target:"linux-x86_64", pkgdir, sizeof(pkgdir), oerr, sizeof(oerr))) {
+                                apply_official_package(pkgdir, d, cc_args, link_args, bind_sources);
+                                recovered = true;
+                                fprintf(stderr, "relicc: note: system bind failed for '%s', used official package fallback\n", d->name);
+                            } else {
+                                fprintf(stderr, "relicc: note: official fallback unavailable for '%s': %s\n", d->name, oerr[0]?oerr:"unknown");
+                            }
+                        }
+                        if (!recovered) { if(err&&errsz) snprintf(err,errsz,"bind failed for dependency '%s' (header %s)", d->name, hdr); free(header_path); free(cache); arglist_free(&incs); arglist_free(&pkg_cflags); arglist_free(&pkg_libs); return false; }
+                        free(header_path);
+                        /* skip adding failed bind output */
+                        continue;
+                    }
+                    free(header_path);
+                    arglist_push(bind_sources, namebuf);
+                    char shim[1024]; snprintf(shim,sizeof(shim),"%s.shim.c", namebuf);
+                    if (file_exists(shim)) arglist_push(shim_c_files, shim);
+                }
+                arglist_free(&incs);
+                free(cache);
+            }
+        }
+        arglist_free(&pkg_cflags); arglist_free(&pkg_libs);
+    }
+    return true;
+}
+
+typedef struct {
+    Manifest manifest;
+    bool has_manifest;
+    ArgList cc_args;
+    ArgList link_args;
+    ArgList bind_sources;
+    ArgList shim_c_files;
+    ArgList import_dirs;
+} ProjectCtx;
+
+static void project_ctx_free(ProjectCtx *p) {
+    if (p->has_manifest) manifest_free(&p->manifest);
+    arglist_free(&p->cc_args); arglist_free(&p->link_args); arglist_free(&p->bind_sources); arglist_free(&p->shim_c_files); arglist_free(&p->import_dirs);
+}
+
+static void write_lockfile(const Manifest *m) {
+    if (!m || !m->dir) return;
+    char *p = path_join2(m->dir, "relic.lock");
+    FILE *f = fopen(p, "w");
+    if (!f) { free(p); return; }
+    fprintf(f, "# relic.lock (generated)\n");
+    for (size_t i=0;i<m->c_dep_count;i++) {
+        ManifestCDep *d = &m->c_deps[i];
+        const char *src = d->source ? d->source : ( (d->path||d->git) ? "relic" : "auto");
+        fprintf(f, "\n[[dependency]]\n");
+        fprintf(f, "name = \"%s\"\n", d->name);
+        if (d->version) fprintf(f, "version = \"%s\"\n", d->version);
+        fprintf(f, "source = \"%s\"\n", src);
+        if (d->path) fprintf(f, "path = \"%s\"\n", d->path);
+        if (d->git) fprintf(f, "git = \"%s\"\n", d->git);
+        if (d->rev) fprintf(f, "rev = \"%s\"\n", d->rev);
+        if (d->tag) fprintf(f, "tag = \"%s\"\n", d->tag);
+        if (d->branch) fprintf(f, "branch = \"%s\"\n", d->branch);
+    }
+    fclose(f);
+    free(p);
+}
+
+static bool project_ctx_load(ProjectCtx *p, const char *start_dir, bool required, char *err, size_t errsz) {
+    memset(p,0,sizeof(*p));
+    char *m = manifest_find(start_dir);
+    if (!m) {
+        if (required) { if(err&&errsz) snprintf(err,errsz,"relic.toml not found"); return false; }
+        return true;
+    }
+    char emsg[512]; emsg[0]=0;
+    if (!manifest_load(m, &p->manifest, emsg, sizeof(emsg))) {
+        if(err&&errsz) snprintf(err,errsz,"%s",emsg[0]?emsg:"failed to load manifest");
+        free(m); return false;
+    }
+    free(m);
+    p->has_manifest = true;
+    if (!manifest_prepare_cdeps(&p->manifest, &p->cc_args, &p->link_args, &p->bind_sources, &p->shim_c_files, err, errsz)) return false;
+    {
+        StrList seen; memset(&seen,0,sizeof(seen));
+        ArgList relic_sources; memset(&relic_sources,0,sizeof(relic_sources));
+        if (!collect_relic_deps(&p->manifest, &relic_sources, &p->import_dirs, &seen, err, errsz)) { arglist_free(&relic_sources); for(size_t i=0;i<seen.count;i++) free(seen.items[i]); free(seen.items); return false; }
+        for(size_t i=0;i<relic_sources.count;i++) arglist_push(&p->bind_sources, relic_sources.items[i]);
+        arglist_free(&relic_sources);
+        for(size_t i=0;i<seen.count;i++) free(seen.items[i]); free(seen.items);
+    }
+    write_lockfile(&p->manifest);
+    return true;
+}
+
+static char *default_project_output(const Manifest *m) {
+    const char *name = (m && m->name && m->name[0]) ? m->name : "app";
+    const char *dir = (m && m->dir) ? m->dir : ".";
+    char *builddir = path_join2(dir, "build");
+    ensure_dir(builddir);
+    const char *exe = plat_exe_suffix();
+    size_t n = strlen(name) + strlen(exe) + 1;
+    char *namex = (char*)malloc(n);
+    if (!namex) { free(builddir); return NULL; }
+    snprintf(namex,n,"%s%s",name,exe);
+    char *out = path_join2(builddir, namex);
+    free(namex);
+    free(builddir);
+    return out;
 }
 
 static int cmd_check(const char *path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); if(ok) fprintf(stdout,"OK: %s\n", path); cu_free(&cu); return ok?0:1; }
@@ -485,50 +1155,105 @@ static int write_c(CompileUnit *cu, const char *out_path) {
 static int cmd_emit_asm(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if (has_unsupported_nested_aggregate_fields(&cu.prog, path)) { cu_free(&cu); return 1; } if (has_unsupported_extern_aggregate_abi(&cu.prog, path)) { cu_free(&cu); return 1; } if (has_unsupported_native_call_arity(&cu.irgen.ir, path)) { cu_free(&cu); return 1; } if(out_path) rc=write_asm(&cu,out_path); else rc=codegen_x64_emit(stdout,&cu.irgen.ir)?0:1; } cu_free(&cu); return rc; }
 static int cmd_emit_c(const char *path, const char *out_path) { CompileUnit cu; cu_init(&cu,path); bool ok=cu_load(&cu,path); int rc=1; if(ok){ if(out_path) rc=write_c(&cu,out_path); else rc=codegen_c_emit(stdout,&cu.prog,&cu.sema)?0:1; } cu_free(&cu); return rc; }
 
-static int run_process(char *const argv[]) {
-    pid_t pid=fork(); if(pid<0){ perror("fork"); return -1; }
-    if(pid==0){ execvp(argv[0],argv); perror("execvp"); _exit(127); }
-    int status=0; if(waitpid(pid,&status,0)<0){ perror("waitpid"); return -1; }
-    if(WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
+
+static int run_process(char *const argv[]) { return plat_run_process(argv); }
+
+
+
+static char *make_temp_path(const char *suffix) { return plat_make_temp_path(suffix); }
+
+typedef struct {
+    const char *input;
+    const char *output;
+    const char *target; /* native|c */
+    const char *cc;
+    char **extra_sources; size_t extra_source_count;
+    char **extra_cc_args; size_t extra_cc_arg_count;   /* both compile+link */
+    char **extra_link_args; size_t extra_link_arg_count; /* link only */
+    char **shim_c_files; size_t shim_c_file_count; /* generated C shims to compile/link */
+    char **import_dirs; size_t import_dir_count;
+} BuildOpts;
+
+static void ensure_parent_dir(const char *path) {
+    char *tmp = strdup(path);
+    if (!tmp) return;
+    char *d = dirname(tmp);
+    if (d && strcmp(d, ".") != 0) { (void)plat_mkdir_p(d); }
+    free(tmp);
 }
 
-static char *make_temp_path(const char *suffix) {
-    const char *tmp=getenv("TMPDIR"); if(!tmp||!*tmp) tmp="/tmp";
-    size_t n=strlen(tmp)+32+strlen(suffix); char *buf=(char*)malloc(n); if(!buf) return NULL;
-    snprintf(buf,n,"%s/relicc-XXXXXX%s", tmp, suffix);
-    int fd=mkstemps(buf,(int)strlen(suffix)); if(fd<0){ free(buf); return NULL; } close(fd); return buf;
-}
-
-static int cmd_build(const char *path, const char *out_path, const char *target) {
+static int cmd_build_opts(const BuildOpts *opt) {
+    const char *path = opt->input;
+    const char *out_path = opt->output;
+    const char *target = opt->target;
+    const char *cc = (opt->cc && opt->cc[0]) ? opt->cc : (getenv("CC") && getenv("CC")[0] ? getenv("CC") : "cc");
     if (!out_path) { fprintf(stderr, "relicc: error: build requires -o <output>\n"); return 1; }
+    ensure_parent_dir(out_path);
     CompileUnit cu; cu_init(&cu,path);
-    bool ok=cu_load(&cu,path); int rc=1;
+    bool ok=cu_load_ex(&cu, path, opt->extra_sources, opt->extra_source_count, opt->import_dirs, opt->import_dir_count); int rc=1;
     if (ok) {
         if (target && strcmp(target,"c")==0) {
             char *cpath = make_temp_path(".c");
             if(!cpath){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_c(&cu, cpath);
-            if (rc==0) { char *argv[]={"cc","-O2","-pipe","-o",(char*)out_path,cpath,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc); }
-            unlink(cpath); free(cpath);
+            if (rc==0) {
+                ArgList a; memset(&a,0,sizeof(a));
+                arglist_push(&a, cc);
+                arglist_push(&a, "-O2"); arglist_push(&a, "-pipe");
+                for(size_t i=0;i<opt->extra_cc_arg_count;i++) arglist_push(&a,opt->extra_cc_args[i]);
+                arglist_push(&a, "-o"); arglist_push(&a, out_path); arglist_push(&a, cpath);
+                for(size_t i=0;i<opt->shim_c_file_count;i++) if(opt->shim_c_files[i]) arglist_push(&a,opt->shim_c_files[i]);
+                for(size_t i=0;i<opt->extra_link_arg_count;i++) arglist_push(&a,opt->extra_link_args[i]);
+                rc=run_process(a.items);
+                if(rc!=0) fprintf(stderr,"relicc: error: C compile/link failed (cc exit %d)\n", rc);
+                arglist_free(&a);
+            }
+            plat_unlink(cpath); free(cpath);
         } else {
             if (has_unsupported_extern_aggregate_abi(&cu.prog, path)) { cu_free(&cu); return 1; }
             if (has_unsupported_native_call_arity(&cu.irgen.ir, path)) { cu_free(&cu); return 1; }
             char *asm_path = make_temp_path(".s");
             if(!asm_path){ fprintf(stderr,"relicc: error: failed to create temp file\n"); cu_free(&cu); return 1; }
             rc = write_asm(&cu, asm_path);
-            if (rc==0) { char *argv[]={"cc","-no-pie","-o",(char*)out_path,(char*)asm_path,NULL}; rc=run_process(argv); if(rc!=0) fprintf(stderr,"relicc: error: linker/assembler failed (cc exit %d)\n", rc); }
-            unlink(asm_path); free(asm_path);
+            if (rc==0) {
+                ArgList a; memset(&a,0,sizeof(a));
+                arglist_push(&a, cc);
+                arglist_push(&a, "-no-pie");
+                for(size_t i=0;i<opt->extra_cc_arg_count;i++) arglist_push(&a,opt->extra_cc_args[i]);
+                arglist_push(&a, "-o"); arglist_push(&a, out_path); arglist_push(&a, asm_path);
+                for(size_t i=0;i<opt->shim_c_file_count;i++) if(opt->shim_c_files[i]) arglist_push(&a,opt->shim_c_files[i]);
+                for(size_t i=0;i<opt->extra_link_arg_count;i++) arglist_push(&a,opt->extra_link_args[i]);
+                rc=run_process(a.items);
+                if(rc!=0) fprintf(stderr,"relicc: error: linker/assembler failed (cc exit %d)\n", rc);
+                arglist_free(&a);
+            }
+            plat_unlink(asm_path); free(asm_path);
         }
     }
     cu_free(&cu); return rc;
 }
 
-static int cmd_run(const char *path, const char *target) {
-    char *bin = make_temp_path(".out"); if(!bin){ fprintf(stderr,"relicc: error: failed to create temp file\n"); return 1; }
-    int rc = cmd_build(path, bin, target);
+static int cmd_build(const char *path, const char *out_path, const char *target) {
+    BuildOpts opt; memset(&opt,0,sizeof(opt));
+    opt.input=path; opt.output=out_path; opt.target=target; opt.cc="cc";
+    return cmd_build_opts(&opt);
+}
+
+static int cmd_run_opts(const BuildOpts *base) {
+    const char *suf = plat_exe_suffix();
+    char suffix[32]; snprintf(suffix,sizeof(suffix),"%s", (suf && suf[0]) ? suf : ".out");
+    char *bin = make_temp_path(suffix); if(!bin){ fprintf(stderr,"relicc: error: failed to create temp file\n"); return 1; }
+    BuildOpts opt = *base;
+    opt.output = bin;
+    int rc = cmd_build_opts(&opt);
     if (rc==0) { char *argv[]={bin,NULL}; rc=run_process(argv); }
-    unlink(bin); free(bin); return rc;
+    plat_unlink(bin); free(bin); return rc;
+}
+
+static int cmd_run(const char *path, const char *target) {
+    BuildOpts opt; memset(&opt,0,sizeof(opt));
+    opt.input=path; opt.target=target; opt.cc="cc";
+    return cmd_run_opts(&opt);
 }
 
 static void map_c_type(const char *c, char *out, size_t outsz);
@@ -1016,16 +1741,34 @@ static char *bind_next_top_comma(char *p) {
     return NULL;
 }
 
-static int cmd_bind(const char *header, const char *out_path) {
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd), "clang -Xclang -ast-dump=json -fsyntax-only \"%s\" 2>/dev/null", header);
-    FILE *p = popen(cmd, "r");
-    if (!p) { fprintf(stderr, "relicc: error: failed to run clang for bind\n"); return 1; }
+static int cmd_bind(const char *header, const char *out_path, char **include_dirs, size_t include_dir_count) {
+    /* Run clang AST dump via argv (cross-platform) and capture stdout to temp file. */
+    char *tmp_json = make_temp_path(".json");
+    if (!tmp_json) { fprintf(stderr, "relicc: error: failed to create temp file for bind\n"); return 1; }
+    ArgList argv; memset(&argv,0,sizeof(argv));
+    const char *clang = getenv("CLANG"); if (!clang || !*clang) clang = "clang";
+    arglist_push(&argv, clang);
+    arglist_push(&argv, "-Xclang"); arglist_push(&argv, "-ast-dump=json");
+    arglist_push(&argv, "-fsyntax-only");
+    for (size_t i=0; i<include_dir_count; i++) { arglist_push(&argv, "-I"); arglist_push(&argv, include_dirs[i]); }
+    arglist_push(&argv, header);
+    int prc = plat_run_argv_capture(argv.items, tmp_json);
+    arglist_free(&argv);
     /* read all */
+    FILE *p = fopen(tmp_json, "rb");
     char *buf=NULL; size_t cap=0, len=0; int ch;
-    while ((ch=fgetc(p))!=EOF) { if (len+2>cap){ cap=cap?cap*2:4096; buf=(char*)realloc(buf,cap); if(!buf){pclose(p); return 1;} } buf[len++]=(char)ch; }
+    if (p) {
+        while ((ch=fgetc(p))!=EOF) { if (len+2>cap){ cap=cap?cap*2:4096; buf=(char*)realloc(buf,cap); if(!buf){fclose(p); p=NULL; break;} } buf[len++]=(char)ch; }
+        if (p) fclose(p);
+    }
     if (buf) buf[len]=0;
-    int prc = pclose(p);
+    plat_unlink(tmp_json);
+    free(tmp_json);
+    if (prc != 0 && (!buf || len == 0)) {
+        fprintf(stderr, "relicc: error: bind failed for header '%s' (clang exit %d, no AST). Check header name/include paths/pkg-config.\n", header, prc);
+        free(buf);
+        return 1;
+    }
     FILE *out = stdout;
     FILE *shim = NULL;
     char shim_path[4096]; shim_path[0]=0;
@@ -1642,13 +2385,250 @@ static const char *get_flag(int argc, char **argv, const char *name) {
     for (int i=1;i<argc-1;i++) if (strcmp(argv[i], name)==0) return argv[i+1];
     return NULL;
 }
+static bool has_flag(int argc, char **argv, const char *name) {
+    for (int i=1;i<argc;i++) if (strcmp(argv[i], name)==0) return true;
+    return false;
+}
+static const char *get_flag_any(int argc, char **argv, const char *name, const char *name2) {
+    const char *v = get_flag(argc,argv,name); if (v) return v; return name2?get_flag(argc,argv,name2):NULL;
+}
+
+static void collect_flag_values(int argc, char **argv, const char *name, ArgList *out) {
+    for (int i=1;i<argc-1;i++) if (strcmp(argv[i], name)==0) arglist_push(out, argv[i+1]);
+}
+
+static int cmd_init(int argc, char **argv) {
+    const char *name = (argc >= 3 && argv[2][0] != '-') ? argv[2] : "app";
+    if (file_exists("relic.toml")) { fprintf(stderr, "relicc: error: relic.toml already exists\n"); return 1; }
+    ensure_dir("src");
+    if (!file_exists("src/main.rl")) {
+        FILE *f = fopen("src/main.rl", "w");
+        if (!f) { fprintf(stderr, "relicc: error: cannot create src/main.rl\n"); return 1; }
+        fprintf(f, "i32 main() {\n    0\n}\n");
+        fclose(f);
+    }
+    Manifest m; manifest_init(&m);
+    m.path = strdup("relic.toml"); m.dir = strdup(".");
+    m.name = strdup(name); m.version = strdup("0.1.0"); m.type = strdup("bin");
+    m.entry = strdup("src/main.rl"); m.target = strdup("native"); m.cc = strdup("cc");
+    char err[512]; err[0]=0;
+    if (!manifest_save(&m, err, sizeof(err))) { fprintf(stderr, "relicc: error: %s\n", err); manifest_free(&m); return 1; }
+    manifest_free(&m);
+    printf("Initialized Relic project '%s'\n", name);
+    return 0;
+}
+
+static int cmd_add(int argc, char **argv) {
+    /* relicc add <name> [--header H] [--link L] [--pkg-config P] [-I dir] [-L dir]
+       relicc add c <name> ... (compat) */
+    if (argc < 3) {
+        fprintf(stderr, "relicc: error: usage: relicc add <name> [--header H] [--link L] [--pkg-config P] [-I dir] [-L dir]\n");
+        return 1;
+    }
+    const char *name = NULL;
+    const char *ver_arg = NULL;
+    int argi = 2;
+    if (strcmp(argv[2], "c") == 0) {
+        if (argc < 4) { fprintf(stderr, "relicc: error: usage: relicc add c <name> [...]\n"); return 1; }
+        name = argv[3]; argi = 4;
+    } else {
+        name = argv[2]; argi = 3;
+    }
+    /* support: relicc add raylib@5.0  or  relicc add raylib 5.0 */
+    char namebuf2[256]; namebuf2[0]=0;
+    const char *at = strchr(name, '@');
+    if (at && at != name && at[1]) {
+        size_t nl = (size_t)(at - name);
+        if (nl < sizeof(namebuf2)) { memcpy(namebuf2, name, nl); namebuf2[nl]=0; name = namebuf2; ver_arg = at+1; }
+    } else if (argi < argc && argv[argi][0] != '-') {
+        /* next positional could be version */
+        char c = argv[argi][0];
+        if (isdigit((unsigned char)c) || c=='*' || c=='^' || c=='~') { ver_arg = argv[argi]; argi++; }
+    }
+    char *mfp = manifest_find(".");
+    Manifest m; bool loaded=false;
+    if (mfp) {
+        char err[512]; err[0]=0;
+        if (!manifest_load(mfp,&m,err,sizeof(err))) { fprintf(stderr,"relicc: error: %s\n", err); free(mfp); return 1; }
+        loaded=true;
+    } else {
+        /* create minimal manifest in cwd */
+        mfp = strdup("relic.toml");
+        manifest_init(&m);
+        m.path = strdup(mfp);
+        m.dir = strdup(".");
+        m.name = strdup("app");
+        m.version = strdup("0.1.0");
+        m.type = strdup("bin");
+        m.entry = strdup("src/main.rl");
+        m.target = strdup("native");
+        m.cc = strdup("cc");
+        loaded=true;
+    }
+    ManifestCDep *d = manifest_get_or_add_cdep(&m, name);
+    if (!d) { fprintf(stderr,"relicc: error: out of memory\n"); if(loaded) manifest_free(&m); free(mfp); return 1; }
+    const char *pkg = get_flag_any(argc,argv,"--pkg-config","--pkgconfig");
+    const char *link = get_flag_any(argc,argv,"--link","-l");
+    const char *pathdep = get_flag_any(argc,argv,"--path",NULL);
+    const char *gitdep = get_flag_any(argc,argv,"--git",NULL);
+    const char *rev = get_flag_any(argc,argv,"--rev",NULL);
+    const char *tag = get_flag_any(argc,argv,"--tag",NULL);
+    const char *branch = get_flag_any(argc,argv,"--branch",NULL);
+    const char *source = get_flag_any(argc,argv,"--source",NULL);
+    /* collect repeated --header */
+    for (int i=argi;i<argc-1;i++) {
+        if (strcmp(argv[i],"--header")==0) {
+            manifest_strlist_push(&d->headers, argv[i+1]);
+            free(d->header); d->header=strdup(argv[i+1]);
+        }
+    }
+    if (pkg) { free(d->pkg_config); d->pkg_config=strdup(pkg); }
+    if (link) manifest_strlist_push(&d->link, link);
+    if (pathdep) { free(d->path); d->path=strdup(pathdep); free(d->kind); d->kind=strdup("relic"); }
+    if (gitdep) { free(d->git); d->git=strdup(gitdep); free(d->kind); d->kind=strdup("relic"); }
+    if (rev) { free(d->rev); d->rev=strdup(rev); }
+    if (tag) { free(d->tag); d->tag=strdup(tag); }
+    if (branch) { free(d->branch); d->branch=strdup(branch); }
+    if (source) { free(d->source); d->source=strdup(source); }
+
+    /* smart defaults: "relicc add raylib" -> pkg-config + header guess (C/system dep) */
+    bool is_relic = (d->path || d->git || (d->kind && strcmp(d->kind,"relic")==0));
+    bool explicit_official = (d->source && strcmp(d->source,"official")==0);
+    if (!is_relic && !explicit_official && !d->pkg_config && d->headers.count==0 && d->link.count==0 && d->include_dirs.count==0 && d->lib_dirs.count==0) {
+        d->pkg_config = strdup(name);
+        char h[512]; snprintf(h,sizeof(h),"%s.h", name);
+        d->header = strdup(h);
+        manifest_strlist_push(&d->headers, h);
+        if (!d->kind) d->kind = strdup("c");
+    } else if (!is_relic) {
+        if (!d->header && d->pkg_config && d->headers.count==0) {
+            char h[512]; snprintf(h,sizeof(h),"%s.h", name);
+            d->header = strdup(h);
+            manifest_strlist_push(&d->headers, h);
+        }
+        if (!d->kind) d->kind = strdup("c");
+    }
+    if (ver_arg) { free(d->version); d->version = strdup(ver_arg); }
+    /* collect repeated -I / -L */
+    for (int i=argi;i<argc-1;i++) {
+        if (strcmp(argv[i],"-I")==0 || strcmp(argv[i],"--include-dir")==0) manifest_strlist_push(&d->include_dirs, argv[i+1]);
+        if (strcmp(argv[i],"-L")==0 || strcmp(argv[i],"--lib-dir")==0) manifest_strlist_push(&d->lib_dirs, argv[i+1]);
+        if (strcmp(argv[i],"--link")==0 || strcmp(argv[i],"-l")==0) manifest_strlist_push(&d->link, argv[i+1]);
+    }
+    char err[512]; err[0]=0;
+    if (!manifest_save(&m, err, sizeof(err))) { fprintf(stderr,"relicc: error: %s\n", err); manifest_free(&m); free(mfp); return 1; }
+    if (d->path || d->git || (d->kind && strcmp(d->kind,"relic")==0))
+        printf("Added dependency '%s' to %s\n", name, m.path);
+    else
+        printf("Added C dependency '%s' to %s\n", name, m.path);
+    manifest_free(&m); free(mfp);
+    return 0;
+}
+
+static int cmd_build_project_or_file(int argc, char **argv, bool run_mode) {
+    const char *outp = get_flag(argc, argv, "-o");
+    const char *target_cli = get_flag(argc, argv, "--target");
+    const char *input = NULL;
+    for (int i=2;i<argc;i++) {
+        if (argv[i][0]=='-') { /* skip flag value if known */ if ((strcmp(argv[i],"-o")==0||strcmp(argv[i],"--target")==0) && i+1<argc) i++; continue; }
+        input = argv[i]; break;
+    }
+    /* If input is a .rl file, keep old behavior but also load manifest for link flags if present. */
+    ProjectCtx ctx; char err[512]; err[0]=0;
+    if (input && ensure_rl(input)) {
+        /* load manifest from input dir if exists, but not required */
+        char *dir = dirname_dup(input);
+        if (!project_ctx_load(&ctx, dir, false, err, sizeof(err))) { fprintf(stderr,"relicc: error: %s\n", err); free(dir); return 1; }
+        free(dir);
+        BuildOpts opt; memset(&opt,0,sizeof(opt));
+        opt.input=input; opt.output=outp; opt.target=target_cli ? target_cli : (ctx.has_manifest?ctx.manifest.target:NULL);
+        opt.cc = (ctx.has_manifest && ctx.manifest.cc) ? ctx.manifest.cc : "cc";
+        opt.extra_sources = ctx.bind_sources.items; opt.extra_source_count = ctx.bind_sources.count;
+        opt.extra_cc_args = ctx.cc_args.items; opt.extra_cc_arg_count = ctx.cc_args.count;
+        opt.extra_link_args = ctx.link_args.items; opt.extra_link_arg_count = ctx.link_args.count;
+        opt.shim_c_files = ctx.shim_c_files.items; opt.shim_c_file_count = ctx.shim_c_files.count;
+        opt.import_dirs = ctx.import_dirs.items; opt.import_dir_count = ctx.import_dirs.count;
+        if (run_mode) { int rc = cmd_run_opts(&opt); project_ctx_free(&ctx); return rc; }
+        if (!outp) { fprintf(stderr,"relicc: error: build requires -o <output>\n"); project_ctx_free(&ctx); return 1; }
+        int rc = cmd_build_opts(&opt); project_ctx_free(&ctx); return rc;
+    }
+
+    /* project mode */
+    if (!project_ctx_load(&ctx, ".", true, err, sizeof(err))) {
+        /* fallback to src/main.rl for backward compat */
+        if (file_exists("src/main.rl")) {
+            memset(&ctx,0,sizeof(ctx));
+            BuildOpts opt; memset(&opt,0,sizeof(opt)); opt.input="src/main.rl"; opt.output=outp; opt.target=target_cli; opt.cc="cc";
+            if (run_mode) return cmd_run_opts(&opt);
+            if (!outp) { fprintf(stderr,"relicc: error: build requires -o <output>\n"); return 1; }
+            return cmd_build_opts(&opt);
+        }
+        fprintf(stderr,"relicc: error: %s\n", err[0]?err:"no input file and no relic.toml found");
+        return 1;
+    }
+    /* manifest project */
+    const char *entry = ctx.manifest.entry ? ctx.manifest.entry : "src/main.rl";
+    char *entry_path = path_join2(ctx.manifest.dir, entry);
+    char *out_owned = NULL;
+    if (!outp && !run_mode) { out_owned = default_project_output(&ctx.manifest); outp = out_owned; }
+    BuildOpts opt; memset(&opt,0,sizeof(opt));
+    opt.input = entry_path;
+    opt.output = outp;
+    opt.target = target_cli ? target_cli : ctx.manifest.target;
+    opt.cc = ctx.manifest.cc ? ctx.manifest.cc : "cc";
+    opt.extra_sources = ctx.bind_sources.items; opt.extra_source_count = ctx.bind_sources.count;
+    opt.import_dirs = ctx.import_dirs.items; opt.import_dir_count = ctx.import_dirs.count;
+    /* merge manifest build cflags/ldflags too */
+    ArgList cc_all; memset(&cc_all,0,sizeof(cc_all));
+    for(size_t i=0;i<ctx.cc_args.count;i++) arglist_push(&cc_all, ctx.cc_args.items[i]);
+    for(size_t i=0;i<ctx.manifest.cflags.count;i++) arglist_push(&cc_all, ctx.manifest.cflags.items[i]);
+    ArgList ld_all; memset(&ld_all,0,sizeof(ld_all));
+    for(size_t i=0;i<ctx.link_args.count;i++) arglist_push(&ld_all, ctx.link_args.items[i]);
+    for(size_t i=0;i<ctx.manifest.ldflags.count;i++) arglist_push(&ld_all, ctx.manifest.ldflags.items[i]);
+    opt.extra_cc_args = cc_all.items; opt.extra_cc_arg_count = cc_all.count;
+    opt.extra_link_args = ld_all.items; opt.extra_link_arg_count = ld_all.count;
+    opt.shim_c_files = ctx.shim_c_files.items; opt.shim_c_file_count = ctx.shim_c_files.count;
+    int rc;
+    if (run_mode) rc = cmd_run_opts(&opt);
+    else {
+        if (!outp) { fprintf(stderr,"relicc: error: build requires -o <output>\n"); rc=1; }
+        else rc = cmd_build_opts(&opt);
+    }
+    free(entry_path); free(out_owned);
+    arglist_free(&cc_all); arglist_free(&ld_all);
+    project_ctx_free(&ctx);
+    return rc;
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(stderr); return 1; }
     const char *cmd = argv[1];
     if (strcmp(cmd,"help")==0||strcmp(cmd,"--help")==0||strcmp(cmd,"-h")==0) { usage(stdout); return 0; }
     if (strcmp(cmd,"version")==0||strcmp(cmd,"--version")==0) { printf("%s %s\n", RELIC_NAME, RELIC_VERSION); return 0; }
-    if (strcmp(cmd,"check")==0) { if(argc!=3){fprintf(stderr,"relicc: error: check requires <file.rl>\n"); return 1;} return cmd_check(argv[2]); }
+    if (strcmp(cmd,"check")==0) {
+        const char *input = (argc >= 3 && argv[2][0] != '-') ? argv[2] : NULL;
+        if (!input) {
+            ProjectCtx ctx; char err[512]; err[0]=0;
+            if (project_ctx_load(&ctx, ".", false, err, sizeof(err)) && ctx.has_manifest) {
+                char *entry = path_join2(ctx.manifest.dir, ctx.manifest.entry?ctx.manifest.entry:"src/main.rl");
+                CompileUnit cu; cu_init(&cu, entry);
+                bool ok=cu_load_ex(&cu, entry, ctx.bind_sources.items, ctx.bind_sources.count, ctx.import_dirs.items, ctx.import_dirs.count);
+                if(ok) fprintf(stdout,"OK: %s\n", entry);
+                cu_free(&cu); free(entry); project_ctx_free(&ctx); return ok?0:1;
+            }
+            project_ctx_free(&ctx);
+            if (file_exists("src/main.rl")) input = "src/main.rl";
+        }
+        if(!input){fprintf(stderr,"relicc: error: check requires <file.rl> or relic.toml\n"); return 1;}
+        /* if manifest exists nearby, include its bind sources */
+        ProjectCtx ctx; char err[512]; err[0]=0;
+        char *dir = dirname_dup(input);
+        if (project_ctx_load(&ctx, dir, false, err, sizeof(err)) && ctx.has_manifest) {
+            CompileUnit cu; cu_init(&cu,input); bool ok=cu_load_ex(&cu,input,ctx.bind_sources.items,ctx.bind_sources.count, ctx.import_dirs.items, ctx.import_dirs.count); if(ok) fprintf(stdout,"OK: %s\n", input); cu_free(&cu); free(dir); project_ctx_free(&ctx); return ok?0:1;
+        }
+        free(dir); project_ctx_free(&ctx);
+        return cmd_check(input);
+    }
     if (strcmp(cmd,"emit-ir")==0) { if(argc!=3){fprintf(stderr,"relicc: error: emit-ir requires <file.rl>\n"); return 1;} return cmd_emit_ir(argv[2]); }
     if (strcmp(cmd,"emit-asm")==0) {
         if (argc==3) return cmd_emit_asm(argv[2], NULL);
@@ -1661,29 +2641,26 @@ int main(int argc, char **argv) {
         fprintf(stderr,"relicc: error: usage: relicc emit-c <file.rl> [-o out.c]\n"); return 1;
     }
     if (strcmp(cmd,"build")==0) {
-        const char *outp = get_flag(argc, argv, "-o");
-        const char *target = get_flag(argc, argv, "--target");
-        const char *input = NULL;
-        if (argc >= 3 && argv[2][0] != '-') input = argv[2];
-        if (!input) {
-            /* cargo-like: default src/main.rl */
-            if (access("src/main.rl", R_OK)==0) input = "src/main.rl";
-        }
-        if (!input) { fprintf(stderr,"relicc: error: usage: relicc build <file.rl> -o <output> [--target native|c]\n"); return 1; }
-        if (!outp) { fprintf(stderr,"relicc: error: build requires -o <output>\n"); return 1; }
-        return cmd_build(input, outp, target);
+        return cmd_build_project_or_file(argc, argv, false);
     }
     if (strcmp(cmd,"run")==0) {
-        const char *target = get_flag(argc, argv, "--target");
-        const char *input = (argc >= 3 && argv[2][0] != '-') ? argv[2] : NULL;
-        if (!input && access("src/main.rl", R_OK)==0) input = "src/main.rl";
-        if (!input) { fprintf(stderr,"relicc: error: run requires <file.rl> (or src/main.rl)\n"); return 1; }
-        return cmd_run(input, target);
+        return cmd_build_project_or_file(argc, argv, true);
     }
     if (strcmp(cmd,"bind")==0) {
-        if (argc < 4) { fprintf(stderr,"relicc: error: usage: relicc bind <header.h> -o <out.rl>\n"); return 1; }
+        if (argc < 4) { fprintf(stderr,"relicc: error: usage: relicc bind <header.h> -o <out.rl> [-I <dir> ...]\n"); return 1; }
         const char *outp = get_flag(argc, argv, "-o");
-        return cmd_bind(argv[2], outp);
+        ArgList incs; memset(&incs,0,sizeof(incs));
+        collect_flag_values(argc, argv, "-I", &incs);
+        collect_flag_values(argc, argv, "--include-dir", &incs);
+        int rc = cmd_bind(argv[2], outp, incs.items, incs.count);
+        arglist_free(&incs);
+        return rc;
+    }
+    if (strcmp(cmd,"init")==0) {
+        return cmd_init(argc, argv);
+    }
+    if (strcmp(cmd,"add")==0) {
+        return cmd_add(argc, argv);
     }
 
     fprintf(stderr, "relicc: error: unknown command '%s'\n", cmd);

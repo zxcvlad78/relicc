@@ -23,10 +23,11 @@
 - C backend codegen for structs/enums/match/pointers
 
 ## Tooling
-- `relicc check|emit-ir|emit-asm|emit-c|build|run|bind`
+- `relicc check|emit-ir|emit-asm|emit-c|build|run|bind|init|add`
 - `--target native|c`
 - module imports: `import foo.bar;` and `import "path.rl";`
 - cargo-like default: `src/main.rl`
+- project manifest: `relic.toml` (`relicc init/build/run/check`), C deps via `[dependencies.c]` (header bind + include/lib/link/pkg-config flags, compile-time only / no runtime overhead), `relicc add c ...`
 
 ## Bind (best-effort, hardened)
 - parses clang AST JSON and emits typed `extern "C"` declarations

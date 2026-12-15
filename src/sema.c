@@ -107,13 +107,21 @@ static Type resolve_type(Ctx *c, TypeRef ref) {
     if (name_is2(ref.name,ref.name_len,"isize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_ISIZE; t.name="isize"; t.name_len=5; return t; }
     if (name_is2(ref.name,ref.name_len,"usize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_USIZE; t.name="usize"; t.name_len=5; return t; }
     /* struct/enum lookup */
+    const char *curmod = (c && c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
+    size_t curmod_len = (c && c->cur_func) ? c->cur_func->module_len : 0;
     for (size_t i=0;i<c->sema->prog->structs.count;i++) {
         StructDecl *sd=c->sema->prog->structs.items[i];
-        if (name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) return type_struct(ref.name, ref.name_len);
+        if (!name_eq(sd->name, sd->name_len, ref.name, ref.name_len)) continue;
+        if (ref.ns_len > 0) { if (!(sd->module_len==ref.ns_len && memcmp(sd->module?sd->module:"", ref.ns, ref.ns_len)==0)) continue; }
+        else { if (!(sd->module_len==0 || (sd->module_len==curmod_len && (curmod_len==0 || memcmp(sd->module,curmod,curmod_len)==0)))) continue; }
+        return type_struct(ref.name, ref.name_len);
     }
     for (size_t i=0;i<c->sema->prog->enums.count;i++) {
         EnumDecl *ed=c->sema->prog->enums.items[i];
-        if (name_eq(ed->name, ed->name_len, ref.name, ref.name_len)) return type_enum(ref.name, ref.name_len);
+        if (!name_eq(ed->name, ed->name_len, ref.name, ref.name_len)) continue;
+        if (ref.ns_len > 0) { if (!(ed->module_len==ref.ns_len && memcmp(ed->module?ed->module:"", ref.ns, ref.ns_len)==0)) continue; }
+        else { if (!(ed->module_len==0 || (ed->module_len==curmod_len && (curmod_len==0 || memcmp(ed->module,curmod,curmod_len)==0)))) continue; }
+        return type_enum(ref.name, ref.name_len);
     }
     return type_struct(ref.name, ref.name_len); /* unknown named */
 }
@@ -144,10 +152,16 @@ static char *mangle_name(Arena *a, const char *name, size_t name_len, Type *args
     return buf;
 }
 
-static FuncDecl *find_func_decl(Sema *s, const char *name, size_t len) {
+static FuncDecl *find_func_decl(Sema *s, const char *name, size_t len, const char *ns, size_t ns_len, const char *curmod, size_t curmod_len) {
     for (size_t i = 0; i < s->prog->funcs.count; i++) {
         FuncDecl *f = s->prog->funcs.items[i];
-        if (name_eq(f->name, f->name_len, name, len)) return f;
+        if (!name_eq(f->name, f->name_len, name, len)) continue;
+        if (ns_len > 0) {
+            if (!(f->module_len==ns_len && memcmp(f->module?f->module:"", ns, ns_len)==0)) continue;
+        } else {
+            if (!(f->module_len==0 || (f->module_len==curmod_len && (curmod_len==0 || memcmp(f->module,curmod,curmod_len)==0)))) continue;
+        }
+        return f;
     }
     return NULL;
 }
@@ -188,13 +202,21 @@ static Type check_expr(Ctx *c, Expr *e);
 static void check_stmt(Ctx *c, Stmt *s);
 
 static Type check_call(Ctx *c, Expr *e) {
-    /* enum variant constructor: Option.Some(x) */
+    /* enum variant constructor: Option.Some(x) or ns::Option.Some(x) */
     if (e->as.call.callee->kind == EXPR_FIELD && e->as.call.callee->as.field.base->kind == EXPR_IDENT) {
         const char *en = e->as.call.callee->as.field.base->as.ident.name;
         size_t enl = e->as.call.callee->as.field.base->as.ident.len;
+        const char *ens = e->as.call.callee->as.field.base->as.ident.ns;
+        size_t ensl = e->as.call.callee->as.field.base->as.ident.ns_len;
+        const char *curmod2 = (c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
+        size_t curmod2_len = c->cur_func ? c->cur_func->module_len : 0;
         for (size_t i=0;i<c->sema->prog->enums.count;i++) {
             EnumDecl *ed=c->sema->prog->enums.items[i];
-            if (name_eq(ed->name, ed->name_len, en, enl)) {
+            bool name_ok = name_eq(ed->name, ed->name_len, en, enl);
+            bool mod_ok = false;
+            if (ensl > 0) mod_ok = (ed->module_len==ensl && memcmp(ed->module?ed->module:"",ens,ensl)==0);
+            else mod_ok = (ed->module_len==0 || (ed->module_len==curmod2_len && (curmod2_len==0 || memcmp(ed->module,curmod2,curmod2_len)==0)));
+            if (name_ok && mod_ok) {
                 const char *vn=e->as.call.callee->as.field.name; size_t vnl=e->as.call.callee->as.field.name_len;
                 for (size_t j=0;j<ed->variants.count;j++) {
                     EnumVariant *v=&ed->variants.items[j];
@@ -228,7 +250,11 @@ static Type check_call(Ctx *c, Expr *e) {
     }
     const char *name = e->as.call.callee->as.ident.name;
     size_t name_len = e->as.call.callee->as.ident.len;
-    FuncDecl *decl = find_func_decl(c->sema, name, name_len);
+    const char *ns = e->as.call.callee->as.ident.ns;
+    size_t ns_len = e->as.call.callee->as.ident.ns_len;
+    const char *curmod = (c->cur_func && c->cur_func->module) ? c->cur_func->module : "";
+    size_t curmod_len = c->cur_func ? c->cur_func->module_len : 0;
+    FuncDecl *decl = find_func_decl(c->sema, name, name_len, ns, ns_len, curmod, curmod_len);
     if (!decl) {
         diag_error(c->diag, e->loc, "unknown function '%.*s'", (int)name_len, name);
         // still check args

@@ -8,6 +8,8 @@
 
 typedef struct TypeRef {
     SrcLoc loc;
+    const char *ns;
+    size_t ns_len;
     const char *name;
     size_t name_len;
     bool is_ptr;
@@ -62,6 +64,7 @@ typedef struct {
 } FieldInit;
 typedef struct { FieldInit *items; size_t count; size_t cap; } FieldInitList;
 typedef struct {
+    const char *ns; size_t ns_len;
     const char *name; size_t name_len; // struct name
     FieldInitList fields;
 } StructLitExpr;
@@ -82,6 +85,7 @@ typedef enum {
 typedef struct {
     PatKind kind;
     SrcLoc loc;
+    const char *ns; size_t ns_len;          // namespace for enum type
     const char *name; size_t name_len;      // ident / enum name
     const char *variant; size_t variant_len; // variant
     const char *binding; size_t binding_len; // optional binding
@@ -116,7 +120,7 @@ struct Expr {
         long long int_lit;
         struct { double value; bool is_f32; } float_lit;
         bool bool_lit;
-        struct { const char *name; size_t len; } ident;
+        struct { const char *ns; size_t ns_len; const char *name; size_t len; } ident;
         struct { const char *value; size_t len; } str;
         UnaryExpr unary;
         BinaryExpr binary;
@@ -201,6 +205,7 @@ struct FuncDecl {
     bool is_generic;
     bool has_body;
     FuncSymbol *symbol;
+    const char *module; size_t module_len; /* namespace/module owner; empty = local */
 };
 
 typedef struct { FuncDecl **items; size_t count; size_t cap; } FuncList;
@@ -219,6 +224,7 @@ typedef struct {
     const char *name; size_t name_len;
     GenericParamList generic_params;
     StructFieldList fields;
+    const char *module; size_t module_len;
 } StructDecl;
 typedef struct { StructDecl **items; size_t count; size_t cap; } StructList;
 
@@ -237,12 +243,15 @@ typedef struct {
     const char *name; size_t name_len;
     GenericParamList generic_params;
     EnumVariantList variants;
+    const char *module; size_t module_len;
 } EnumDecl;
 typedef struct { EnumDecl **items; size_t count; size_t cap; } EnumList;
 
 typedef struct {
     SrcLoc loc;
     const char *path; size_t path_len; // module name/path
+    const char *alias; size_t alias_len; // optional namespace alias
+    bool has_alias;
 } ImportDecl;
 typedef struct { ImportDecl *items; size_t count; size_t cap; } ImportList;
 

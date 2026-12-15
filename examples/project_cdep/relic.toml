@@ -1,0 +1,10 @@
+[package]
+name = "project_cdep"
+version = "0.1.0"
+
+[build]
+entry = "src/main.rl"
+target = "native"
+
+[dependencies.c]
+add = { header = "c/add.h", include_dirs = ["c"], lib_dirs = ["c"], link = ["add2"] }

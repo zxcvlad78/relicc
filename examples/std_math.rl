@@ -1,5 +1,5 @@
 import std.math;
 
 i32 main() {
-    max(10, 20)
+    math::max(10, 20)
 }

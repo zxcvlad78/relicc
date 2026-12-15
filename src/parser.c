@@ -43,8 +43,14 @@ static TypeRef parse_type(Parser *p) {
         return t;
     }
     if (is_type_start(p->cur.kind) && p->cur.kind != TOK_STAR) {
-        t.name = p->cur.start; t.name_len = p->cur.len;
+        Token t0 = p->cur;
+        t.name = t0.start; t.name_len = t0.len;
         advance_p(p);
+        if (t0.kind == TOK_IDENT && match_p(p, TOK_COLONCOLON)) {
+            Token t1 = consume(p, TOK_IDENT, "expected type name after '::'");
+            t.ns = t0.start; t.ns_len = t0.len;
+            t.name = t1.start; t.name_len = t1.len;
+        }
         return t;
     }
     error_at_cur(p, "expected type");
@@ -185,9 +191,10 @@ static Expr *parse_expression(Parser *p) { return parse_assignment(p); }
 
 static bool token_text_eq(Token t, const char *s) { return t.len == strlen(s) && memcmp(t.start, s, t.len) == 0; }
 
-static Expr *parse_struct_lit(Parser *p, Token name_tok) {
+static Expr *parse_struct_lit(Parser *p, Token name_tok, Token ns_tok, bool has_ns) {
     // Name { field: expr, ... }  (only when looks like struct literal)
     Expr *e = ast_new_expr(p->arena, EXPR_STRUCT_LIT, name_tok.loc);
+    if (has_ns) { e->as.struct_lit.ns = ns_tok.start; e->as.struct_lit.ns_len = ns_tok.len; }
     e->as.struct_lit.name = name_tok.start; e->as.struct_lit.name_len = name_tok.len;
     consume(p, TOK_LBRACE, "expected '{' in struct literal");
     if (!check(p, TOK_RBRACE)) {
@@ -206,9 +213,14 @@ static Expr *parse_struct_lit(Parser *p, Token name_tok) {
 
 static bool looks_like_struct_lit(Parser *p) {
     // current is IDENT, next is '{' and then IDENT ':' (heuristic)
+    // also supports ns::Name { ... }
     if (p->cur.kind != TOK_IDENT) return false;
     Lexer saved=*p->lx; Token sc=p->cur, sp=p->prev; bool span=p->panic, she=p->had_error;
     advance_p(p); // ident
+    if (p->cur.kind == TOK_COLONCOLON) {
+        advance_p(p); // ::
+        if (p->cur.kind == TOK_IDENT) advance_p(p); else { *p->lx=saved; p->cur=sc; p->prev=sp; p->panic=span; p->had_error=she; return false; }
+    }
     bool ok = false;
     if (p->cur.kind == TOK_LBRACE) {
         advance_p(p); // {
@@ -230,6 +242,31 @@ static Pattern parse_pattern(Parser *p) {
     if (match_p(p, TOK_IDENT)) {
         Token t = p->prev;
         if (token_text_eq(t, "_")) { pat.kind=PAT_WILDCARD; return pat; }
+        // Qualified enum variant: ns::Enum.Variant(binding)
+        if (check(p, TOK_COLONCOLON)) {
+            Lexer saved=*p->lx; Token sc=p->cur, spv=p->prev; bool span=p->panic, she=p->had_error;
+            advance_p(p); // ::
+            bool ok = (p->cur.kind == TOK_IDENT);
+            if (ok) { advance_p(p); ok = (p->cur.kind == TOK_DOT); }
+            if (ok) { advance_p(p); ok = (p->cur.kind == TOK_IDENT); }
+            *p->lx=saved; p->cur=sc; p->prev=spv; p->panic=span; p->had_error=she;
+            if (ok) {
+                advance_p(p); // ::
+                Token en = consume(p, TOK_IDENT, "expected enum name after '::'");
+                consume(p, TOK_DOT, "expected '.' before variant name");
+                Token v = consume(p, TOK_IDENT, "expected variant name");
+                pat.kind = PAT_ENUM_VARIANT;
+                pat.ns = t.start; pat.ns_len = t.len;
+                pat.name = en.start; pat.name_len = en.len;
+                pat.variant = v.start; pat.variant_len = v.len;
+                if (match_p(p, TOK_LPAREN)) {
+                    Token b = consume(p, TOK_IDENT, "expected binding name");
+                    pat.binding = b.start; pat.binding_len = b.len; pat.has_binding = true;
+                    consume(p, TOK_RPAREN, "expected ')' after binding");
+                }
+                return pat;
+            }
+        }
         // Enum variant: Name.Variant or Name.Variant(binding)
         if (check(p, TOK_DOT)) {
             Lexer saved=*p->lx; Token sc=p->cur, spv=p->prev; bool span=p->panic, she=p->had_error;
@@ -302,10 +339,21 @@ static Expr *parse_primary(Parser *p) {
     }
     if (check(p, TOK_IDENT) && looks_like_struct_lit(p)) {
         Token name = p->cur; advance_p(p);
-        return parse_struct_lit(p, name);
+        Token ns; memset(&ns,0,sizeof(ns)); bool has_ns=false;
+        if (match_p(p, TOK_COLONCOLON)) { ns = name; has_ns=true; name = consume(p, TOK_IDENT, "expected type name after '::'"); }
+        return parse_struct_lit(p, name, ns, has_ns);
     }
     if (match_p(p, TOK_IDENT)) {
-        Expr *e=ast_new_expr(p->arena, EXPR_IDENT, p->prev.loc); e->as.ident.name=p->prev.start; e->as.ident.len=p->prev.len; return e;
+        Token t = p->prev;
+        Expr *e=ast_new_expr(p->arena, EXPR_IDENT, t.loc);
+        if (match_p(p, TOK_COLONCOLON)) {
+            Token name = consume(p, TOK_IDENT, "expected name after '::'");
+            e->as.ident.ns = t.start; e->as.ident.ns_len = t.len;
+            e->as.ident.name = name.start; e->as.ident.len = name.len;
+        } else {
+            e->as.ident.name = t.start; e->as.ident.len = t.len;
+        }
+        return e;
     }
     if (match_p(p, TOK_LPAREN)) {
         Expr *inner = parse_expression(p);
@@ -557,7 +605,7 @@ static EnumDecl *parse_enum(Parser *p, bool is_pub) {
 static ImportDecl parse_import(Parser *p) {
     Token it = consume(p, TOK_IMPORT, "expected 'import'");
     ImportDecl d; memset(&d,0,sizeof(d)); d.loc=it.loc;
-    // support import foo.bar; or import "path.rl";
+    // support import foo.bar; or import "path.rl"; optional: as alias
     if (match_p(p, TOK_STRING)) {
         Token s = p->prev;
         // strip quotes
@@ -572,6 +620,10 @@ static ImportDecl parse_import(Parser *p) {
             len = (size_t)((part.start + part.len) - start);
         }
         d.path = start; d.path_len = len;
+    }
+    if (match_p(p, TOK_AS)) {
+        Token a = consume(p, TOK_IDENT, "expected alias name after 'as'");
+        d.alias = a.start; d.alias_len = a.len; d.has_alias = true;
     }
     consume(p, TOK_SEMI, "expected ';' after import");
     return d;

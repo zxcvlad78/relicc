@@ -4,3 +4,5 @@ build/
 *.s
 /tmp/
 .DS_Store
+
+.relicc/
