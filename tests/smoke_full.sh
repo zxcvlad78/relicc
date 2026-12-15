@@ -1154,7 +1154,7 @@ import "libc2.rl";
 i32 main() {
     mut i32 a = abs(0 - 10);
     mut i32 b = atoi("7");
-    mut usize n = strlen("hello");
+    mut usize n = (strlen("hello") as usize);
     a + b + (n as i32)
 }
 RL
