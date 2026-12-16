@@ -575,6 +575,65 @@ RC_ZIPRUN=$?
 set -e
 [ "$RC_ZIPRUN" = "42" ]
 
+# zip with central dir order different from local order should be accepted
+python3 - "$TMP" <<'PYY'
+import zipfile, os, struct, sys
+tmp=sys.argv[1]
+p=os.path.join(tmp,'reorder.zip')
+# create zip with two files in local order A,B
+with zipfile.ZipFile(p,'w',zipfile.ZIP_STORED) as z:
+    z.writestr('a_lib.rl','pub i32 a(){ return 1; }\n')
+    z.writestr('package.toml','schema = "1"\n')
+b=bytearray(open(p,'rb').read())
+# locate central directory entries
+cd_start=b.find(b'PK\x01\x02')
+assert cd_start!=-1
+# find end of central dir (EOCD)
+eocd=b.find(b'PK\x05\x06')
+assert eocd!=-1
+cd=b[cd_start:eocd]
+# split into two entries
+entries=[]
+i=0
+while i < len(cd):
+    assert cd[i:i+4]==b'PK\x01\x02'
+    fnlen=struct.unpack('<H', cd[i+28:i+30])[0]
+    exlen=struct.unpack('<H', cd[i+30:i+32])[0]
+    cmlen=struct.unpack('<H', cd[i+32:i+34])[0]
+    sz=46+fnlen+exlen+cmlen
+    entries.append(bytes(cd[i:i+sz]))
+    i+=sz
+assert len(entries)==2
+# swap order B,A
+newcd=entries[1]+entries[0]
+nb=b[:cd_start]+newcd+b[eocd:]
+open(os.path.join(tmp,'reorder.zip'),'wb').write(nb)
+PYY
+SHA_REORD=$(sha256sum "$TMP/reorder.zip" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/reord/1.0.0" "$TMP/projreord/src"
+cat > "$TMP/index/v1/packages/reord/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/reord/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"reord", "version":"1.0.0", "url":"file://$TMP/reorder.zip", "sha256":"$SHA_REORD" }
+JSON
+cat > "$TMP/projreord/relic.toml" << TOML
+[package]
+name = "projreord"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+reord = "1.0.0"
+TOML
+cat > "$TMP/projreord/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+(cd "$TMP/projreord" && HOME="$TMP/homereord" "$RELICC" lock >"$TMP/reord.out" 2>&1)
+grep -q 'name = "reord"' "$TMP/projreord/relic.lock"
+
 
 # archive safety regressions (tar traversal/symlink rejected)
 mkdir -p "$TMP/badpkg" "$TMP/projbad/src"
