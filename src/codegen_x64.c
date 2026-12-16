@@ -163,8 +163,16 @@ static void emit_func(FILE *out, IRFunc *f) {
 
     int rax_temp = -1;
     int rax_local = -1;
+    bool dead_after_term = false;
     for (size_t i = 0; i < f->code.count; i++) {
         IRInst *ins = &f->code.items[i];
+        if (dead_after_term) {
+            if (ins->op == IR_OP_LABEL) {
+                dead_after_term = false;
+            } else {
+                continue;
+            }
+        }
         switch (ins->op) {
             case IR_OP_LABEL:
                 fprintf(out, "%s:\n", ins->label);
@@ -334,6 +342,7 @@ static void emit_func(FILE *out, IRFunc *f) {
             case IR_OP_JMP:
                 fprintf(out, "    jmp %s\n", ins->label);
                 rax_temp = -1; rax_local = -1;
+                dead_after_term = true;
                 break;
             case IR_OP_BRZ:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_used, temp_slot_map);
@@ -526,6 +535,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    movq %%rbp, %%rsp\n");
                 fprintf(out, "    popq %%rbp\n");
                 fprintf(out, "    ret\n");
+                dead_after_term = true;
                 break;
             case IR_OP_STORE_LOCAL:
                 emit_load_temp(out, f, ins->b, "%rax", &rax_temp, &rax_local, temp_used, temp_slot_map);
@@ -567,11 +577,13 @@ static void emit_func(FILE *out, IRFunc *f) {
         }
     }
 
-    // fallback return
-    fprintf(out, "    movq $0, %%rax\n");
-    fprintf(out, "    movq %%rbp, %%rsp\n");
-    fprintf(out, "    popq %%rbp\n");
-    fprintf(out, "    ret\n");
+    // fallback return (skip if function already terminated)
+    if (!dead_after_term) {
+        fprintf(out, "    movq $0, %%rax\n");
+        fprintf(out, "    movq %%rbp, %%rsp\n");
+        fprintf(out, "    popq %%rbp\n");
+        fprintf(out, "    ret\n");
+    }
     fprintf(out, ".size %s, .-%s\n\n", f->name, f->name);
     free(temp_used);
     free(temp_slot_map);
