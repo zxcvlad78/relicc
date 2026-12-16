@@ -3131,6 +3131,82 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
     free(slot_temp); free(lnames); free(has_fallthrough); free(has_edge); free(edge_conflict); free(edge_state);
 }
 
+static void ir_copyprop_movs(IRFunc *f) {
+    if (f->code.count == 0 || f->temp_count <= 0) return;
+    int n = f->temp_count;
+    int *def_count = (int*)calloc((size_t)n, sizeof(int));
+    int *rep = (int*)malloc(sizeof(int) * (size_t)n);
+    if (!def_count || !rep) { free(def_count); free(rep); return; }
+    for (int i=0;i<n;i++) rep[i]=i;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->dst < 0 || ins->dst >= n) continue;
+        switch (ins->op) {
+            case IR_OP_LABEL: case IR_OP_JMP: case IR_OP_BRZ: case IR_OP_BRNZ:
+            case IR_OP_RET: case IR_OP_STORE_LOCAL: case IR_OP_STORE_PTR:
+                break;
+            default:
+                def_count[ins->dst]++;
+                break;
+        }
+    }
+    /* build alias map from MOVs only for single-def dst and single-def src */
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_MOV && ins->dst >= 0 && ins->dst < n && ins->a >= 0 && ins->a < n) {
+            if (def_count[ins->dst] != 1) continue;
+            int src = ins->a;
+            int guard = 0;
+            while (src >= 0 && src < n && rep[src] != src && guard++ < 64) src = rep[src];
+            if (src >= 0 && src < n && src != ins->dst && def_count[src] == 1) rep[ins->dst] = src;
+        }
+    }
+    for (int i=0;i<n;i++) {
+        int r=i, guard=0;
+        while (r>=0 && r<n && rep[r]!=r && guard++<64) r=rep[r];
+        if (r>=0 && r<n) rep[i]=r;
+    }
+    #define R(x) do { if ((x)>=0 && (x)<n && rep[(x)]>=0 && rep[(x)]!=(x)) (x)=rep[(x)]; } while(0)
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        switch (ins->op) {
+            case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT:
+            case IR_OP_LOAD_PTR:
+            case IR_OP_F2I: case IR_OP_I2F:
+            case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                R(ins->a); break;
+            case IR_OP_STORE_LOCAL:
+                R(ins->b); break; /* a is local slot */
+            case IR_OP_STORE_PTR:
+                R(ins->a); R(ins->b); break;
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                R(ins->a); R(ins->b); break;
+            case IR_OP_BRZ: case IR_OP_BRNZ:
+                R(ins->a); break;
+            case IR_OP_RET:
+                R(ins->a); break;
+            case IR_OP_CALL:
+                for (size_t k=0;k<ins->arg_count;k++) { R(ins->args[k]); }
+                break;
+            default: break; /* LOAD_LOCAL/ADDR_LOCAL use slot in a */
+        }
+    }
+    #undef R
+    /* drop self-moves */
+    unsigned char *drop=(unsigned char*)calloc((size_t)f->code.count,1);
+    if (drop) {
+        for(size_t i=0;i<f->code.count;i++){ IRInst *ins=&f->code.items[i]; if(ins->op==IR_OP_MOV && ins->dst==ins->a) drop[i]=1; }
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w; free(drop);
+    }
+    free(def_count);
+    free(rep);
+}
+
 static void ir_dce_dead_store_local_block(IRFunc *f) {
     if (f->code.count == 0 || f->local_count <= 0) return;
     /* conservative: skip if any ADDR_LOCAL exists */
@@ -3682,12 +3758,14 @@ bool irgen_build(IRGen *g) {
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
         ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_forward_local_loads_blocks(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
         ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
