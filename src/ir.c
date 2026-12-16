@@ -3415,6 +3415,112 @@ static void ir_fold_bool_if_store_ret(IRFunc *f) {
     free(drop); free(def_idx); free(is_const); free(ival);
 }
 
+static void ir_fold_bool_diamond_store_ret(IRFunc *f) {
+    if (f->code.count < 8 || f->temp_count <= 0) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    int ntemps = f->temp_count;
+    int *def_idx = (int*)malloc(sizeof(int) * (size_t)ntemps);
+    if (!def_idx) { free(drop); return; }
+    for (int t=0;t<ntemps;t++) def_idx[t]=-1;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i]; int dst=-1;
+        switch(ins->op){
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+            case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_CALL: dst=ins->dst; break; default: dst=-1; break;
+        }
+        if (dst>=0 && dst<ntemps) def_idx[dst]=(int)i;
+    }
+    bool changed=false;
+    for (size_t i=0; i+7 < f->code.count; i++) {
+        IRInst *br=&f->code.items[i];
+        if (br->op!=IR_OP_BRZ && br->op!=IR_OP_BRNZ) continue;
+        IRInst *i1=&f->code.items[i+1]; /* imm */
+        IRInst *s1=&f->code.items[i+2]; /* store then */
+        IRInst *jm=&f->code.items[i+3]; /* jmp end */
+        IRInst *le=&f->code.items[i+4]; /* else label */
+        IRInst *i2=&f->code.items[i+5]; /* imm */
+        IRInst *s2=&f->code.items[i+6]; /* store else */
+        IRInst *lend=&f->code.items[i+7]; /* end label */
+        if (i1->op!=IR_OP_IMM || i2->op!=IR_OP_IMM) continue;
+        if (s1->op!=IR_OP_STORE_LOCAL || s2->op!=IR_OP_STORE_LOCAL) continue;
+        if (jm->op!=IR_OP_JMP || le->op!=IR_OP_LABEL || lend->op!=IR_OP_LABEL) continue;
+        if (!br->label || !le->label || strcmp(br->label, le->label)!=0) continue;
+        if (!jm->label || !lend->label || strcmp(jm->label, lend->label)!=0) continue;
+        if (s1->a!=s2->a || s1->b!=i1->dst || s2->b!=i2->dst) continue;
+        long long v_then = i1->imm, v_else = i2->imm;
+        if (!((v_then==1 && v_else==0) || (v_then==0 && v_else==1))) continue;
+        /* must be followed by load same local + ret */
+        if (i+9 >= f->code.count) continue;
+        IRInst *ld=&f->code.items[i+8];
+        IRInst *ret=&f->code.items[i+9];
+        if (ld->op!=IR_OP_LOAD_LOCAL || ld->a!=s1->a) continue;
+        if (ret->op!=IR_OP_RET || ret->a!=ld->dst) continue;
+        /* local used only by these stores/load (+ maybe an initial dead store) */
+        int stores=0, loads=0; bool bad=false;
+        for (size_t k=0;k<f->code.count;k++) {
+            IRInst *x=&f->code.items[k];
+            if (x->op==IR_OP_ADDR_LOCAL && x->a==s1->a) { bad=true; break; }
+            if (x->op==IR_OP_STORE_LOCAL && x->a==s1->a) stores++;
+            if (x->op==IR_OP_LOAD_LOCAL && x->a==s1->a) loads++;
+        }
+        if (bad || loads!=1 || (stores!=2 && stores!=3)) continue;
+        /* if 3 stores, the extra one must be an initial const store before i */
+        int init_store = -1;
+        if (stores==3) {
+            for (int j=(int)i-1;j>=0;j--) {
+                IRInst *pj=&f->code.items[j];
+                if (pj->op==IR_OP_LABEL||pj->op==IR_OP_JMP||pj->op==IR_OP_BRZ||pj->op==IR_OP_BRNZ||pj->op==IR_OP_RET) break;
+                if (pj->op==IR_OP_STORE_LOCAL && pj->a==s1->a) { init_store=j; break; }
+                if (pj->op==IR_OP_LOAD_LOCAL && pj->a==s1->a) { bad=true; break; }
+                if (pj->op==IR_OP_CALL) { bad=true; break; }
+            }
+            if (bad || init_store<0) continue;
+            /* drop init store */
+        }
+        /* label refs: else only from br, end only from jmp */
+        int refs_else=0, refs_end=0;
+        for (size_t k=0;k<f->code.count;k++){ IRInst *x=&f->code.items[k]; if((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ)&&x->label){ if(strcmp(x->label,le->label)==0) refs_else++; if(strcmp(x->label,lend->label)==0) refs_end++; } }
+        if (refs_else!=1 || refs_end!=1) continue;
+        /* cond must be bool */
+        if (br->a < 0 || br->a >= ntemps || def_idx[br->a] < 0) continue;
+        IROp cop = f->code.items[(size_t)def_idx[br->a]].op;
+        bool cond_is_bool = (cop==IR_OP_EQ||cop==IR_OP_NE||cop==IR_OP_LT||cop==IR_OP_LE||cop==IR_OP_GT||cop==IR_OP_GE||
+                              cop==IR_OP_FEQ||cop==IR_OP_FNE||cop==IR_OP_FLT||cop==IR_OP_FLE||cop==IR_OP_FGT||cop==IR_OP_FGE||cop==IR_OP_NOT);
+        if (!cond_is_bool) continue;
+        bool result_is_cond=false, result_is_not_cond=false;
+        if (br->op == IR_OP_BRZ) {
+            /* cond!=0 => fallthrough => then value; cond==0 => else value */
+            if (v_then==1 && v_else==0) { result_is_cond=true; result_is_not_cond=false; }
+            else if (v_then==0 && v_else==1) { result_is_cond=false; result_is_not_cond=true; }
+            else continue;
+        } else {
+            /* brnz: cond!=0 => else value; cond==0 => then value */
+            if (v_then==1 && v_else==0) { result_is_cond=false; result_is_not_cond=true; }
+            else if (v_then==0 && v_else==1) { result_is_cond=true; result_is_not_cond=false; }
+            else continue;
+        }
+        IRInst repl; memset(&repl,0,sizeof(repl));
+        if (result_is_cond) { repl.op=IR_OP_MOV; repl.dst=ld->dst; repl.a=br->a; }
+        else { repl.op=IR_OP_NOT; repl.dst=ld->dst; repl.a=br->a; }
+        if (init_store>=0) drop[init_store]=1;
+        drop[i]=1; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; drop[i+4]=1; drop[i+5]=1; drop[i+6]=1; drop[i+7]=1; drop[i+8]=1;
+        f->code.items[i+8]=repl; drop[i+8]=0; /* keep replacement */
+        changed=true;
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop); free(def_idx);
+}
+
 static void ir_fold_same_return_branch(IRFunc *f) {
     if (f->code.count < 4) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -4756,6 +4862,7 @@ bool irgen_build(IRGen *g) {
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
         ir_fold_bool_if_store_ret(&g->ir.funcs.items[i]);
+        ir_fold_bool_diamond_store_ret(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
