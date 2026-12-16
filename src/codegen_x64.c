@@ -393,6 +393,9 @@ static void emit_func(FILE *out, IRFunc *f) {
     int seed_rax_local = -1;
     bool gp_live[6] = {true,true,true,true,true,true};
     bool fp_live[8] = {true,true,true,true,true,true,true,true};
+    int ret_count = 0;
+    for (size_t ri=0; ri<f->code.count; ri++) if (f->code.items[ri].op == IR_OP_RET) ret_count++;
+    bool shared_epilogue = ((frame > 0 || leaf_align) && ret_count > 1);
     for (size_t i = 0; i < f->code.count; i++) {
         IRInst *ins = &f->code.items[i];
         if (dead_after_term) {
@@ -1077,13 +1080,17 @@ static void emit_func(FILE *out, IRFunc *f) {
                 } else {
                     fprintf(out, "    xorl %%eax, %%eax\n");
                 }
-                if (frame > 0) {
-                    fprintf(out, "    movq %%rbp, %%rsp\n");
-                    fprintf(out, "    popq %%rbp\n");
-                } else if (leaf_align) {
-                    fprintf(out, "    addq $8, %%rsp\n");
+                if (shared_epilogue) {
+                    fprintf(out, "    jmp .Lret_%s\n", f->name);
+                } else {
+                    if (frame > 0) {
+                        fprintf(out, "    movq %%rbp, %%rsp\n");
+                        fprintf(out, "    popq %%rbp\n");
+                    } else if (leaf_align) {
+                        fprintf(out, "    addq $8, %%rsp\n");
+                    }
+                    fprintf(out, "    ret\n");
                 }
-                fprintf(out, "    ret\n");
                 dead_after_term = true;
                 break;
             case IR_OP_STORE_LOCAL:
@@ -1230,6 +1237,20 @@ static void emit_func(FILE *out, IRFunc *f) {
     // fallback return (skip if function already terminated)
     if (!dead_after_term) {
         fprintf(out, "    movq $0, %%rax\n");
+        if (shared_epilogue) {
+            fprintf(out, "    jmp .Lret_%s\n", f->name);
+        } else {
+            if (frame > 0) {
+                fprintf(out, "    movq %%rbp, %%rsp\n");
+                fprintf(out, "    popq %%rbp\n");
+            } else if (leaf_align) {
+                fprintf(out, "    addq $8, %%rsp\n");
+            }
+            fprintf(out, "    ret\n");
+        }
+    }
+    if (shared_epilogue) {
+        fprintf(out, ".Lret_%s:\n", f->name);
         if (frame > 0) {
             fprintf(out, "    movq %%rbp, %%rsp\n");
             fprintf(out, "    popq %%rbp\n");
