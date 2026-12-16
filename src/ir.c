@@ -2950,6 +2950,37 @@ static bool ir_label_refd(IRFunc *f, const char *name) {
     return false;
 }
 
+static const char *ir_label_final_target(IRFunc *f, const char *label, int depth) {
+    if (!label || depth > 16) return label;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op != IR_OP_LABEL || !ins->label || strcmp(ins->label, label) != 0) continue;
+        /* look ahead: skip labels, if next is JMP -> thread; if next is LABEL -> alias */
+        size_t j=i+1;
+        while (j < f->code.count && f->code.items[j].op == IR_OP_LABEL) {
+            /* label alias to next label */
+            if (f->code.items[j].label) return ir_label_final_target(f, f->code.items[j].label, depth+1);
+            j++;
+        }
+        if (j < f->code.count && f->code.items[j].op == IR_OP_JMP && f->code.items[j].label) {
+            return ir_label_final_target(f, f->code.items[j].label, depth+1);
+        }
+        return label;
+    }
+    return label;
+}
+
+static void ir_thread_jumps(IRFunc *f) {
+    if (f->code.count == 0) return;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if ((ins->op == IR_OP_JMP || ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) && ins->label) {
+            const char *t = ir_label_final_target(f, ins->label, 0);
+            if (t && t != ins->label && strcmp(t, ins->label) != 0) ins->label = t;
+        }
+    }
+}
+
 static void ir_drop_unused_labels(IRFunc *f) {
     if (f->code.count == 0) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -3557,10 +3588,12 @@ bool irgen_build(IRGen *g) {
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
+        ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
+        ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
