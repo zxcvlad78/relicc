@@ -2941,6 +2941,64 @@ void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema) {
     memset(g,0,sizeof(*g)); g->arena=arena; g->diag=diag; g->prog=prog; g->sema=sema;
 }
 
+static void ir_dce_dead_pure(IRFunc *f) {
+    if (f->temp_count <= 0 || f->code.count == 0) return;
+    int n = f->temp_count;
+    for (;;) {
+        int *use = (int*)calloc((size_t)n, sizeof(int));
+        unsigned char *drop = (unsigned char*)calloc((size_t)(f->code.count > 0 ? f->code.count : 1), 1);
+        if (!use || !drop) { free(use); free(drop); return; }
+        for (size_t i=0;i<f->code.count;i++) {
+            IRInst *ins=&f->code.items[i];
+            #define U(T) do{ if((T)>=0 && (T)<n) use[T]++; }while(0)
+            switch(ins->op){
+                case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                case IR_OP_LOAD_PTR:
+                    U(ins->a); break;
+                case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                case IR_OP_STORE_PTR:
+                    U(ins->a); U(ins->b); break;
+                case IR_OP_BRZ: case IR_OP_BRNZ: U(ins->a); break;
+                case IR_OP_CALL:
+                    for(size_t k=0;k<ins->arg_count;k++) U(ins->args[k]);
+                    break;
+                case IR_OP_RET: U(ins->a); break;
+                case IR_OP_STORE_LOCAL: U(ins->b); break;
+                default: break;
+            }
+            #undef U
+        }
+        size_t removed=0;
+        for (size_t i=0;i<f->code.count;i++) {
+            IRInst *ins=&f->code.items[i];
+            if (ins->dst < 0 || ins->dst >= n) continue;
+            if (use[ins->dst] != 0) continue;
+            switch(ins->op){
+                case IR_OP_MOV: case IR_OP_IMM: case IR_OP_FIMM: case IR_OP_STR:
+                case IR_OP_ADDR_LOCAL: case IR_OP_PARAM:
+                case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                    drop[i]=1; removed++; break;
+                default: break;
+            }
+        }
+        if (removed==0) { free(use); free(drop); break; }
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count = w;
+        free(use); free(drop);
+    }
+}
+
 static void ir_const_fold_simple(IRFunc *f) {
     if (f->temp_count <= 0) return;
     long long *ival=(long long*)malloc(sizeof(long long)*(size_t)f->temp_count);
@@ -3386,6 +3444,7 @@ bool irgen_build(IRGen *g) {
         ir_peephole_func(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
         ir_verify(&g->ir, g->diag);
