@@ -3625,6 +3625,7 @@ static void ir_peephole_func(IRFunc *f) {
                     if (ins->op == IR_OP_ADD && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
                     if (ins->op == IR_OP_ADD && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
                     if (ins->op == IR_OP_SUB && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_SUB && a_const && av == 0) { ins->op=IR_OP_NEG; ins->a=ins->b; ins->b=0; continue; }
                     if (ins->op == IR_OP_MUL && ((a_const && av == 0) || (b_const && bv == 0))) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
                     if (ins->op == IR_OP_MUL && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
                     if (ins->op == IR_OP_MUL && a_const && av == 1) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
