@@ -343,6 +343,8 @@ static void emit_func(FILE *out, IRFunc *f) {
     const char *seed_label = NULL;
     int seed_rax_temp = -1;
     int seed_rax_local = -1;
+    bool gp_live[6] = {true,true,true,true,true,true};
+    bool fp_live[8] = {true,true,true,true,true,true,true,true};
     for (size_t i = 0; i < f->code.count; i++) {
         IRInst *ins = &f->code.items[i];
         if (dead_after_term) {
@@ -802,11 +804,19 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (fpidx < 8) {
                         TypeKind pk = param_kind(f, (size_t)idx);
                         if (pk == TY_F32) {
-                            fprintf(out, "    movss %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                            if (fp_live[fpidx]) {
+                                fprintf(out, "    movss %%xmm%d, %%xmm0\n", fpidx);
+                            } else {
+                                fprintf(out, "    movss %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                            }
                             fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
                             fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                         } else {
-                            fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                            if (fp_live[fpidx]) {
+                                fprintf(out, "    movsd %%xmm%d, %%xmm0\n", fpidx);
+                            } else {
+                                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                            }
                             fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                         }
                     } else {
@@ -816,7 +826,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                 } else if (idx >= 0 && (size_t)idx < pc && param_gp[idx] >= 0) {
                     int gpidx = param_gp[idx];
                     if (gpidx < 6) {
-                        emit_load_slot(out, gpr_base + gpidx, "%rax");
+                        if (gp_live[gpidx]) {
+                            fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
+                        } else {
+                            emit_load_slot(out, gpr_base + gpidx, "%rax");
+                        }
                         emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                     } else {
                         /* stack arg: 7th GP arg at 16(%rbp), etc. */
@@ -830,7 +844,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                     int stack_off = 16 + (fpidx - 8) * 8;
                     if (fpidx < 8) {
                         /* should have been handled above */
-                        fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                        if (fp_live[fpidx]) {
+                            fprintf(out, "    movsd %%xmm%d, %%xmm0\n", fpidx);
+                        } else {
+                            fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                        }
                         fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                     } else {
                         fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", stack_off);
@@ -838,7 +856,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                     }
                 } else if (idx >= 0 && idx < 6) {
                     /* fallback */
-                    emit_load_slot(out, gpr_base + (int)idx, "%rax");
+                    if (gp_live[(int)idx]) {
+                        fprintf(out, "    movq %s, %%rax\n", arg_regs[(int)idx]);
+                    } else {
+                        emit_load_slot(out, gpr_base + (int)idx, "%rax");
+                    }
                     emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 } else {
                     int stack_off = 16 + ((int)idx - 6) * 8;
@@ -848,6 +870,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             }
             case IR_OP_CALL: {
+                for (int _ci=0; _ci<6; _ci++) gp_live[_ci]=false;
+                for (int _ci=0; _ci<8; _ci++) fp_live[_ci]=false;
                 size_t n = ins->arg_count;
                 /* classify args */
                 int gp_n = 0, fp_n = 0;
