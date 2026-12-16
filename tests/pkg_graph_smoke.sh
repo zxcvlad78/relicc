@@ -510,6 +510,28 @@ RC_BADSEM2=$?
 set -e
 [ "$RC_BADSEM2" != "0" ]
 
+# semver bad wildcard must be rejected
+mkdir -p "$TMP/projbadsem3/src"
+cat > "$TMP/projbadsem3/relic.toml" << TOML
+[package]
+name = "projbadsem3"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "01.2.*"
+TOML
+cat > "$TMP/projbadsem3/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadsem3" && HOME="$TMP/homebadsem3" "$RELICC" lock >"$TMP/badsem3.out" 2>&1)
+RC_BADSEM3=$?
+set -e
+[ "$RC_BADSEM3" != "0" ]
+
 
 # archive safety regressions (tar traversal/symlink rejected)
 mkdir -p "$TMP/badpkg" "$TMP/projbad/src"

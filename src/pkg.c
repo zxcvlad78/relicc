@@ -240,9 +240,11 @@ static bool zip_extra_fields_safe(FILE*f, uint16_t exlen){
         uint16_t sz = rd_u16_le(buf+off+2);
         off += 4;
         if((size_t)sz > (size_t)exlen - off){ free(buf); return false; }
-        /* reject fields that can carry alternate names/paths or ambiguous metadata */
-        if(id==0x7075u /*Info-ZIP Unicode Path*/ || id==0x756eu /*ASi Unix*/ || id==0x6375u /*Unicode Comment*/){ free(buf); return false; }
-        /* fail closed on unknown extra fields? No - too strict. allow others. */
+        /* reject fields that can carry alternate names/paths or change size/offset semantics */
+        if(id==0x7075u /*Info-ZIP Unicode Path*/ ||
+           id==0x756eu /*ASi Unix*/ ||
+           id==0x6375u /*Unicode Comment*/ ||
+           id==0x0001u /*ZIP64 extended info - unsupported, fail closed*/){ free(buf); return false; }
         off += sz;
     }
     if(off != exlen){ free(buf); return false; }
@@ -252,9 +254,18 @@ static bool zip_extra_fields_safe(FILE*f, uint16_t exlen){
 
 static bool zip_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
+    if(fseek(f,0,SEEK_END)!=0){ fclose(f); return false; }
+    long fszl = ftell(f);
+    if(fszl < 0){ fclose(f); return false; }
+    uint64_t fsz = (uint64_t)fszl;
+    if(fseek(f,0,SEEK_SET)!=0){ fclose(f); return false; }
     unsigned char sig[4];
     bool saw_entry=false;
     bool saw_central=false;
+    uint64_t total_uncompressed=0;
+    uint32_t local_count=0;
+    uint32_t central_count=0;
+    const uint64_t max_total_uncompressed = 256ULL * 1024ULL * 1024ULL;
     for(;;){
         size_t n=fread(sig,1,4,f);
         if(n==0) break;
@@ -274,13 +285,18 @@ static bool zip_archive_is_safe(const char*archive){
             if(!archive_path_is_safe(name)){ fclose(f); return false; }
             /* reject encrypted entries */
             if(flags & 0x1){ fclose(f); return false; }
-            (void)method; (void)usize;
+            (void)method;
             if(!zip_extra_fields_safe(f, exlen)){ fclose(f); return false; }
             /* skip data: only when sizes are known and no data descriptor */
             bool has_dd = (flags & 0x8) != 0;
-            if(has_dd || csize==0xFFFFFFFFu){ fclose(f); return false; /* unsupported for safety */ }
+            if(has_dd || csize==0xFFFFFFFFu || usize==0xFFFFFFFFu){ fclose(f); return false; /* unsupported for safety */ }
+            if((uint64_t)usize > max_total_uncompressed - total_uncompressed){ fclose(f); return false; }
+            total_uncompressed += (uint64_t)usize;
+            if((uint64_t)csize > fsz){ fclose(f); return false; }
             if(fseek(f,(long)csize,SEEK_CUR)!=0){ fclose(f); return false; }
             saw_entry=true;
+            local_count++;
+            if(local_count > 100000u){ fclose(f); return false; }
         } else if(s==0x02014b50u){
             /* central directory - validate names and file type */
             unsigned char h[42];
@@ -312,8 +328,26 @@ static bool zip_archive_is_safe(const char*archive){
             if(fseek(f,(long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
             saw_entry=true;
             saw_central=true;
+            central_count++;
         } else if(s==0x06054b50u){
             /* end of central directory */
+            unsigned char e[18];
+            if(fread(e,1,18,f)!=18){ fclose(f); return false; }
+            uint16_t disk_no = rd_u16_le(e+0);
+            uint16_t cd_disk = rd_u16_le(e+2);
+            uint16_t ents_disk = rd_u16_le(e+4);
+            uint16_t ents_total = rd_u16_le(e+6);
+            uint32_t cd_size = rd_u32_le(e+8);
+            uint32_t cd_offset = rd_u32_le(e+12);
+            uint16_t comment_len = rd_u16_le(e+16);
+            (void)disk_no; (void)cd_disk;
+            if(ents_disk != ents_total){ fclose(f); return false; }
+            if((uint32_t)central_count != ents_total){ fclose(f); return false; }
+            if((uint64_t)cd_offset + (uint64_t)cd_size > fsz){ fclose(f); return false; }
+            /* comment_len should fit; we don't read comment but ensure no trailing junk beyond it */
+            long pos = ftell(f);
+            if(pos < 0){ fclose(f); return false; }
+            if((uint64_t)pos + (uint64_t)comment_len != fsz){ /* allow? fail closed */ fclose(f); return false; }
             break;
         } else if(s==0x08074b50u || s==0x02014b50u){
             /* data descriptor or other; shouldn't appear as next sig in our no-dd mode */
@@ -324,7 +358,7 @@ static bool zip_archive_is_safe(const char*archive){
         }
     }
     fclose(f);
-    return saw_entry && saw_central;
+    return saw_entry && saw_central && (local_count == central_count);
 }
 
 static bool extract_archive(const char*archive,const char*out_dir){
@@ -398,19 +432,27 @@ static SemRange semrange_parse(const char*want){
     size_t n=strlen(want);
     if(n>2 && want[n-1]=='*' && want[n-2]=='.'){
         char buf[128]; if(n-2 >= sizeof(buf)) return r; memcpy(buf,want,n-2); buf[n-2]=0;
-        /* parse x.y */
-        char *e=NULL; long major=strtol(buf,&e,10); if(e==buf||*e!='.') return r;
-        char *e2=NULL; long minor=strtol(e+1,&e2,10); if(e2==e+1||*e2!=0) return r;
-        r.has_min=true; r.min=semver_make((int)major,(int)minor,0);
-        r.has_max=true; r.max=semver_make((int)major,(int)minor+1,0); r.max_inclusive=false; r.ok=true; return r;
+        /* parse x.y strictly */
+        const char*p=buf; const char*e=NULL; int major=0, minor=0;
+        if(!parse_u31_strict(p,&e,&major)) return r;
+        if(*e!='.') return r;
+        p=e+1;
+        if(!parse_u31_strict(p,&e,&minor)) return r;
+        if(*e!='\0') return r;
+        if(minor==INT_MAX) return r;
+        r.has_min=true; r.min=semver_make(major,minor,0);
+        r.has_max=true; r.max=semver_make(major,minor+1,0); r.max_inclusive=false; r.ok=true; return r;
     }
     if(want[0]=='^' || want[0]=='~'){
         SemVer wv=semver_parse(want+1); if(!wv.ok) return r;
         r.has_min=true; r.min=wv; r.has_max=true; r.max_inclusive=false; r.ok=true;
-        if(want[0]=='~') { r.max=semver_make(wv.major, wv.minor+1, 0); return r; }
-        if(wv.major!=0) r.max=semver_make(wv.major+1,0,0);
-        else if(wv.minor!=0) r.max=semver_make(0,wv.minor+1,0);
-        else r.max=semver_make(0,0,wv.patch+1);
+        if(want[0]=='~') {
+            if(wv.minor==INT_MAX) return r;
+            r.max=semver_make(wv.major, wv.minor+1, 0); return r;
+        }
+        if(wv.major!=0) { if(wv.major==INT_MAX) return r; r.max=semver_make(wv.major+1,0,0); }
+        else if(wv.minor!=0) { if(wv.minor==INT_MAX) return r; r.max=semver_make(0,wv.minor+1,0); }
+        else { if(wv.patch==INT_MAX) return r; r.max=semver_make(0,0,wv.patch+1); }
         return r;
     }
     if(n>2 && want[0]=='>' && want[1]=='='){
@@ -420,9 +462,6 @@ static SemRange semrange_parse(const char*want){
     /* exact */
     SemVer ev=semver_parse(want);
     if(!ev.ok) return r;
-    /* ensure it was a plain version (no trailing junk) */
-    const char*s=want; if(s[0]=='v') s++;
-    char *e=NULL; strtol(s,&e,10); if(e==s) return r; if(*e=='.'){ s=e+1; strtol(s,&e,10);} if(e && *e=='.'){ s=e+1; strtol(s,&e,10);} if(e && *e!=0) return r;
     return semrange_exact(ev);
 }
 
