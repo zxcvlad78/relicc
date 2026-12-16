@@ -3094,10 +3094,63 @@ static void ir_peephole_func(IRFunc *f) {
         }
         #undef R
     }
-    /* dead MOV elimination: if MOV dst,src and dst now unused, drop by converting to MOV dst=src? no-op marker via dst==-1 hack not safe.
-       Instead keep as MOV but codegen already skips dead stores; also mark by making it MOV src,src? */
-    (void)def_idx;
+    /* dead pure-temp elimination (straight-line): drop MOV/IMM/FIMM/STR/ADDR_LOCAL/LOAD_LOCAL-converted etc when dst unused */
     free(def_count); free(use_count); free(def_idx); free(mov_src); free(rep);
+    {
+        int *use2 = (int*)calloc((size_t)n, sizeof(int));
+        if (use2) {
+            for (size_t i=0;i<f->code.count;i++) {
+                IRInst *ins=&f->code.items[i];
+                #define U(T) do{ if((T)>=0 && (T)<n) use2[T]++; }while(0)
+                switch(ins->op){
+                    case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                    case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                    case IR_OP_LOAD_PTR:
+                        U(ins->a); break;
+                    case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                    case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                    case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                    case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                    case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                    case IR_OP_STORE_PTR:
+                        U(ins->a); U(ins->b); break;
+                    case IR_OP_BRZ: case IR_OP_BRNZ: U(ins->a); break;
+                    case IR_OP_CALL:
+                        for(size_t k=0;k<ins->arg_count;k++) U(ins->args[k]);
+                        break;
+                    case IR_OP_RET: U(ins->a); break;
+                    case IR_OP_STORE_LOCAL: U(ins->b); break;
+                    default: break;
+                }
+                #undef U
+            }
+            unsigned char *drop = (unsigned char*)calloc((size_t)(f->code.count > 0 ? f->code.count : 1), 1);
+            if (drop) {
+                for (size_t i=0;i<f->code.count;i++) {
+                    IRInst *ins=&f->code.items[i];
+                    if (ins->dst < 0 || ins->dst >= n) continue;
+                    if (use2[ins->dst] != 0) continue;
+                    switch(ins->op){
+                        case IR_OP_MOV: case IR_OP_IMM: case IR_OP_FIMM: case IR_OP_STR:
+                        case IR_OP_ADDR_LOCAL: case IR_OP_PARAM:
+                        case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                        case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                        case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                        case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                        case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                        case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                        case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                            drop[i] = 1; break;
+                        default: break; /* keep LOAD_PTR/CALL etc (side effects / special) */
+                    }
+                }
+                size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+                f->code.count = w;
+                free(drop);
+            }
+            free(use2);
+        }
+    }
 }
 
 bool irgen_build(IRGen *g) {
