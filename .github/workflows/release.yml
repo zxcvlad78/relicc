@@ -18,18 +18,23 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             shell: bash
+            full_smoke: true
           - os: ubuntu-24.04-arm
             target: linux-aarch64
             shell: bash
-          - os: macos-13
+            full_smoke: false
+          - os: macos-15-intel
             target: macos-x86_64
             shell: bash
+            full_smoke: true
           - os: macos-14
             target: macos-aarch64
             shell: bash
+            full_smoke: false
           - os: windows-latest
             target: windows-x86_64
             shell: msys2 {0}
+            full_smoke: true
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -61,7 +66,12 @@ jobs:
         run: make -j4
 
       - name: Smoke full
+        if: matrix.full_smoke == true
         run: bash tests/smoke_full.sh
+
+      - name: Smoke (C backend / non-x86)
+        if: matrix.full_smoke != true
+        run: bash tests/smoke.sh
 
       - name: Package artifact
         run: |

@@ -1182,11 +1182,10 @@ typedef struct {
 } BuildOpts;
 
 static void ensure_parent_dir(const char *path) {
-    char *tmp = strdup(path);
-    if (!tmp) return;
-    char *d = dirname(tmp);
-    if (d && strcmp(d, ".") != 0) { (void)plat_mkdir_p(d); }
-    free(tmp);
+    char *d = dirname_dup(path);
+    if (!d) return;
+    if (strcmp(d, ".") != 0) { (void)plat_mkdir_p(d); }
+    free(d);
 }
 
 static int cmd_build_opts(const BuildOpts *opt) {
@@ -2612,9 +2611,15 @@ int main(int argc, char **argv) {
     bool off=false,locked=false,upd=false;
     for(int i=1;i<argc;i++){ if(strcmp(argv[i],"--offline")==0) off=true; if(strcmp(argv[i],"--locked")==0) locked=true; if(strcmp(argv[i],"--update")==0) upd=true; }
     pkg_set_mode_flags(off,locked,upd);
+#ifdef _WIN32
+    if(off) _putenv("RELIC_OFFLINE=1");
+    if(locked) _putenv("RELIC_LOCKED=1");
+    if(upd) _putenv("RELIC_UPDATE=1");
+#else
     if(off) setenv("RELIC_OFFLINE","1",1);
     if(locked) setenv("RELIC_LOCKED","1",1);
     if(upd) setenv("RELIC_UPDATE","1",1);
+#endif
     const char *cmd = argv[1];
     if (strcmp(cmd,"help")==0||strcmp(cmd,"--help")==0||strcmp(cmd,"-h")==0) { usage(stdout); return 0; }
     if (strcmp(cmd,"version")==0||strcmp(cmd,"--version")==0) { printf("%s %s\n", RELIC_NAME, RELIC_VERSION); return 0; }
