@@ -3300,6 +3300,121 @@ static void ir_hoist_common_diamond_store(IRFunc *f) {
     free(drop);
 }
 
+static void ir_fold_bool_if_store_ret(IRFunc *f) {
+    if (f->code.count < 7 || f->temp_count <= 0) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    int ntemps = f->temp_count;
+    int *def_idx = (int*)malloc(sizeof(int) * (size_t)ntemps);
+    unsigned char *is_const = (unsigned char*)calloc((size_t)ntemps, 1);
+    long long *ival = (long long*)malloc(sizeof(long long) * (size_t)ntemps);
+    if (!def_idx || !is_const || !ival) { free(drop); free(def_idx); free(is_const); free(ival); return; }
+    for (int t=0;t<ntemps;t++){ def_idx[t]=-1; is_const[t]=0; ival[t]=0; }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        int dst=-1;
+        switch(ins->op){
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+            case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_CALL: dst=ins->dst; break;
+            default: dst=-1; break;
+        }
+        if (dst>=0 && dst<ntemps) { def_idx[dst]=(int)i; if(ins->op==IR_OP_IMM){is_const[dst]=1; ival[dst]=ins->imm;} else {is_const[dst]=0;} }
+    }
+    bool changed=false;
+    for (size_t i=0; i+5 < f->code.count; i++) {
+        IRInst *br = &f->code.items[i];
+        if (br->op != IR_OP_BRZ && br->op != IR_OP_BRNZ) continue;
+        IRInst *im1 = &f->code.items[i+1];
+        IRInst *st1 = &f->code.items[i+2];
+        IRInst *lab = &f->code.items[i+3];
+        IRInst *ld  = &f->code.items[i+4];
+        IRInst *ret = &f->code.items[i+5];
+        if (im1->op != IR_OP_IMM || (im1->imm != 0 && im1->imm != 1)) continue;
+        if (st1->op != IR_OP_STORE_LOCAL || st1->b != im1->dst) continue;
+        if (lab->op != IR_OP_LABEL || !lab->label || !br->label || strcmp(lab->label, br->label) != 0) continue;
+        if (ld->op != IR_OP_LOAD_LOCAL || ld->a != st1->a) continue;
+        if (ret->op != IR_OP_RET || ret->a != ld->dst) continue;
+        /* find preceding store of 0/1 to same local */
+        int prev_store = -1;
+        for (int j=(int)i-1; j>=0; j--) {
+            IRInst *pj = &f->code.items[j];
+            if (pj->op == IR_OP_LABEL || pj->op == IR_OP_JMP || pj->op == IR_OP_BRZ || pj->op == IR_OP_BRNZ || pj->op == IR_OP_RET) break;
+            if (pj->op == IR_OP_STORE_LOCAL && pj->a == st1->a) { prev_store = j; break; }
+            if (pj->op == IR_OP_LOAD_LOCAL && pj->a == st1->a) break;
+            if (pj->op == IR_OP_CALL) break; /* conservative */
+        }
+        if (prev_store < 0) continue;
+        IRInst *ps = &f->code.items[prev_store];
+        if (ps->b < 0 || ps->b >= ntemps || !is_const[ps->b]) continue;
+        long long v0 = ival[ps->b];
+        long long v1 = im1->imm;
+        if (!((v0 == 0 && v1 == 1) || (v0 == 1 && v1 == 0))) continue;
+        /* ensure local not used elsewhere */
+        int local_uses = 0;
+        for (size_t k=0;k<f->code.count;k++) {
+            IRInst *x=&f->code.items[k];
+            if (x->op == IR_OP_STORE_LOCAL && x->a == st1->a) local_uses++;
+            if (x->op == IR_OP_LOAD_LOCAL && x->a == st1->a) local_uses++;
+            if (x->op == IR_OP_ADDR_LOCAL && x->a == st1->a) { local_uses = 999; break; }
+        }
+        if (local_uses != 3) continue; /* prev store + this store + this load */
+        /* ensure label only referenced by this branch */
+        int refs=0; for(size_t k=0;k<f->code.count;k++){ IRInst *x=&f->code.items[k]; if((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ)&&x->label&&strcmp(x->label,lab->label)==0) refs++; }
+        if (refs != 1) continue;
+        /* cond must be bool 0/1 producer */
+        if (br->a < 0 || br->a >= ntemps || def_idx[br->a] < 0) continue;
+        IROp cop = f->code.items[(size_t)def_idx[br->a]].op;
+        bool cond_is_bool = (cop==IR_OP_EQ||cop==IR_OP_NE||cop==IR_OP_LT||cop==IR_OP_LE||cop==IR_OP_GT||cop==IR_OP_GE||
+                              cop==IR_OP_FEQ||cop==IR_OP_FNE||cop==IR_OP_FLT||cop==IR_OP_FLE||cop==IR_OP_FGT||cop==IR_OP_FGE||
+                              cop==IR_OP_NOT);
+        if (!cond_is_bool) continue;
+        /* compute result: want 1 when condition is "taken to store 1" */
+        bool take_when_true = (br->op == IR_OP_BRNZ) ? (v1 == 1) : (v1 == 0);
+        /* brz cond skips when cond==0; brnz cond skips when cond!=0 */
+        if (br->op == IR_OP_BRZ) take_when_true = (v1 == 1); /* if cond!=0 fallthrough stores v1 */
+        else take_when_true = (v1 == 0); /* if cond!=0 fallthrough stores v1? brnz jumps when !=0 */
+        /* Easier: derive by cases */
+        bool result_is_cond = false;
+        bool result_is_not_cond = false;
+        if (br->op == IR_OP_BRZ) {
+            /* cond==0 -> jump to end => result v0; cond!=0 -> fallthrough store v1 => result v1 */
+            if (v0 == 0 && v1 == 1) result_is_cond = true;
+            if (v0 == 1 && v1 == 0) result_is_not_cond = true;
+        } else {
+            /* brnz: cond!=0 -> jump to end => result v0; cond==0 -> fallthrough store v1 => result v1 */
+            if (v0 == 0 && v1 == 1) result_is_not_cond = true;
+            if (v0 == 1 && v1 == 0) result_is_cond = true;
+        }
+        IRInst repl; memset(&repl,0,sizeof(repl));
+        if (result_is_cond) {
+            repl.op = IR_OP_MOV; repl.dst = ret->a; repl.a = br->a;
+        } else if (result_is_not_cond) {
+            repl.op = IR_OP_NOT; repl.dst = ret->a; repl.a = br->a;
+        } else {
+            continue;
+        }
+        /* replace load with mov/not(cond), drop everything else in pattern including prev store */
+        drop[prev_store] = 1;
+        drop[i] = 1; /* br */
+        drop[i+1] = 1; drop[i+2] = 1; drop[i+3] = 1; drop[i+4] = 1; /* imm,store,label,load */
+        /* keep ret (i+5), but insert result before ret by replacing load slot */
+        f->code.items[i+4] = repl; drop[i+4] = 0;
+        /* also need to drop the imm that was prev store's value if it becomes dead? DCE will handle */
+        changed=true;
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop); free(def_idx); free(is_const); free(ival);
+}
+
 static void ir_fold_same_return_branch(IRFunc *f) {
     if (f->code.count < 4) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -4640,6 +4755,10 @@ bool irgen_build(IRGen *g) {
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
+        ir_fold_bool_if_store_ret(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_bool_return_branch(&g->ir.funcs.items[i]);
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
