@@ -3494,6 +3494,159 @@ static void ir_fold_const_branches(IRFunc *f) {
     free(ival); free(is_const); free(drop);
 }
 
+
+static void ir_constfold_algebraic_func(IRFunc *f) {
+    if (f->temp_count <= 0 || f->code.count == 0) return;
+    int n = f->temp_count;
+    /* constant folding for pure integer/float ops with known IMM/FIMM operands (straight-line) */
+    {
+        long long *ival = (long long*)malloc(sizeof(long long) * (size_t)n);
+        unsigned char *is_const = (unsigned char*)calloc((size_t)n, 1);
+        long long *fval = (long long*)malloc(sizeof(long long) * (size_t)n);
+        unsigned char *is_fconst = (unsigned char*)calloc((size_t)n, 1);
+        if (ival && is_const && fval && is_fconst) {
+            for (size_t i=0;i<f->code.count;i++) {
+                IRInst *ins = &f->code.items[i];
+                /* clear dst const by default when defined */
+                int dst = ins->dst;
+                bool defines = false;
+                switch(ins->op){
+                    case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+                    case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                    case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                    case IR_OP_LOAD_PTR:
+                    case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                    case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                    case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                    case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                    case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                        defines = (dst >= 0 && dst < n); break;
+                    case IR_OP_CALL:
+                        if (dst >= 0 && dst < n) { is_const[dst]=0; }
+                        if (ins->call_ret_agg2 > 1 && ins->b >= 0 && ins->b < n) { is_const[ins->b]=0; }
+                        defines = false;
+                        break;
+                    default: break;
+                }
+                if (defines) { is_const[dst] = 0; is_fconst[dst] = 0; }
+
+                if (ins->op == IR_OP_IMM) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ins->imm; }
+                    continue;
+                }
+                if (ins->op == IR_OP_FIMM) {
+                    if (dst>=0 && dst<n) { is_fconst[dst]=1; fval[dst]=ins->imm; }
+                    continue;
+                }
+                if (ins->op == IR_OP_MOV && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[ins->a]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_MOV && ins->a>=0 && ins->a<n && is_fconst[ins->a]) {
+                    if (dst>=0 && dst<n) { is_fconst[dst]=1; fval[dst]=fval[ins->a]; ins->op=IR_OP_FIMM; ins->imm=fval[ins->a]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_NEG && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=-ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_NOT && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=~ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
+                    continue;
+                }
+                /* same-temp identities (integer) */
+                if (dst>=0 && dst<n && ins->a>=0 && ins->a==ins->b) {
+                    switch(ins->op){
+                        case IR_OP_SUB: case IR_OP_XOR:
+                            ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue;
+                        case IR_OP_AND: case IR_OP_OR:
+                            ins->op=IR_OP_MOV; ins->b=0; continue;
+                        case IR_OP_EQ: case IR_OP_LE: case IR_OP_GE:
+                            ins->op=IR_OP_IMM; ins->imm=1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=1; continue;
+                        case IR_OP_NE: case IR_OP_LT: case IR_OP_GT:
+                            ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue;
+                        default: break;
+                    }
+                }
+                /* algebraic simplifications with known-const operands */
+                if (dst>=0 && dst<n) {
+                    bool a_const = (ins->a>=0 && ins->a<n && is_const[ins->a]);
+                    bool b_const = (ins->b>=0 && ins->b<n && is_const[ins->b]);
+                    long long av = a_const ? ival[ins->a] : 0;
+                    long long bv = b_const ? ival[ins->b] : 0;
+                    if (ins->op == IR_OP_ADD && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_ADD && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_SUB && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_SUB && a_const && av == 0) { ins->op=IR_OP_NEG; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && ((a_const && av == 0) || (b_const && bv == 0))) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_MUL && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && a_const && av == 1) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && b_const && bv == -1) { ins->op=IR_OP_NEG; ins->a=ins->a; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && a_const && av == -1) { ins->op=IR_OP_NEG; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_AND && ((a_const && av == 0) || (b_const && bv == 0))) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_OR && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_OR && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_XOR && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_XOR && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if ((ins->op == IR_OP_SHL || ins->op == IR_OP_SHR) && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_DIV && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MOD && b_const && (bv == 1 || bv == -1)) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_AND && b_const && bv == -1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_AND && a_const && av == -1) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_OR && b_const && bv == -1) { ins->op=IR_OP_IMM; ins->imm=-1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=-1; continue; }
+                    if (ins->op == IR_OP_OR && a_const && av == -1) { ins->op=IR_OP_IMM; ins->imm=-1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=-1; continue; }
+                }
+                /* binary int ops */
+                if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_const[ins->a] && is_const[ins->b] && dst>=0 && dst<n) {
+                    long long a=ival[ins->a], b=ival[ins->b], r=0; bool ok=true;
+                    switch(ins->op){
+                        case IR_OP_ADD: r=a+b; break;
+                        case IR_OP_SUB: r=a-b; break;
+                        case IR_OP_MUL: r=a*b; break;
+                        case IR_OP_DIV: if(b==0) ok=false; else r=a/b; break;
+                        case IR_OP_MOD: if(b==0) ok=false; else r=a%b; break;
+                        case IR_OP_AND: r=a&b; break;
+                        case IR_OP_OR:  r=a|b; break;
+                        case IR_OP_XOR: r=a^b; break;
+                        case IR_OP_SHL: r=(b>=0 && b<64)?(a<<b):0; ok=(b>=0 && b<64); break;
+                        case IR_OP_SHR: r=(b>=0 && b<64)?(a>>b):0; ok=(b>=0 && b<64); break;
+                        case IR_OP_EQ: r=(a==b); break;
+                        case IR_OP_NE: r=(a!=b); break;
+                        case IR_OP_LT: r=(a<b); break;
+                        case IR_OP_GT: r=(a>b); break;
+                        case IR_OP_LE: r=(a<=b); break;
+                        case IR_OP_GE: r=(a>=b); break;
+                        default: ok=false; break;
+                    }
+                    if (ok) { ins->op=IR_OP_IMM; ins->imm=r; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=r; }
+                }
+                /* float const ops */
+                if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_fconst[ins->a] && is_fconst[ins->b] && dst>=0 && dst<n) {
+                    double da, db, dr=0.0; memcpy(&da, &fval[ins->a], sizeof(double)); memcpy(&db, &fval[ins->b], sizeof(double));
+                    bool ok=true; bool cmp=false; long long cr=0;
+                    switch(ins->op){
+                        case IR_OP_FADD: dr=da+db; break;
+                        case IR_OP_FSUB: dr=da-db; break;
+                        case IR_OP_FMUL: dr=da*db; break;
+                        case IR_OP_FDIV: dr=da/db; break;
+                        case IR_OP_FEQ: cmp=true; cr=(da==db); break;
+                        case IR_OP_FNE: cmp=true; cr=(da!=db); break;
+                        case IR_OP_FLT: cmp=true; cr=(da<db); break;
+                        case IR_OP_FGT: cmp=true; cr=(da>db); break;
+                        case IR_OP_FLE: cmp=true; cr=(da<=db); break;
+                        case IR_OP_FGE: cmp=true; cr=(da>=db); break;
+                        default: ok=false; break;
+                    }
+                    if (ok && cmp) { ins->op=IR_OP_IMM; ins->imm=cr; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=cr; }
+                    else if (ok) { long long bits=0; memcpy(&bits, &dr, sizeof(double)); ins->op=IR_OP_FIMM; ins->imm=bits; ins->a=0; ins->b=0; is_fconst[dst]=1; fval[dst]=bits; }
+                }
+            }
+            free(ival); free(is_const); free(fval); free(is_fconst);
+        } else { free(ival); free(is_const); free(fval); free(is_fconst); }
+    }
+    /* propagate single-use MOV temps: replace uses of dst with src */
+
+}
 static void ir_peephole_func(IRFunc *f) {
     if (f->temp_count <= 0 || f->code.count == 0) return;
     /* only straight-line */
@@ -3860,6 +4013,7 @@ bool irgen_build(IRGen *g) {
     }
     for (size_t i = 0; i < g->ir.funcs.count; i++) {
         ir_peephole_func(&g->ir.funcs.items[i]);
+        ir_constfold_algebraic_func(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
