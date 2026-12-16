@@ -160,7 +160,7 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
 }
 
 static bool temp_rax_only(IRFunc *f, int t, const int *temp_use_count) {
-    if (!temp_use_count || t<0 || t>=f->temp_count || temp_use_count[t]!=1) return false;
+    if (!temp_use_count || t<0 || t>=f->temp_count || temp_use_count[t]<1) return false;
     int def_i = -1; int defs=0;
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
