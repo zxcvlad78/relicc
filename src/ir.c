@@ -2957,15 +2957,20 @@ static bool ir_temp_ok(const IRFunc *f, int t, bool allow_none) {
     return t < f->temp_count;
 }
 
+static bool ir_label_defined(const IRFunc *f, const char *label) {
+    if (!label) return false;
+    for (size_t i = 0; i < f->code.count; i++) {
+        if (f->code.items[i].op == IR_OP_LABEL && f->code.items[i].label && strcmp(f->code.items[i].label, label) == 0) return true;
+    }
+    return false;
+}
+
 bool ir_verify(IRProgram *p, Diag *diag) {
     bool ok = true;
     SrcLoc loc = {NULL, 0, 0};
     for (size_t i = 0; i < p->funcs.count; i++) {
         IRFunc *f = &p->funcs.items[i];
-        /* collect labels */
-        size_t label_count = 0;
-        for (size_t j = 0; j < f->code.count; j++) if (f->code.items[j].op == IR_OP_LABEL) label_count++;
-        /* verify instructions */
+        bool seen_term = false;
         for (size_t j = 0; j < f->code.count; j++) {
             IRInst *ins = &f->code.items[j];
             switch (ins->op) {
@@ -2988,10 +2993,10 @@ bool ir_verify(IRProgram *p, Diag *diag) {
                     if (!ir_temp_ok(f, ins->dst, false) || !ir_temp_ok(f, ins->a, false) || !ir_temp_ok(f, ins->b, false)) { diag_error(diag, loc, "ir verify: %s temp out of range in %s", op_name(ins->op), f->name); ok=false; }
                     break;
                 case IR_OP_JMP:
-                    if (!ins->label) { diag_error(diag, loc, "ir verify: jmp missing label in %s", f->name); ok=false; }
+                    if (!ins->label || !ir_label_defined(f, ins->label)) { diag_error(diag, loc, "ir verify: jmp target missing in %s", f->name); ok=false; }
                     break;
                 case IR_OP_BRZ: case IR_OP_BRNZ:
-                    if (!ins->label || !ir_temp_ok(f, ins->a, false)) { diag_error(diag, loc, "ir verify: %s invalid in %s", op_name(ins->op), f->name); ok=false; }
+                    if (!ins->label || !ir_label_defined(f, ins->label) || !ir_temp_ok(f, ins->a, false)) { diag_error(diag, loc, "ir verify: %s invalid in %s", op_name(ins->op), f->name); ok=false; }
                     break;
                 case IR_OP_CALL:
                     if (!ins->call_name) { diag_error(diag, loc, "ir verify: call missing name in %s", f->name); ok=false; }
@@ -3024,7 +3029,13 @@ bool ir_verify(IRProgram *p, Diag *diag) {
                     break;
             }
         }
-        (void)label_count;
+        if (f->code.count > 0) {
+            IRInst *last = &f->code.items[f->code.count - 1];
+            if (last->op != IR_OP_RET && last->op != IR_OP_JMP) {
+                /* non-fatal for now; could be unreachable block end */
+            }
+        }
+        (void)seen_term;
     }
     return ok;
 }
