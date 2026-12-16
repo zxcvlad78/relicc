@@ -2241,8 +2241,8 @@ static int gen_expr(IRCtx *c, Expr *e) {
             int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins)); ins.op=IR_OP_STR; ins.dst=t; ins.imm=idx; emit(c,ins); return t;
         }
         case EXPR_ADDR: {
-            if (e->as.addr->kind == EXPR_IDENT) {
-                Local *loc = find_local(c, e->as.addr->as.ident.name, e->as.addr->as.ident.len);
+            if (e->as.addr.expr->kind == EXPR_IDENT) {
+                Local *loc = find_local(c, e->as.addr.expr->as.ident.name, e->as.addr.expr->as.ident.len);
                 int t=new_temp(c); IRInst ins; memset(&ins,0,sizeof(ins));
                 if (loc) {
                     int slot = loc->slot;
@@ -2255,7 +2255,7 @@ static int gen_expr(IRCtx *c, Expr *e) {
                 emit(c,ins); return t;
             }
             /* fallback */
-            return gen_expr(c, e->as.addr);
+            return gen_expr(c, e->as.addr.expr);
         }
         case EXPR_DEREF: {
             int addr = gen_expr(c, e->as.deref);

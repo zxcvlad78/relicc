@@ -417,28 +417,55 @@ static Type check_expr(Ctx *c, Expr *e) {
         case EXPR_ASSIGN: {
             if (e->as.assign.left->kind == EXPR_IDENT) {
                 VarSym *v = scope_find(c->scope, e->as.assign.left->as.ident.name, e->as.assign.left->as.ident.len);
-                if (!v) {
-                    diag_error(c->diag, e->loc, "undefined variable '%.*s'",
-                        (int)e->as.assign.left->as.ident.len, e->as.assign.left->as.ident.name);
-                    check_expr(c, e->as.assign.value);
-                    return type_i32();
-                }
-                if (!v->is_mut) {
-                    diag_error(c->diag, e->loc, "cannot assign to immutable variable '%.*s'",
-                        (int)v->name_len, v->name);
-                }
+                if (!v) { diag_error(c->diag, e->loc, "assignment to undeclared variable"); return type_i64(); }
+                if (!v->is_mut) { diag_error(c->diag, e->loc, "assignment to immutable variable"); }
                 Type vt = check_expr(c, e->as.assign.value);
                 if (!type_eq(v->type, vt) && !(v->type.kind==TY_I64 && vt.kind==TY_I64)) {
                     char eb[64], vb[64];
-                    fprintf(stderr, "DBG kinds %d %d names %.*s %.*s\\n", (int)v->type.kind, (int)vt.kind, (int)v->type.name_len, v->type.name, (int)vt.name_len, vt.name);
                     diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
                         type_name(v->type, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
                 }
                 return v->type;
-            } else if (e->as.assign.left->kind == EXPR_FIELD || e->as.assign.left->kind == EXPR_DEREF || e->as.assign.left->kind == EXPR_INDEX) {
-                check_expr(c, e->as.assign.left);
+            } else if (e->as.assign.left->kind == EXPR_DEREF) {
+                Type pt = check_expr(c, e->as.assign.left->as.deref);
                 Type vt = check_expr(c, e->as.assign.value);
-                return vt;
+                if (pt.kind != TY_PTR || !pt.inner) {
+                    diag_error(c->diag, e->loc, "assignment through deref requires pointer type");
+                } else {
+                    if (!pt.ptr_mut) diag_error(c->diag, e->loc, "cannot assign through immutable pointer");
+                    if (!type_eq(*pt.inner, vt)) {
+                        char eb[64], vb[64];
+                        diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
+                            type_name(*pt.inner, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
+                    }
+                    return *pt.inner;
+                }
+                return type_i64();
+            } else if (e->as.assign.left->kind == EXPR_INDEX) {
+                Type pt = check_expr(c, e->as.assign.left->as.index.base);
+                check_expr(c, e->as.assign.left->as.index.index);
+                Type vt = check_expr(c, e->as.assign.value);
+                if (pt.kind != TY_PTR || !pt.inner) {
+                    diag_error(c->diag, e->loc, "index assignment requires pointer type");
+                } else {
+                    if (!pt.ptr_mut) diag_error(c->diag, e->loc, "cannot assign through immutable pointer");
+                    if (!type_eq(*pt.inner, vt)) {
+                        char eb[64], vb[64];
+                        diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
+                            type_name(*pt.inner, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
+                    }
+                    return *pt.inner;
+                }
+                return type_i64();
+            } else if (e->as.assign.left->kind == EXPR_FIELD) {
+                Type lt = check_expr(c, e->as.assign.left);
+                Type vt = check_expr(c, e->as.assign.value);
+                if (!type_eq(lt, vt)) {
+                    char eb[64], vb[64];
+                    diag_error(c->diag, e->loc, "assignment type mismatch: expected %s, got %s",
+                        type_name(lt, vb, sizeof(vb)), type_name(vt, eb, sizeof(eb)));
+                }
+                return lt;
             } else {
                 diag_error(c->diag, e->loc, "left side of assignment must be identifier");
                 check_expr(c, e->as.assign.value);
@@ -455,15 +482,22 @@ static Type check_expr(Ctx *c, Expr *e) {
             return type_ptr(inner, false);
         }
         case EXPR_ADDR: {
-            Type inner = check_expr(c, e->as.addr);
+            if (e->as.addr.is_mut) {
+                if (e->as.addr.expr->kind == EXPR_IDENT) {
+                    VarSym *v = scope_find(c->scope, e->as.addr.expr->as.ident.name, e->as.addr.expr->as.ident.len);
+                    if (v && !v->is_mut) diag_error(c->diag, e->loc, "cannot take mutable reference to immutable variable");
+                }
+                /* other lvalue forms: conservative (allow for now) */
+            }
+            Type inner = check_expr(c, e->as.addr.expr);
             Type *copy = (Type*)arena_alloc(c->arena, sizeof(Type), sizeof(void*));
             *copy = inner;
-            return type_ptr(copy, true);
+            return type_ptr(copy, e->as.addr.is_mut);
         }
         case EXPR_DEREF: {
             Type pt = check_expr(c, e->as.deref);
             if (pt.kind == TY_PTR && pt.inner) return *pt.inner;
-            /* lenient */
+            diag_error(c->diag, e->loc, "cannot dereference non-pointer type");
             return type_i64();
         }
         case EXPR_FIELD: {
@@ -505,6 +539,7 @@ static Type check_expr(Ctx *c, Expr *e) {
             Type bt = check_expr(c, e->as.index.base);
             check_expr(c, e->as.index.index);
             if (bt.kind == TY_PTR && bt.inner) return *bt.inner;
+            diag_error(c->diag, e->loc, "indexing requires pointer type");
             return type_i64();
         }
         case EXPR_STRUCT_LIT: {

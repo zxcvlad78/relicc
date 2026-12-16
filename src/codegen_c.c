@@ -301,7 +301,7 @@ static void emit_expr(FILE *out, Expr *e) {
         case EXPR_DEREF:
             fprintf(out, "(*"); emit_expr(out, e->as.deref); fprintf(out, ")"); break;
         case EXPR_ADDR:
-            fprintf(out, "(&"); emit_expr(out, e->as.addr); fprintf(out, ")"); break;
+            fprintf(out, "(&"); emit_expr(out, e->as.addr.expr); fprintf(out, ")"); break;
         case EXPR_INDEX:
             emit_expr(out, e->as.index.base); fprintf(out, "["); emit_expr(out, e->as.index.index); fprintf(out, "]"); break;
         case EXPR_CAST:

@@ -130,7 +130,7 @@ struct Expr {
         Block block;
         FieldExpr field;
         Expr *deref;
-        Expr *addr;
+        struct { Expr *expr; bool is_mut; } addr;
         IndexExpr index;
         StructLitExpr struct_lit;
         CastExpr cast;

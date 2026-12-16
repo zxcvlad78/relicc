@@ -2,10 +2,12 @@
 #include "pkg.h"
 #include "fs.h"
 #include "platform.h"
+#include "sha256.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 
 static bool g_offline=false,g_locked=false,g_update=false;
 void pkg_set_mode_flags(bool offline,bool locked,bool update){ g_offline=offline; g_locked=locked; g_update=update; }
@@ -90,19 +92,90 @@ static bool version_constraint_compatible(const char*a,const char*b){
 }
 
 
+static bool has_unsafe_chars(const char*s){
+    if(!s||!*s) return true;
+    for(const unsigned char*p=(const unsigned char*)s; *p; p++){
+        if(*p < 0x20 || *p==0x7f) return true;
+    }
+    return false;
+}
+
 static bool fetch_to_file(const char*url,const char*out){
-    char cmd[4096]; snprintf(cmd,sizeof(cmd),"curl -fsSL -o '%s' '%s' >/dev/null 2>&1", out,url);
-    char *const argv[]={"sh","-c",cmd,NULL}; return plat_run_process(argv)==0;
+    if(has_unsafe_chars(url) || has_unsafe_chars(out)) return false;
+    char *const argv[]={"curl","-fsSL","--proto","=https,http,file","-o",(char*)out,(char*)url,NULL};
+    return plat_run_process(argv)==0;
 }
 static bool fetch_url_to_file(const char*url_or_path,const char*out_path,char*err,size_t errsz){
     const char*p=url_or_path; if(strncmp(p,"file://",7)==0) p+=7;
-    if(strncmp(p,"http://",7)==0||strncmp(p,"https://",8)==0){ if(is_offline()){ if(err&&errsz) snprintf(err,errsz,"offline mode: network fetch disabled (%s)", p); return false; } if(fetch_to_file(p,out_path)) return true; if(err&&errsz) snprintf(err,errsz,"failed to fetch: %s", p); return false; }
+    if(strncmp(p,"http://",7)==0||strncmp(p,"https://",8)==0){
+        if(is_offline()){ if(err&&errsz) snprintf(err,errsz,"offline mode: network fetch disabled (%s)", p); return false; }
+        if(has_unsafe_chars(p) || has_unsafe_chars(out_path)){ if(err&&errsz) snprintf(err,errsz,"invalid URL/path"); return false; }
+        if(fetch_to_file(p,out_path)) return true;
+        if(err&&errsz) snprintf(err,errsz,"failed to fetch: %s", p); return false;
+    }
     size_t len=0; char*buf=fs_read_file(p,&len); if(!buf){ if(err&&errsz) snprintf(err,errsz,"failed to read local file: %s", p); return false; }
     FILE*f=fopen(out_path,"wb"); if(!f){ free(buf); if(err&&errsz) snprintf(err,errsz,"failed to write temp: %s", out_path); return false; } fwrite(buf,1,len,f); fclose(f); free(buf); return true;
 }
 static bool json_get_string_any(const char*json,const char*key,char*out,size_t outsz){ char pat[256]; snprintf(pat,sizeof(pat),"\"%s\"",key); const char*p=strstr(json,pat); while(p){ const char*colon=strchr(p+strlen(pat),':'); if(!colon) return false; const char*q=colon+1; while(*q==' '||*q=='\t'||*q=='\n'||*q=='\r') q++; if(*q=='\"'){ q++; const char*e=strchr(q,'\"'); if(!e) return false; size_t n=(size_t)(e-q); if(n+1>outsz) n=outsz-1; memcpy(out,q,n); out[n]=0; return true; } p=strstr(colon+1,pat);} return false; }
-static bool sha256_file_matches(const char*path,const char*expected){ if(!expected||!expected[0]) return true; char *tmp=plat_make_temp_path(".sha"); if(!tmp) return true; char cmd[4096]; snprintf(cmd,sizeof(cmd),"sha256sum '%s' > '%s' 2>/dev/null", path,tmp); char *const argv[]={"sh","-c",cmd,NULL}; int rc=plat_run_process(argv); if(rc!=0){ plat_unlink(tmp); free(tmp); return true; } FILE*f=fopen(tmp,"rb"); if(!f){ plat_unlink(tmp); free(tmp); return true; } char buf[256]; size_t n=fread(buf,1,sizeof(buf)-1,f); buf[n]=0; fclose(f); plat_unlink(tmp); free(tmp); char got[256]; got[0]=0; sscanf(buf,"%255s",got); return got[0] && strcmp(got,expected)==0; }
-static bool extract_archive(const char*archive,const char*out_dir){ char cmd[4096]; snprintf(cmd,sizeof(cmd),"mkdir -p '%s' && tar -xf '%s' -C '%s' >/dev/null 2>&1", out_dir,archive,out_dir); char *const argv[]={"sh","-c",cmd,NULL}; if(plat_run_process(argv)==0) return true; snprintf(cmd,sizeof(cmd),"mkdir -p '%s' && unzip -oq '%s' -d '%s' >/dev/null 2>&1", out_dir,archive,out_dir); char *const argv2[]={"sh","-c",cmd,NULL}; return plat_run_process(argv2)==0; }
+static bool sha256_hex_eq(const char*a,const char*b){
+    if(!a||!b) return false;
+    for(size_t i=0;i<64;i++){
+        unsigned char ca=(unsigned char)a[i], cb=(unsigned char)b[i];
+        if(!ca||!cb) return false;
+        if(ca>='A'&&ca<='F') ca=(unsigned char)(ca-'A'+'a');
+        if(cb>='A'&&cb<='F') cb=(unsigned char)(cb-'A'+'a');
+        if(ca!=cb) return false;
+    }
+    return a[64]==0 && b[64]==0;
+}
+
+static bool sha256_file_matches(const char*path,const char*expected){
+    if(!relic_is_sha256_hex(expected)) return false;
+    char got[65];
+    if(!relic_sha256_file_hex(path, got)) return false;
+    return sha256_hex_eq(got, expected);
+}
+
+static bool tar_archive_is_safe(const char*archive){
+    FILE*f=fopen(archive,"rb"); if(!f) return false;
+    unsigned char buf[512];
+    int zero_blocks=0;
+    for(;;){
+        size_t n=fread(buf,1,512,f);
+        if(n==0) break;
+        if(n!=512){ fclose(f); return false; }
+        bool allzero=true; for(int i=0;i<512;i++){ if(buf[i]!=0){ allzero=false; break; } }
+        if(allzero){ zero_blocks++; if(zero_blocks>=2) break; continue; }
+        zero_blocks=0;
+        char name[101]; memset(name,0,sizeof(name)); memcpy(name,buf,100);
+        char prefix[156]; memset(prefix,0,sizeof(prefix)); memcpy(prefix,buf+155,155);
+        char full[512]; full[0]=0;
+        if(prefix[0]) snprintf(full,sizeof(full),"%s/%s", prefix, name);
+        else snprintf(full,sizeof(full),"%s", name);
+        if(full[0]==0){ fclose(f); return false; }
+        if(full[0]=='/' || full[0]=='\\'){ fclose(f); return false; }
+        if(full[0] && full[1]==':'){ fclose(f); return false; }
+        if(strstr(full,"..")!=NULL){ fclose(f); return false; }
+        char sizeoct[13]; memcpy(sizeoct,buf+124,12); sizeoct[12]=0;
+        char *endp=NULL; unsigned long sz=strtoul(sizeoct,&endp,8); (void)endp;
+        unsigned long blocks=(sz+511UL)/512UL;
+        if(fseek(f,(long)(blocks*512UL),SEEK_CUR)!=0){ fclose(f); return false; }
+    }
+    fclose(f); return true;
+}
+
+static bool extract_archive(const char*archive,const char*out_dir){
+    if(has_unsafe_chars(archive) || has_unsafe_chars(out_dir)) return false;
+    if(plat_mkdir_p(out_dir) != 0) return false;
+    if(!tar_archive_is_safe(archive)){
+        /* not a safe/recognized tar; try unzip as fallback */
+    } else {
+        char *const tarargv[]={"tar","-xf",(char*)archive,"-C",(char*)out_dir,NULL};
+        if(plat_run_process(tarargv)==0) return true;
+    }
+    char *const uzargv[]={"unzip","-oq",(char*)archive,"-d",(char*)out_dir,NULL};
+    return plat_run_process(uzargv)==0;
+}
 static const char*platform_target_name(void){
 #if defined(__APPLE__) && defined(__aarch64__)
     return "macos-aarch64";
@@ -130,7 +203,49 @@ static bool resolve_registry(const Manifest*m,const ManifestCDep*d, ResolvedRegi
     const char*env=getenv("RELIC_REGISTRY"); if(env&&env[0]){ out->name="env"; if(strncmp(env,"file://",7)==0||env[0]=='/'||env[0]=='.'){ out->kind="index-file"; out->path=env; } else { out->kind="index-http"; out->url=env; } return true; }
     return false; }
 static char*cache_root(const Manifest*m){ const char*home=getenv("HOME"); if(home&&home[0]){ char*base=join2(home,".cache/relicc/packages"); (void)plat_mkdir_p(base); return base; } return join2(m->dir?m->dir:".",".relicc/packages"); }
-static bool ensure_git_index(const Manifest*m,const ResolvedRegistry*reg,char*out,size_t outsz,char*err,size_t errsz){ if(!reg->url||!reg->url[0]){ if(err&&errsz) snprintf(err,errsz,"git registry missing url"); return false; } char*cache=cache_root(m); char dir[1400]; snprintf(dir,sizeof(dir),"%s/_index_%s",cache,(reg->name&&reg->name[0])?reg->name:"git"); char cmd[4096]; if(file_exists(dir)){ if(is_offline()){ free(cache); snprintf(out,outsz,"%s",dir); return true; } snprintf(cmd,sizeof(cmd),"git -C '%s' pull --ff-only >/dev/null 2>&1 || true", dir); } else { if(is_offline()){ free(cache); if(err&&errsz) snprintf(err,errsz,"offline mode: git registry not cached (%s)", reg->url); return false; } (void)plat_mkdir_p(cache); snprintf(cmd,sizeof(cmd),"git clone --depth 1 '%s' '%s' >/dev/null 2>&1", reg->url, dir); } char *const argv[]={"sh","-c",cmd,NULL}; int rc=plat_run_process(argv); free(cache); if(rc!=0 && !file_exists(dir)){ if(err&&errsz) snprintf(err,errsz,"failed to fetch git registry: %s", reg->url); return false; } snprintf(out,outsz,"%s",dir); return true; }
+static void sanitize_name(char*out,size_t outsz,const char*in){
+    size_t j=0;
+    if(!in||!in[0]) in="default";
+    for(size_t i=0; in[i] && j+1<outsz; i++){
+        char c=in[i];
+        if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.') out[j++]=c;
+        else out[j++]='_';
+    }
+    if(j==0) out[j++]='_';
+    out[j]=0;
+}
+
+static void hex8_of_url(const char*url,char out[17]){
+    static const char*hex="0123456789abcdef";
+    unsigned char hash[32];
+    relic_sha256((const unsigned char*)(url?url:""), url?strlen(url):0, hash);
+    for(int i=0;i<8;i++){ out[i*2]=hex[(hash[i]>>4)&0xf]; out[i*2+1]=hex[hash[i]&0xf]; }
+    out[16]=0;
+}
+
+static bool ensure_git_index(const Manifest*m,const ResolvedRegistry*reg,char*out,size_t outsz,char*err,size_t errsz){
+    if(!reg->url||!reg->url[0]){ if(err&&errsz) snprintf(err,errsz,"git registry missing url"); return false; }
+    if(has_unsafe_chars(reg->url)){ if(err&&errsz) snprintf(err,errsz,"invalid registry url"); return false; }
+    char*cache=cache_root(m);
+    char safe[256]; sanitize_name(safe,sizeof(safe),(reg->name&&reg->name[0])?reg->name:"git");
+    char urlhex[17]; hex8_of_url(reg->url,urlhex);
+    char dir[1400]; snprintf(dir,sizeof(dir),"%s/_index_%s_%s",cache,safe,urlhex);
+    if(file_exists(dir)){
+        if(is_offline()){ free(cache); snprintf(out,outsz,"%s",dir); return true; }
+        char *const argv[]={"git","-C",dir,"pull","--ff-only",NULL};
+        int rc=plat_run_process(argv);
+        if(rc!=0){ free(cache); if(err&&errsz) snprintf(err,errsz,"failed to update git registry: %s", reg->url); return false; }
+    } else {
+        if(is_offline()){ free(cache); if(err&&errsz) snprintf(err,errsz,"offline mode: git registry not cached (%s)", reg->url); return false; }
+        (void)plat_mkdir_p(cache);
+        char *const argv[]={"git","clone","--depth","1",(char*)reg->url,dir,NULL};
+        int rc=plat_run_process(argv);
+        if(rc!=0 || !file_exists(dir)){ free(cache); if(err&&errsz) snprintf(err,errsz,"failed to fetch git registry: %s", reg->url); return false; }
+    }
+    free(cache);
+    snprintf(out,outsz,"%s",dir);
+    return true;
+}
 
 static bool load_versions_json(const Manifest*m,const ResolvedRegistry*reg,const ManifestCDep*d,char versions[][128],size_t maxv,size_t*out_n,char*err,size_t errsz){ *out_n=0; char *tmp=plat_make_temp_path(".json"); if(!tmp){ if(err&&errsz) snprintf(err,errsz,"temp file failed"); return false; } bool ok=false; char ferr[512]; ferr[0]=0; const char*kind=reg->kind?reg->kind:"index-http"; char path[2048]; if(strcmp(kind,"index-git")==0||strcmp(kind,"git")==0){ char gitpath[1400]; gitpath[0]=0; if(!ensure_git_index(m,reg,gitpath,sizeof(gitpath),err,errsz)){ plat_unlink(tmp); free(tmp); return false; } snprintf(path,sizeof(path),"%s/v1/packages/%s/versions.json",gitpath,d->name); if(!file_exists(path)) snprintf(path,sizeof(path),"%s/%s/versions.json",gitpath,d->name); ok=fetch_url_to_file(path,tmp,ferr,sizeof(ferr)); }
  else if(strcmp(kind,"index-file")==0||strcmp(kind,"file")==0||(reg->path&&reg->path[0]&&(!reg->url||!reg->url[0]))){ const char*base=(reg->path&&reg->path[0])?reg->path:reg->url; snprintf(path,sizeof(path),"%s/v1/packages/%s/versions.json",base,d->name); if(!file_exists(path)) snprintf(path,sizeof(path),"%s/%s/versions.json",base,d->name); ok=fetch_url_to_file(path,tmp,ferr,sizeof(ferr)); }
@@ -146,6 +261,7 @@ static bool resolve_meta(const Manifest*m,const ManifestCDep*d,const ResolvedReg
  if(!schema[0]){ if(err&&errsz) snprintf(err,errsz,"registry response missing required 'schema' for %s (expected 1)", d->name); return false; }
  if(strcmp(schema,"1")!=0){ if(err&&errsz) snprintf(err,errsz,"unsupported resolve schema '%s' for %s (expected 1)", schema, d->name); return false; }
  if(!sha_out||!sha_out[0]){ if(err&&errsz) snprintf(err,errsz,"registry response missing required 'sha256' for %s", d->name); return false; }
+ if(!relic_is_sha256_hex(sha_out)){ if(err&&errsz) snprintf(err,errsz,"invalid sha256 for %s (expected 64 hex chars)", d->name); return false; }
  if(!rver[0]){ if(err&&errsz) snprintf(err,errsz,"registry response missing required 'version' for %s", d->name); return false; }
  return true; }
 
@@ -174,6 +290,10 @@ static bool resolve_and_install_registry_dep(const Manifest*m, ManifestCDep*d, P
     char*lfp=join2(m->dir?m->dir:".","relic.lock"); LockFile lf; memset(&lf,0,sizeof(lf)); bool have_lock=false; if(file_exists(lfp)) have_lock=read_lockfile(lfp,&lf); free(lfp);
     if(have_lock && lf.schema!=0 && lf.schema!=1){ if(err&&errsz) snprintf(err,errsz,"unsupported lock schema %d (expected 1)", lf.schema); lockfile_free(&lf); return false; }
     const LockDep*ldp = have_lock?lockfile_find(&lf,d->name):NULL;
+    if(ldp && ldp->sha256 && ldp->sha256[0] && !relic_is_sha256_hex(ldp->sha256)){
+        const char*src=ldp->source?ldp->source:"";
+        if(strcmp(src,"path")!=0 && strcmp(src,"git")!=0){ if(err&&errsz) snprintf(err,errsz,"invalid sha256 in lock for '%s' (expected 64 hex chars)", d->name); lockfile_free(&lf); return false; }
+    }
     if(is_locked()){
         if(!ldp){ if(err&&errsz) snprintf(err,errsz,"--locked: dependency '%s' not found in relic.lock", d->name); lockfile_free(&lf); return false; }
         if(lf.target && m->target && strcmp(lf.target,m->target)!=0){ if(err&&errsz) snprintf(err,errsz,"--locked: lock target '%s' does not match project target '%s'", lf.target,m->target); lockfile_free(&lf); return false; }

@@ -20,7 +20,7 @@ i32 main() {
     mut Point p = Point { x: 10, y: 20 };
     mut i32 base = sum_point(p);      // 30
 
-    *mut i32 bp = &base;
+    *mut i32 bp = &mut base;
     *bp = *bp + 5;                    // 35
 
     mut MaybeI m = MaybeI.Some(7);

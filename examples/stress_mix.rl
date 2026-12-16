@@ -16,7 +16,7 @@ i32 sum_pair(Pair p) { p.a + p.b }
 i32 main() {
     mut Pair p = Pair { a: 3, b: 4 };      // 7
     mut i32 base = sum_pair(p);
-    *mut i32 bp = &base;
+    *mut i32 bp = &mut base;
     *bp = *bp + 1;                          // 8
 
     mut Mode m1 = Mode.Add(10);

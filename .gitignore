@@ -1,8 +1,9 @@
-relicc
-*.o
+
 build/
+.DS_Store
+*.o
+.relicc/
+relicc
+relic-release.key
 *.s
 /tmp/
-.DS_Store
-
-.relicc/

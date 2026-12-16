@@ -249,6 +249,70 @@ set -e
 [ "$RC8" != "0" ]
 grep -q "requires unknown dep" "$TMP/badreq.out"
 
+# security regressions
+mkdir -p "$TMP/sec/src"
+cat > "$TMP/sec/relic.toml" << TOML
+[package]
+name = "sec"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "1.1.0"
+TOML
+cat > "$TMP/sec/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+(cd "$TMP/sec" && "$RELICC" lock >"$TMP/sec_lock.out" 2>&1)
+# bad sha256 in lock must be rejected
+python3 - <<PYY
+p='$TMP/sec/relic.lock'
+s=open(p).read()
+# corrupt sha256
+import re
+m=re.search(r'sha256 = "([0-9a-f]{64})"', s)
+assert m, s
+bad = s.replace(m.group(1), 'Z'*64, 1)
+open(p,'w').write(bad)
+PYY
+set +e
+(cd "$TMP/sec" && "$RELICC" fetch --locked >"$TMP/badsha.out" 2>&1)
+RC_BADSHA=$?
+set -e
+[ "$RC_BADSHA" != "0" ]
+
+# immutable pointer write must be rejected
+cat > "$TMP/immut.rl" << 'RL'
+i32 main() {
+    mut i32 x = 1;
+    *i32 p = &x;
+    *p = 2;
+    return x;
+}
+RL
+set +e
+"$RELICC" check "$TMP/immut.rl" >"$TMP/immut.out" 2>&1
+RC_IMMUT=$?
+set -e
+[ "$RC_IMMUT" != "0" ]
+grep -q "immutable pointer" "$TMP/immut.out"
+
+# mutable ref to immutable var must be rejected
+cat > "$TMP/immutref.rl" << 'RL'
+i32 main() {
+    i32 x = 1;
+    *mut i32 p = &mut x;
+    return *p;
+}
+RL
+set +e
+"$RELICC" check "$TMP/immutref.rl" >"$TMP/immutref.out" 2>&1
+RC_IMMUTREF=$?
+set -e
+[ "$RC_IMMUTREF" != "0" ]
+
 echo "OK: pkg graph smoke"
 
 

@@ -242,7 +242,7 @@ extern "C" P make_p(*mut i32 p, i64 n);
 extern "C" i64 sum_p(P s);
 i32 main() {
     mut i32 x = 40;
-    mut P p = make_p(&x, 2 as i64);
+    mut P p = make_p(&mut x, 2 as i64);
     sum_p(p) as i32
 }
 RL
@@ -1677,7 +1677,7 @@ import "sbvret.rl";
 struct P { i64 a; i64 b; }
 i32 main() {
     mut P p = P { a: 0 as i64, b: 0 as i64 };
-    mut *mut P pp = &p;
+    mut *mut P pp = &mut p;
     make_p__out(pp as *mut u8, 20 as i64, 22 as i64);
     mut i64 s = p.a + p.b;
     s as i32
@@ -1894,7 +1894,7 @@ import "sbvr_unsafe.rl";
 i32 main() {
     mut i32 a = 0;
     mut i32 b = 0;
-    make_p2__out(20, 22, &a, &b);
+    make_p2__out(20, 22, &mut a, &mut b);
     a + b
 }
 RL
@@ -1926,7 +1926,7 @@ i32 main() {
     mut i32 x = 0;
     mut i32 y = 0;
     mut i32 z = 0;
-    make_outer__out(10, 12, 20, &x, &y, &z);
+    make_outer__out(10, 12, 20, &mut x, &mut y, &mut z);
     x + y + z
 }
 RL
@@ -1964,7 +1964,7 @@ import "mixedret.rl";
 i32 main() {
     mut i32 a = 0;
     mut f64 b = 0.0;
-    make_m__out(20, 22.0, &a, &b);
+    make_m__out(20, 22.0, &mut a, &mut b);
     mut f64 s = (a as f64) + b;
     mut i32 ok = 0;
     if (s > 41.9) { if (s < 42.1) { ok = 1; } }
@@ -2037,7 +2037,7 @@ i32 main() {
     mut i32 b = 0;
     mut i32 c = 0;
     mut i32 d = 0;
-    make_a4__out(9, &a, &b, &c, &d);
+    make_a4__out(9, &mut a, &mut b, &mut c, &mut d);
     a + b + c + d
 }
 RL
@@ -2073,7 +2073,7 @@ i32 main() {
     mut i32 b = 0;
     mut i32 c = 0;
     mut i32 d = 0;
-    make_wrap__out(10, 11, 9, 12, &a, &b, &c, &d);
+    make_wrap__out(10, 11, 9, 12, &mut a, &mut b, &mut c, &mut d);
     mut i32 s = sum_wrap__flat(a, b, c, d);
     if (s == 42) { return 42; }
     0
@@ -2142,7 +2142,7 @@ i32 main() {
     mut *mut u8 cb = get_add1();
     mut i32 x = 0;
     mut *mut u8 fp = get_add1();
-    make_s__out(fp, 41, &cb, &x);
+    make_s__out(fp, 41, &mut cb, &mut x);
     invoke_cb(cb, x)
 }
 RL
@@ -2173,7 +2173,7 @@ extern "C" i32 d_ok(f64 v);
 struct V2 { f64 x; f64 y; }
 i32 main() {
     mut V2 v = V2 { x: 0.0, y: 0.0 };
-    mut *mut V2 vp = &v;
+    mut *mut V2 vp = &mut v;
     make_v2__out(vp as *mut u8, 20.0, 22.0);
     mut f64 s = v.x + v.y;
     d_ok(s)

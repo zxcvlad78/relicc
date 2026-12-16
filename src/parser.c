@@ -144,9 +144,9 @@ static Expr *parse_unary(Parser *p) {
     }
     if (match_p(p, TOK_AMP)) {
         Token op = p->prev;
-        bool m = false; if (match_p(p, TOK_MUT)) m = true; (void)m;
+        bool m = false; if (match_p(p, TOK_MUT)) m = true;
         Expr *right = parse_unary(p);
-        Expr *e = ast_new_expr(p->arena, EXPR_ADDR, op.loc); e->as.addr = right; return e;
+        Expr *e = ast_new_expr(p->arena, EXPR_ADDR, op.loc); e->as.addr.expr = right; e->as.addr.is_mut = m; return e;
     }
     return parse_postfix(p);
 }
