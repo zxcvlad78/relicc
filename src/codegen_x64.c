@@ -151,21 +151,25 @@ static void emit_func(FILE *out, IRFunc *f) {
     fprintf(out, "    movq %%rsp, %%rbp\n");
 
     int total_slots = f->local_count + effective_temp_slots;
-    /* reserve slots: GPR arg regs (6) + XMM arg regs (8) */
+    bool has_param = false;
+    for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_PARAM) { has_param = true; break; } }
+    /* reserve slots: GPR arg regs (6) + XMM arg regs (8) only when params exist */
     int gpr_base = total_slots;
-    int xmm_base = total_slots + 6;
-    int frame_slots = total_slots + 14;
+    int xmm_base = total_slots + (has_param ? 6 : 0);
+    int frame_slots = total_slots + (has_param ? 14 : 0);
     int frame = frame_slots * 8;
     // align to 16
     if (frame % 16 != 0) frame += 16 - (frame % 16);
     if (frame > 0) fprintf(out, "    subq $%d, %%rsp\n", frame);
     /* save arg regs */
-    for (int i = 0; i < 6; i++) {
-        emit_store_slot(out, arg_regs[i], gpr_base + i);
-    }
-    for (int i = 0; i < 8; i++) {
-        /* store xmmN to slot */
-        fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", i, slot_offset(xmm_base + i, 0));
+    if (has_param) {
+        for (int i = 0; i < 6; i++) {
+            emit_store_slot(out, arg_regs[i], gpr_base + i);
+        }
+        for (int i = 0; i < 8; i++) {
+            /* store xmmN to slot */
+            fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", i, slot_offset(xmm_base + i, 0));
+        }
     }
 
     /* precompute param class indices */
