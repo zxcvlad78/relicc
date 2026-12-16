@@ -458,7 +458,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                     IRInst *next = &f->code.items[i + 1];
                     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == ins->dst) {
                         emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                        if (use_imm) fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                        if (use_imm) {
+                            if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
+                            else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                        }
                         else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                         const char *jcc = "je";
                         bool brz = (next->op == IR_OP_BRZ);
@@ -480,7 +483,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                     }
                 }
                 emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                if (use_imm) fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                if (use_imm) {
+                    if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
+                    else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                }
                 else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                 const char *set = "sete";
                 switch (cmp_op) {
