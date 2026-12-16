@@ -3315,8 +3315,10 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
     int *def_idx = (int*)malloc(sizeof(int) * (size_t)n);
     unsigned char *is_const = (unsigned char*)malloc((size_t)n);
     long long *ival = (long long*)malloc(sizeof(long long) * (size_t)n);
-    if (!def_idx || !is_const || !ival) { free(def_idx); free(is_const); free(ival); return; }
+    int *use_count = (int*)calloc((size_t)n, sizeof(int));
+    if (!def_idx || !is_const || !ival || !use_count) { free(def_idx); free(is_const); free(ival); free(use_count); return; }
     for (int i=0;i<n;i++){ def_idx[i]=-1; is_const[i]=0; ival[i]=0; }
+    #define UC(t) do { if ((t)>=0 && (t)<n) use_count[t]++; } while(0)
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins = &f->code.items[i];
         int dst = -1;
@@ -3337,8 +3339,27 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
             if (ins->op == IR_OP_IMM) { is_const[dst] = 1; ival[dst] = ins->imm; }
             else { is_const[dst] = 0; ival[dst] = 0; }
         }
-        if (ins->op == IR_OP_LABEL) { /* keep defs; temps are SSA-like */ }
+        /* uses */
+        switch (ins->op) {
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_STORE_PTR:
+                UC(ins->a); UC(ins->b); break;
+            case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I: case IR_OP_LOAD_PTR:
+            case IR_OP_BRZ: case IR_OP_BRNZ: case IR_OP_RET:
+                UC(ins->a); break;
+            case IR_OP_STORE_LOCAL:
+                UC(ins->b); break;
+            case IR_OP_CALL:
+                for (size_t k=0;k<ins->arg_count;k++) UC(ins->args[k]);
+                break;
+            default: break;
+        }
     }
+    #undef UC
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins = &f->code.items[i];
         /* (x + c) - c  => x   and  (c + x) - c => x */
@@ -3353,6 +3374,44 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
                     }
                     if (def->a >= 0 && def->a < n && is_const[def->a] && ival[def->a] == c) {
                         ins->op = IR_OP_MOV; ins->a = def->b; ins->b = 0; continue;
+                    }
+                }
+                /* (x - c1) - c2 => x - (c1+c2) when c2 temp single-use */
+                if (def->op == IR_OP_SUB && def->b >= 0 && def->b < n && is_const[def->b] && use_count[ins->b] == 1 && use_count[def->b] == 1) {
+                    long long c1 = ival[def->b];
+                    long long sum = c1 + c;
+                    /* rewrite: make def->b const become sum, and make this ins MOV of def result? no */
+                    /* better: change this to SUB x, c2temp and set c2 imm to sum; make def dead by turning def into MOV x? */
+                    /* safe: ins becomes MOV def->a? no, not same. */
+                    /* do: ins->op=SUB; ins->a=def->a; ins->b=ins->b; update imm const of ins->b to sum */
+                    /* but need to update is_const/ival/imm instruction */
+                    int ctemp = ins->b;
+                    int cdef = def_idx[ctemp];
+                    if (cdef >= 0 && f->code.items[(size_t)cdef].op == IR_OP_IMM) {
+                        f->code.items[(size_t)cdef].imm = sum;
+                        ival[ctemp] = sum;
+                        ins->a = def->a; /* b stays ctemp */
+                        /* def (inner sub) may become dead; leave for DCE */
+                        continue;
+                    }
+                }
+                /* (x + c1) - c2 => x + (c1-c2) or x - (c2-c1) */
+                if (def->op == IR_OP_ADD && use_count[ins->b] == 1) {
+                    int c1t = -1; int xt = -1;
+                    if (def->b >= 0 && def->b < n && is_const[def->b]) { c1t = def->b; xt = def->a; }
+                    else if (def->a >= 0 && def->a < n && is_const[def->a]) { c1t = def->a; xt = def->b; }
+                    if (c1t >= 0 && xt >= 0 && use_count[c1t] == 1) {
+                        long long c1 = ival[c1t];
+                        long long diff = c1 - c; /* x + c1 - c2 */
+                        int cdef = def_idx[ins->b];
+                        if (cdef >= 0 && f->code.items[(size_t)cdef].op == IR_OP_IMM) {
+                            if (diff == 0) { ins->op = IR_OP_MOV; ins->a = xt; ins->b = 0; continue; }
+                            /* represent as ADD x, diff */
+                            f->code.items[(size_t)cdef].imm = diff;
+                            ival[ins->b] = diff;
+                            ins->op = IR_OP_ADD; ins->a = xt; /* b stays */
+                            continue;
+                        }
                     }
                 }
             }
@@ -3370,12 +3429,41 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
                     if (def->op == IR_OP_SUB && def->b >= 0 && def->b < n && is_const[def->b] && ival[def->b] == c) {
                         ins->op = IR_OP_MOV; ins->a = def->a; ins->b = 0; continue;
                     }
-                    /* (c - x)? not identity for add */
+                    /* (x + c1) + c2 => x + (c1+c2) */
+                    if (def->op == IR_OP_ADD && use_count[add_const] == 1) {
+                        int c1t = -1; int xt = -1;
+                        if (def->b >= 0 && def->b < n && is_const[def->b]) { c1t = def->b; xt = def->a; }
+                        else if (def->a >= 0 && def->a < n && is_const[def->a]) { c1t = def->a; xt = def->b; }
+                        if (c1t >= 0 && xt >= 0 && use_count[c1t] == 1) {
+                            long long c1 = ival[c1t];
+                            long long sum = c1 + c;
+                            int cdef = def_idx[add_const];
+                            if (cdef >= 0 && f->code.items[(size_t)cdef].op == IR_OP_IMM) {
+                                f->code.items[(size_t)cdef].imm = sum;
+                                ival[add_const] = sum;
+                                ins->op = IR_OP_ADD; ins->a = xt; ins->b = add_const;
+                                continue;
+                            }
+                        }
+                    }
+                    /* (x - c1) + c2 => x + (c2-c1) */
+                    if (def->op == IR_OP_SUB && def->b >= 0 && def->b < n && is_const[def->b] && use_count[add_const] == 1 && use_count[def->b] == 1) {
+                        long long c1 = ival[def->b];
+                        long long diff = c - c1;
+                        int cdef = def_idx[add_const];
+                        if (cdef >= 0 && f->code.items[(size_t)cdef].op == IR_OP_IMM) {
+                            if (diff == 0) { ins->op = IR_OP_MOV; ins->a = def->a; ins->b = 0; continue; }
+                            f->code.items[(size_t)cdef].imm = diff;
+                            ival[add_const] = diff;
+                            ins->op = IR_OP_ADD; ins->a = def->a; ins->b = add_const;
+                            continue;
+                        }
+                    }
                 }
             }
         }
     }
-    free(def_idx); free(is_const); free(ival);
+    free(def_idx); free(is_const); free(ival); free(use_count);
 }
 
 static void ir_fold_bool_ne_zero(IRFunc *f) {
