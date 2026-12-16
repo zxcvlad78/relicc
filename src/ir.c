@@ -2945,7 +2945,88 @@ bool irgen_build(IRGen *g) {
     for (size_t i = 0; i < g->sema->instances.count; i++) {
         gen_func(g, &g->sema->instances.items[i]);
     }
+    if (!diag_has_errors(g->diag)) {
+        ir_verify(&g->ir, g->diag);
+    }
     return !diag_has_errors(g->diag);
+}
+
+static const char *op_name(IROp op);
+static bool ir_temp_ok(const IRFunc *f, int t, bool allow_none) {
+    if (t < 0) return allow_none;
+    return t < f->temp_count;
+}
+
+bool ir_verify(IRProgram *p, Diag *diag) {
+    bool ok = true;
+    SrcLoc loc = {NULL, 0, 0};
+    for (size_t i = 0; i < p->funcs.count; i++) {
+        IRFunc *f = &p->funcs.items[i];
+        /* collect labels */
+        size_t label_count = 0;
+        for (size_t j = 0; j < f->code.count; j++) if (f->code.items[j].op == IR_OP_LABEL) label_count++;
+        /* verify instructions */
+        for (size_t j = 0; j < f->code.count; j++) {
+            IRInst *ins = &f->code.items[j];
+            switch (ins->op) {
+                case IR_OP_IMM:
+                case IR_OP_STR:
+                case IR_OP_FIMM:
+                case IR_OP_PARAM:
+                    if (!ir_temp_ok(f, ins->dst, false)) { diag_error(diag, loc, "ir verify: %s dst out of range in %s", op_name(ins->op), f->name); ok=false; }
+                    if (ins->op == IR_OP_STR && (ins->imm < 0 || (size_t)ins->imm >= p->strings.count)) { diag_error(diag, loc, "ir verify: str index out of range in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                    if (!ir_temp_ok(f, ins->dst, false) || !ir_temp_ok(f, ins->a, false)) { diag_error(diag, loc, "ir verify: %s temp out of range in %s", op_name(ins->op), f->name); ok=false; }
+                    break;
+                case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                    if (!ir_temp_ok(f, ins->dst, false) || !ir_temp_ok(f, ins->a, false) || !ir_temp_ok(f, ins->b, false)) { diag_error(diag, loc, "ir verify: %s temp out of range in %s", op_name(ins->op), f->name); ok=false; }
+                    break;
+                case IR_OP_JMP:
+                    if (!ins->label) { diag_error(diag, loc, "ir verify: jmp missing label in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_BRZ: case IR_OP_BRNZ:
+                    if (!ins->label || !ir_temp_ok(f, ins->a, false)) { diag_error(diag, loc, "ir verify: %s invalid in %s", op_name(ins->op), f->name); ok=false; }
+                    break;
+                case IR_OP_CALL:
+                    if (!ins->call_name) { diag_error(diag, loc, "ir verify: call missing name in %s", f->name); ok=false; }
+                    if (!ir_temp_ok(f, ins->dst, true)) { diag_error(diag, loc, "ir verify: call dst out of range in %s", f->name); ok=false; }
+                    if (ins->arg_count > 0 && !ins->args) { diag_error(diag, loc, "ir verify: call args missing in %s", f->name); ok=false; }
+                    for (size_t k = 0; k < ins->arg_count; k++) {
+                        if (!ir_temp_ok(f, ins->args[k], false)) { diag_error(diag, loc, "ir verify: call arg temp out of range in %s", f->name); ok=false; break; }
+                    }
+                    break;
+                case IR_OP_RET:
+                    if (!ir_temp_ok(f, ins->a, true)) { diag_error(diag, loc, "ir verify: ret value out of range in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_STORE_LOCAL:
+                    if (ins->a < 0 || ins->a >= f->local_count || !ir_temp_ok(f, ins->b, false)) { diag_error(diag, loc, "ir verify: store local invalid in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_LOAD_LOCAL:
+                case IR_OP_ADDR_LOCAL:
+                    if (!ir_temp_ok(f, ins->dst, false) || ins->a < 0 || ins->a >= f->local_count) { diag_error(diag, loc, "ir verify: local load/addr invalid in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_LOAD_PTR:
+                    if (!ir_temp_ok(f, ins->dst, false) || !ir_temp_ok(f, ins->a, false)) { diag_error(diag, loc, "ir verify: loadp invalid in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_STORE_PTR:
+                    if (!ir_temp_ok(f, ins->a, false) || !ir_temp_ok(f, ins->b, false)) { diag_error(diag, loc, "ir verify: storep invalid in %s", f->name); ok=false; }
+                    break;
+                case IR_OP_LABEL:
+                    if (!ins->label) { diag_error(diag, loc, "ir verify: label missing name in %s", f->name); ok=false; }
+                    break;
+                default:
+                    break;
+            }
+        }
+        (void)label_count;
+    }
+    return ok;
 }
 
 static const char *op_name(IROp op) {

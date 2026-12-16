@@ -115,6 +115,7 @@ typedef struct {
 
 void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema);
 bool irgen_build(IRGen *g);
+bool ir_verify(IRProgram *p, Diag *diag);
 void ir_print(FILE *out, IRProgram *p);
 
 #endif
