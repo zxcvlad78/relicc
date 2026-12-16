@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdint.h>
 
 static bool g_offline=false,g_locked=false,g_update=false;
 void pkg_set_mode_flags(bool offline,bool locked,bool update){ g_offline=offline; g_locked=locked; g_update=update; }
@@ -78,19 +79,6 @@ bool pkg_validate_lock_for_manifest(const Manifest*m,char*err,size_t errsz){
     lockfile_free(&lf); return true;
 }
 
-static bool semver_match(const char*want,const char*have);
-static bool version_constraint_compatible(const char*a,const char*b){
-    if(!a||!a[0]||strcmp(a,"*")==0||strcmp(a,"latest")==0) return true;
-    if(!b||!b[0]||strcmp(b,"*")==0||strcmp(b,"latest")==0) return true;
-    bool a_exact = !(a[0]=='^'||a[0]=='~'||strchr(a,'*')||(a[0]=='>'&&a[1]=='='));
-    bool b_exact = !(b[0]=='^'||b[0]=='~'||strchr(b,'*')||(b[0]=='>'&&b[1]=='='));
-    if(a_exact && b_exact) return strcmp(a,b)==0;
-    if(a_exact) return semver_match(b,a);
-    if(b_exact) return semver_match(a,b);
-    /* both ranges: conservative - only identical range strings are considered compatible */
-    return strcmp(a,b)==0;
-}
-
 
 static bool has_unsafe_chars(const char*s){
     if(!s||!*s) return true;
@@ -136,6 +124,25 @@ static bool sha256_file_matches(const char*path,const char*expected){
     return sha256_hex_eq(got, expected);
 }
 
+static bool archive_path_is_safe(const char*full){
+    if(!full||!full[0]) return false;
+    if(full[0]=='/' || full[0]=='\\') return false;
+    if(strlen(full)>1 && full[1]==':') return false;
+    /* reject traversal segments */
+    const char*p=full;
+    while(*p){
+        const char*seg=p;
+        while(*p && *p!='/' && *p!='\\') p++;
+        size_t n=(size_t)(p-seg);
+        if(n==2 && seg[0]=='.' && seg[1]=='.') return false;
+        if(n==0 && (*p=='/'||*p=='\\')) { /* empty segment like // */ return false; }
+        if(*p) p++;
+    }
+    /* reject control chars */
+    for(const unsigned char*q=(const unsigned char*)full; *q; q++){ if(*q<0x20 || *q==0x7f) return false; }
+    return true;
+}
+
 static bool tar_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
     unsigned char buf[512];
@@ -148,14 +155,15 @@ static bool tar_archive_is_safe(const char*archive){
         if(allzero){ zero_blocks++; if(zero_blocks>=2) break; continue; }
         zero_blocks=0;
         char name[101]; memset(name,0,sizeof(name)); memcpy(name,buf,100);
-        char prefix[156]; memset(prefix,0,sizeof(prefix)); memcpy(prefix,buf+155,155);
+        char prefix[156]; memset(prefix,0,sizeof(prefix)); memcpy(prefix,buf+345,155); /* ustar prefix at 345 */
         char full[512]; full[0]=0;
         if(prefix[0]) snprintf(full,sizeof(full),"%s/%s", prefix, name);
         else snprintf(full,sizeof(full),"%s", name);
-        if(full[0]==0){ fclose(f); return false; }
-        if(full[0]=='/' || full[0]=='\\'){ fclose(f); return false; }
-        if(full[0] && full[1]==':'){ fclose(f); return false; }
-        if(strstr(full,"..")!=NULL){ fclose(f); return false; }
+        if(!archive_path_is_safe(full)){ fclose(f); return false; }
+        unsigned char typeflag = buf[156];
+        /* allow regular files ('0' or NUL) and directories ('5') only */
+        if(!(typeflag==0 || typeflag=='0' || typeflag=='5')){ fclose(f); return false; }
+        /* reject pax/gnu longname/longlink/symlink/hardlink/device/etc by typeflag above */
         char sizeoct[13]; memcpy(sizeoct,buf+124,12); sizeoct[12]=0;
         char *endp=NULL; unsigned long sz=strtoul(sizeoct,&endp,8); (void)endp;
         unsigned long blocks=(sz+511UL)/512UL;
@@ -164,17 +172,78 @@ static bool tar_archive_is_safe(const char*archive){
     fclose(f); return true;
 }
 
+static uint16_t rd_u16_le(const unsigned char*p){ return (uint16_t)(p[0] | ((uint16_t)p[1]<<8)); }
+static uint32_t rd_u32_le(const unsigned char*p){ return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
+
+static bool zip_archive_is_safe(const char*archive){
+    FILE*f=fopen(archive,"rb"); if(!f) return false;
+    unsigned char sig[4];
+    bool saw_entry=false;
+    for(;;){
+        size_t n=fread(sig,1,4,f);
+        if(n==0) break;
+        if(n!=4){ fclose(f); return false; }
+        uint32_t s = rd_u32_le(sig);
+        if(s==0x04034b50u){ /* local file header */
+            unsigned char h[26];
+            if(fread(h,1,26,f)!=26){ fclose(f); return false; }
+            uint16_t flags = rd_u16_le(h+2);
+            uint16_t method = rd_u16_le(h+4);
+            uint32_t csize = rd_u32_le(h+14);
+            uint32_t usize = rd_u32_le(h+18);
+            uint16_t fnlen = rd_u16_le(h+22);
+            uint16_t exlen = rd_u16_le(h+24);
+            if(fnlen==0 || fnlen>4096){ fclose(f); return false; }
+            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ fclose(f); return false; } name[fnlen]=0;
+            if(!archive_path_is_safe(name)){ fclose(f); return false; }
+            /* reject encrypted entries */
+            if(flags & 0x1){ fclose(f); return false; }
+            (void)method; (void)usize;
+            if(fseek(f,exlen,SEEK_CUR)!=0){ fclose(f); return false; }
+            /* skip data: only when sizes are known and no data descriptor */
+            bool has_dd = (flags & 0x8) != 0;
+            if(has_dd || csize==0xFFFFFFFFu){ fclose(f); return false; /* unsupported for safety */ }
+            if(fseek(f,(long)csize,SEEK_CUR)!=0){ fclose(f); return false; }
+            saw_entry=true;
+        } else if(s==0x02014b50u){
+            /* central directory - validate names too */
+            unsigned char h[42];
+            if(fread(h,1,42,f)!=42){ fclose(f); return false; }
+            uint16_t fnlen = rd_u16_le(h+24);
+            uint16_t exlen = rd_u16_le(h+26);
+            uint16_t cmlen = rd_u16_le(h+28);
+            if(fnlen==0 || fnlen>4096){ fclose(f); return false; }
+            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ fclose(f); return false; } name[fnlen]=0;
+            if(!archive_path_is_safe(name)){ fclose(f); return false; }
+            if(fseek(f,(long)exlen + (long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
+            saw_entry=true;
+        } else if(s==0x06054b50u){
+            /* end of central directory */
+            break;
+        } else if(s==0x08074b50u || s==0x02014b50u){
+            /* data descriptor or other; shouldn't appear as next sig in our no-dd mode */
+            fclose(f); return false;
+        } else {
+            /* unknown signature - fail closed */
+            fclose(f); return false;
+        }
+    }
+    fclose(f);
+    return saw_entry;
+}
+
 static bool extract_archive(const char*archive,const char*out_dir){
     if(has_unsafe_chars(archive) || has_unsafe_chars(out_dir)) return false;
     if(plat_mkdir_p(out_dir) != 0) return false;
-    if(!tar_archive_is_safe(archive)){
-        /* not a safe/recognized tar; try unzip as fallback */
-    } else {
+    if(tar_archive_is_safe(archive)){
         char *const tarargv[]={"tar","-xf",(char*)archive,"-C",(char*)out_dir,NULL};
-        if(plat_run_process(tarargv)==0) return true;
+        return plat_run_process(tarargv)==0;
     }
-    char *const uzargv[]={"unzip","-oq",(char*)archive,"-d",(char*)out_dir,NULL};
-    return plat_run_process(uzargv)==0;
+    if(zip_archive_is_safe(archive)){
+        char *const uzargv[]={"unzip","-oq",(char*)archive,"-d",(char*)out_dir,NULL};
+        return plat_run_process(uzargv)==0;
+    }
+    return false;
 }
 static const char*platform_target_name(void){
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -191,9 +260,80 @@ static const char*platform_target_name(void){
 }
 
 typedef struct { int major,minor,patch; bool ok; } SemVer;
+typedef struct { SemVer min; SemVer max; bool has_min; bool has_max; bool max_inclusive; bool exact; bool any; bool ok; } SemRange;
+
+static SemVer semver_make(int major,int minor,int patch){ SemVer v; v.major=major; v.minor=minor; v.patch=patch; v.ok=true; return v; }
 static SemVer semver_parse(const char*s){ SemVer v={0,0,0,false}; if(!s||!*s) return v; if(s[0]=='v') s++; char*e=NULL; long a=strtol(s,&e,10); if(e==s) return v; v.major=(int)a; if(*e=='.'){ s=e+1; long b=strtol(s,&e,10); v.minor=(int)b; if(*e=='.'){ s=e+1; long c=strtol(s,&e,10); v.patch=(int)c; } } v.ok=true; return v; }
 static int semver_cmp(SemVer a,SemVer b){ if(a.major!=b.major) return a.major-b.major; if(a.minor!=b.minor) return a.minor-b.minor; return a.patch-b.patch; }
-static bool semver_match(const char*want,const char*have){ if(!want||!*want||strcmp(want,"*")==0||strcmp(want,"latest")==0) return true; if(!have||!*have) return false; if(strcmp(want,have)==0) return true; size_t n=strlen(want); if(n>2 && want[n-1]=='*' && want[n-2]=='.') return strncmp(have,want,n-1)==0; SemVer hv=semver_parse(have); if(want[0]=='^'||want[0]=='~'){ SemVer wv=semver_parse(want+1); if(!wv.ok||!hv.ok) return false; if(hv.major!=wv.major) return false; if(want[0]=='~') return hv.minor==wv.minor && semver_cmp(hv,wv)>=0; if(wv.major==0){ if(wv.minor==0) return hv.minor==0 && hv.patch==wv.patch; return hv.minor==wv.minor && semver_cmp(hv,wv)>=0; } return semver_cmp(hv,wv)>=0; } if(n>2 && want[0]=='>' && want[1]=='='){ SemVer wv=semver_parse(want+2); return wv.ok&&hv.ok && semver_cmp(hv,wv)>=0; } return false; }
+
+static SemRange semrange_any(void){ SemRange r; memset(&r,0,sizeof(r)); r.any=true; r.ok=true; return r; }
+static SemRange semrange_exact(SemVer v){ SemRange r; memset(&r,0,sizeof(r)); r.exact=true; r.has_min=r.has_max=true; r.min=r.max=v; r.max_inclusive=true; r.ok=v.ok; return r; }
+static SemRange semrange_parse(const char*want){
+    SemRange r; memset(&r,0,sizeof(r));
+    if(!want||!*want||strcmp(want,"*")==0||strcmp(want,"latest")==0) return semrange_any();
+    size_t n=strlen(want);
+    if(n>2 && want[n-1]=='*' && want[n-2]=='.'){
+        char buf[128]; if(n-2 >= sizeof(buf)) return r; memcpy(buf,want,n-2); buf[n-2]=0;
+        /* parse x.y */
+        char *e=NULL; long major=strtol(buf,&e,10); if(e==buf||*e!='.') return r;
+        char *e2=NULL; long minor=strtol(e+1,&e2,10); if(e2==e+1||*e2!=0) return r;
+        r.has_min=true; r.min=semver_make((int)major,(int)minor,0);
+        r.has_max=true; r.max=semver_make((int)major,(int)minor+1,0); r.max_inclusive=false; r.ok=true; return r;
+    }
+    if(want[0]=='^' || want[0]=='~'){
+        SemVer wv=semver_parse(want+1); if(!wv.ok) return r;
+        r.has_min=true; r.min=wv; r.has_max=true; r.max_inclusive=false; r.ok=true;
+        if(want[0]=='~') { r.max=semver_make(wv.major, wv.minor+1, 0); return r; }
+        if(wv.major!=0) r.max=semver_make(wv.major+1,0,0);
+        else if(wv.minor!=0) r.max=semver_make(0,wv.minor+1,0);
+        else r.max=semver_make(0,0,wv.patch+1);
+        return r;
+    }
+    if(n>2 && want[0]=='>' && want[1]=='='){
+        SemVer wv=semver_parse(want+2); if(!wv.ok) return r;
+        r.has_min=true; r.min=wv; r.has_max=false; r.ok=true; return r;
+    }
+    /* exact */
+    SemVer ev=semver_parse(want);
+    if(!ev.ok) return r;
+    /* ensure it was a plain version (no trailing junk) */
+    const char*s=want; if(s[0]=='v') s++;
+    char *e=NULL; strtol(s,&e,10); if(e==s) return r; if(*e=='.'){ s=e+1; strtol(s,&e,10);} if(e && *e=='.'){ s=e+1; strtol(s,&e,10);} if(e && *e!=0) return r;
+    return semrange_exact(ev);
+}
+
+static bool semver_match(const char*want,const char*have){
+    if(!have||!*have) return false;
+    SemRange r = semrange_parse(want);
+    if(!r.ok) return false;
+    if(r.any) return true;
+    SemVer hv=semver_parse(have); if(!hv.ok) return false;
+    if(r.has_min && semver_cmp(hv,r.min) < 0) return false;
+    if(r.has_max){ int c=semver_cmp(hv,r.max); if(r.max_inclusive ? c>0 : c>=0) return false; }
+    return true;
+}
+
+static bool semrange_overlap(const SemRange*a,const SemRange*b){
+    if(!a->ok || !b->ok) return false;
+    if(a->any || b->any) return true;
+    /* a.min must be <= b.max */
+    if(a->has_min && b->has_max){ int c=semver_cmp(a->min,b->max); if(c>0) return false; if(c==0 && !b->max_inclusive) return false; }
+    if(b->has_min && a->has_max){ int c=semver_cmp(b->min,a->max); if(c>0) return false; if(c==0 && !a->max_inclusive) return false; }
+    return true;
+}
+
+static bool version_constraint_compatible(const char*a,const char*b){
+    SemRange ra = semrange_parse(a);
+    SemRange rb = semrange_parse(b);
+    if(!ra.ok || !rb.ok) {
+        /* fail closed for unknown formats, except identical strings */
+        return (a&&b&&strcmp(a,b)==0);
+    }
+    return semrange_overlap(&ra,&rb);
+}
+
+
+
 
 typedef struct { const char*name; const char*kind; const char*url; const char*path; } ResolvedRegistry;
 static bool resolve_registry(const Manifest*m,const ManifestCDep*d, ResolvedRegistry*out){ memset(out,0,sizeof(*out)); const char*want=(d&&d->registry&&d->registry[0])?d->registry:(m&&m->default_registry&&m->default_registry[0]?m->default_registry:NULL);

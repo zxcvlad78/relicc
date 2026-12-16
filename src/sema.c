@@ -211,6 +211,38 @@ FuncInstance *sema_find_instance(Sema *s, const char *name, size_t name_len, Typ
 static Type check_expr(Ctx *c, Expr *e);
 static void check_stmt(Ctx *c, Stmt *s);
 
+static bool is_mutable_lvalue(Ctx *c, Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case EXPR_IDENT: {
+            VarSym *v = scope_find(c->scope, e->as.ident.name, e->as.ident.len);
+            return v && v->is_mut;
+        }
+        case EXPR_FIELD:
+            return is_mutable_lvalue(c, e->as.field.base);
+        case EXPR_DEREF: {
+            /* mutability depends on pointer type; check without emitting duplicate diags by inspecting ident */
+            Expr *p = e->as.deref;
+            if (p->kind == EXPR_IDENT) {
+                VarSym *v = scope_find(c->scope, p->as.ident.name, p->as.ident.len);
+                if (v) return v->type.kind == TY_PTR && v->type.ptr_mut;
+            }
+            /* conservative: allow (type-checked elsewhere) */
+            return true;
+        }
+        case EXPR_INDEX: {
+            Expr *b = e->as.index.base;
+            if (b->kind == EXPR_IDENT) {
+                VarSym *v = scope_find(c->scope, b->as.ident.name, b->as.ident.len);
+                if (v) return v->type.kind == TY_PTR && v->type.ptr_mut;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 static Type check_call(Ctx *c, Expr *e) {
     /* enum variant constructor: Option.Some(x) or ns::Option.Some(x) */
     if (e->as.call.callee->kind == EXPR_FIELD && e->as.call.callee->as.field.base->kind == EXPR_IDENT) {
@@ -459,6 +491,9 @@ static Type check_expr(Ctx *c, Expr *e) {
                 return type_i64();
             } else if (e->as.assign.left->kind == EXPR_FIELD) {
                 Type lt = check_expr(c, e->as.assign.left);
+                if (!is_mutable_lvalue(c, e->as.assign.left)) {
+                    diag_error(c->diag, e->loc, "cannot assign to field of immutable value");
+                }
                 Type vt = check_expr(c, e->as.assign.value);
                 if (!type_eq(lt, vt)) {
                     char eb[64], vb[64];
@@ -483,11 +518,11 @@ static Type check_expr(Ctx *c, Expr *e) {
         }
         case EXPR_ADDR: {
             if (e->as.addr.is_mut) {
-                if (e->as.addr.expr->kind == EXPR_IDENT) {
-                    VarSym *v = scope_find(c->scope, e->as.addr.expr->as.ident.name, e->as.addr.expr->as.ident.len);
-                    if (v && !v->is_mut) diag_error(c->diag, e->loc, "cannot take mutable reference to immutable variable");
+                if (!is_mutable_lvalue(c, e->as.addr.expr)) {
+                    /* allow only explicit lvalue forms we can prove mutable; reject ident/field/index/deref immutable */
+                    if (e->as.addr.expr->kind == EXPR_IDENT || e->as.addr.expr->kind == EXPR_FIELD || e->as.addr.expr->kind == EXPR_INDEX || e->as.addr.expr->kind == EXPR_DEREF)
+                        diag_error(c->diag, e->loc, "cannot take mutable reference to immutable value");
                 }
-                /* other lvalue forms: conservative (allow for now) */
             }
             Type inner = check_expr(c, e->as.addr.expr);
             Type *copy = (Type*)arena_alloc(c->arena, sizeof(Type), sizeof(void*));

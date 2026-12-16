@@ -313,6 +313,168 @@ RC_IMMUTREF=$?
 set -e
 [ "$RC_IMMUTREF" != "0" ]
 
+# immutable field assignment must be rejected
+cat > "$TMP/immutfield.rl" << 'RL'
+struct P { i32 x; }
+i32 main() { P p = P{x:1}; p.x = 2; return p.x; }
+RL
+set +e
+"$RELICC" check "$TMP/immutfield.rl" >"$TMP/immutfield.out" 2>&1
+RC_IMMUTFIELD=$?
+set -e
+[ "$RC_IMMUTFIELD" != "0" ]
+grep -q "immutable" "$TMP/immutfield.out"
+
+
+# archive safety regressions (tar traversal/symlink rejected)
+mkdir -p "$TMP/badpkg" "$TMP/projbad/src"
+printf 'schema = "1"\n' > "$TMP/badpkg/package.toml"
+printf 'pub i32 ok(){ return 1; }\n' > "$TMP/badpkg/ok.rl"
+# traversal entry
+python3 - "$TMP" <<'PYY'
+import tarfile, io, os, sys
+p=sys.argv[1]+'/badtrav.tar'
+with tarfile.open(p,'w') as tf:
+    info=tarfile.TarInfo(name='../evil.txt')
+    data=b'evil'
+    info.size=len(data)
+    tf.addfile(info, io.BytesIO(data))
+PYY
+SHA_BADTRAV=$(sha256sum "$TMP/badtrav.tar" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/badtrav/1.0.0"
+cat > "$TMP/index/v1/packages/badtrav/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/badtrav/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"badtrav", "version":"1.0.0", "url":"file://$TMP/badtrav.tar", "sha256":"$SHA_BADTRAV" }
+JSON
+cat > "$TMP/projbad/relic.toml" << TOML
+[package]
+name = "projbad"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+badtrav = "1.0.0"
+TOML
+cat > "$TMP/projbad/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbad" && HOME="$TMP/homebad" "$RELICC" lock >"$TMP/badtrav.out" 2>&1)
+RC_BADTRAV=$?
+set -e
+[ "$RC_BADTRAV" != "0" ]
+
+# symlink entry
+mkdir -p "$TMP/projbad2/src"
+python3 - "$TMP" <<'PYY'
+import tarfile, os, sys
+p=sys.argv[1]+'/badsymlink.tar'
+with tarfile.open(p,'w') as tf:
+    info=tarfile.TarInfo(name='link')
+    info.type=tarfile.SYMTYPE
+    info.linkname='/etc/passwd'
+    tf.addfile(info)
+PYY
+SHA_BADSYM=$(sha256sum "$TMP/badsymlink.tar" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/badsym/1.0.0"
+cat > "$TMP/index/v1/packages/badsym/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/badsym/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"badsym", "version":"1.0.0", "url":"file://$TMP/badsymlink.tar", "sha256":"$SHA_BADSYM" }
+JSON
+cat > "$TMP/projbad2/relic.toml" << TOML
+[package]
+name = "projbad2"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+badsym = "1.0.0"
+TOML
+cat > "$TMP/projbad2/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbad2" && HOME="$TMP/homebad2" "$RELICC" lock >"$TMP/badsym.out" 2>&1)
+RC_BADSYM=$?
+set -e
+[ "$RC_BADSYM" != "0" ]
+
+# semver range-vs-range overlap accepted (conservative no more)
+mkdir -p "$TMP/projsem/src"
+# mymath 1.1.0 exists; require ^1.0.0 and also add a fake dep requiring >=1.1.0 <2.0.0 via two deps? easier test via direct manifest constraints
+# Use two packages depending on mymath with overlapping ranges.
+mkdir -p "$TMP/pkgsem_a" "$TMP/pkgsem_b"
+printf 'schema = "1"\n' > "$TMP/pkgsem_a/package.toml"
+printf 'pub i32 aa(){ return 1; }\n' > "$TMP/pkgsem_a/a.rl"
+cat > "$TMP/pkgsem_a/relic.toml" << TOML
+[package]
+name = "pkgsem_a"
+version = "1.0.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "^1.0.0"
+TOML
+tar -cf "$TMP/a.tar" -C "$TMP/pkgsem_a" package.toml a.rl relic.toml
+SHA_A=$(sha256sum "$TMP/a.tar" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/pkgsem_a/1.0.0"
+cat > "$TMP/index/v1/packages/pkgsem_a/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/pkgsem_a/1.0.0/resolve.json" << JSON
+{ "schema":"1","name":"pkgsem_a","version":"1.0.0","url":"file://$TMP/a.tar","sha256":"$SHA_A" }
+JSON
+printf 'schema = "1"\n' > "$TMP/pkgsem_b/package.toml"
+printf 'pub i32 bb(){ return 1; }\n' > "$TMP/pkgsem_b/b.rl"
+cat > "$TMP/pkgsem_b/relic.toml" << TOML
+[package]
+name = "pkgsem_b"
+version = "1.0.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = ">=1.1.0"
+TOML
+tar -cf "$TMP/b.tar" -C "$TMP/pkgsem_b" package.toml b.rl relic.toml
+SHA_B=$(sha256sum "$TMP/b.tar" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/pkgsem_b/1.0.0"
+cat > "$TMP/index/v1/packages/pkgsem_b/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/pkgsem_b/1.0.0/resolve.json" << JSON
+{ "schema":"1","name":"pkgsem_b","version":"1.0.0","url":"file://$TMP/b.tar","sha256":"$SHA_B" }
+JSON
+cat > "$TMP/projsem/relic.toml" << TOML
+[package]
+name = "projsem"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+pkgsem_a = "1.0.0"
+pkgsem_b = "1.0.0"
+TOML
+cat > "$TMP/projsem/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+(cd "$TMP/projsem" && HOME="$TMP/homesem" "$RELICC" lock >"$TMP/sem.out" 2>&1)
+grep -q 'name = "mymath"' "$TMP/projsem/relic.lock"
+grep -q 'version = "1.1.0"' "$TMP/projsem/relic.lock"
+
 echo "OK: pkg graph smoke"
 
 
