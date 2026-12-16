@@ -36,11 +36,37 @@ static void emit_load_temp(FILE *out, IRFunc *f, int temp, const char *reg, int 
     if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = -1; }
 }
 
+static bool imm_is_deferred(const IRFunc *f, size_t i, const int *temp_use_count) {
+    if (!temp_use_count || i >= f->code.count) return false;
+    const IRInst *ins = &f->code.items[i];
+    if (ins->op != IR_OP_IMM) return false;
+    if (ins->dst < 0 || ins->dst >= f->temp_count || temp_use_count[ins->dst] != 1) return false;
+    if (i + 1 >= f->code.count) return false;
+    const IRInst *n = &f->code.items[i + 1];
+    if (!(ins->imm >= (long long)-2147483648LL && ins->imm <= 2147483647LL)) return false;
+    /* store_local fusion also means IMM won't touch rax */
+    if (n->op == IR_OP_STORE_LOCAL && n->b == ins->dst) return true;
+    bool can_imm = false;
+    if (n->op == IR_OP_ADD || n->op == IR_OP_MUL || n->op == IR_OP_AND || n->op == IR_OP_OR || n->op == IR_OP_XOR ||
+        n->op == IR_OP_EQ || n->op == IR_OP_NE || n->op == IR_OP_LT || n->op == IR_OP_GT || n->op == IR_OP_LE || n->op == IR_OP_GE) {
+        if (n->a == ins->dst || n->b == ins->dst) can_imm = true;
+    } else if (n->op == IR_OP_SUB) {
+        if (n->b == ins->dst) can_imm = true; /* a - imm */
+    }
+    return can_imm;
+}
+
 static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *temp_use_count) {
     if (!temp_use_count || temp < 0 || temp >= f->temp_count) return false;
     if (temp_use_count[temp] != 1) return false;
     if (i + 1 >= f->code.count) return false;
-    IRInst *next = &f->code.items[i + 1];
+    size_t ni = i + 1;
+    /* look through a deferred IMM (IMM won't clobber rax) */
+    if (imm_is_deferred(f, ni, temp_use_count) && f->code.items[ni].dst != temp) {
+        ni = i + 2;
+        if (ni >= f->code.count) return false;
+    }
+    IRInst *next = &f->code.items[ni];
     if (next->op == IR_OP_RET && next->a == temp) return true;
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
     if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
@@ -61,7 +87,6 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
             if (next->a == temp) return true;
             return false;
         case IR_OP_STORE_PTR:
-            /* store_ptr uses a as addr, b as val; both loaded but a loaded to rax first in our codegen? check */
             return false;
         default:
             return false;
