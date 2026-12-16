@@ -673,15 +673,29 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 break;
             case IR_OP_LOAD_LOCAL:
-                if (rax_local == ins->a) {
-                    /* rax already holds local[a]; just store to temp */
-                    emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
-                    rax_temp = ins->dst; /* rax_local stays */
-                } else {
-                    emit_load_slot(out, ins->a, "%rax");
-                    rax_local = ins->a;
-                    emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
-                    rax_temp = ins->dst;
+                {
+                    if (rax_local == ins->a) {
+                        /* rax already holds local[a] */
+                        if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
+                            rax_temp = ins->dst; /* dead temp: keep rax_local */
+                        } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
+                            rax_temp = ins->dst; /* keep in rax, preserve rax_local */
+                        } else {
+                            emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
+                            rax_temp = ins->dst; /* rax_local stays */
+                        }
+                    } else {
+                        emit_load_slot(out, ins->a, "%rax");
+                        rax_local = ins->a;
+                        if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
+                            rax_temp = ins->dst; /* dead temp */
+                        } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
+                            rax_temp = ins->dst;
+                        } else {
+                            emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
+                            rax_temp = ins->dst;
+                        }
+                    }
                 }
                 break;
             case IR_OP_ADDR_LOCAL:
