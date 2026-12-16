@@ -3812,6 +3812,7 @@ bool irgen_build(IRGen *g) {
         ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
