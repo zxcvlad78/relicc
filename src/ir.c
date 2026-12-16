@@ -3252,6 +3252,57 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_fold_not_cmp(IRFunc *f) {
+    if (f->code.count == 0 || f->temp_count <= 0) return;
+    int n = f->temp_count;
+    int *def_idx = (int*)malloc(sizeof(int) * (size_t)n);
+    if (!def_idx) return;
+    for (int i=0;i<n;i++) def_idx[i] = -1;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        int dst = -1;
+        switch (ins->op) {
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+            case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_CALL:
+                dst = ins->dst; break;
+            default: dst = -1; break;
+        }
+        if (dst >= 0 && dst < n) def_idx[dst] = (int)i;
+    }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        if (ins->op != IR_OP_NOT) continue;
+        if (ins->a < 0 || ins->a >= n) continue;
+        int di = def_idx[ins->a];
+        if (di < 0) continue;
+        IRInst *def = &f->code.items[(size_t)di];
+        /* only invert integer comparisons (float comparisons have NaN semantics) */
+        IROp inv;
+        bool has_inv = true;
+        switch (def->op) {
+            case IR_OP_EQ: inv = IR_OP_NE; break;
+            case IR_OP_NE: inv = IR_OP_EQ; break;
+            case IR_OP_LT: inv = IR_OP_GE; break;
+            case IR_OP_LE: inv = IR_OP_GT; break;
+            case IR_OP_GT: inv = IR_OP_LE; break;
+            case IR_OP_GE: inv = IR_OP_LT; break;
+            default: has_inv = false; inv = def->op; break;
+        }
+        if (!has_inv) continue;
+        /* replace NOT(cmp) with inverted cmp directly */
+        ins->op = inv;
+        ins->a = def->a;
+        ins->b = def->b;
+    }
+    free(def_idx);
+}
+
 static void ir_fold_double_neg(IRFunc *f) {
     if (f->code.count == 0 || f->temp_count <= 0) return;
     int n = f->temp_count;
@@ -4093,6 +4144,7 @@ bool irgen_build(IRGen *g) {
     for (size_t i = 0; i < g->ir.funcs.count; i++) {
         ir_peephole_func(&g->ir.funcs.items[i]);
         ir_constfold_algebraic_func(&g->ir.funcs.items[i]);
+        ir_fold_not_cmp(&g->ir.funcs.items[i]);
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
