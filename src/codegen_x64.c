@@ -267,7 +267,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_NOT:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                fprintf(out, "    cmpq $0, %%rax\n");
+                fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    sete %%al\n");
                 fprintf(out, "    movzbq %%al, %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
