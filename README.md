@@ -56,6 +56,7 @@ cd myapp
 | `fetch [--locked] [--update] [--offline]` | Fetch resolved deps into cache |
 | `tree` | Show dependency tree |
 | `doctor` | Check environment/toolchain/deps |
+| `verify --checksums SHA256SUMS [--sig ... --pubkey ...]` | Verify release checksums/signature |
 
 ## Project manifest (`relic.toml`)
 
@@ -123,4 +124,4 @@ The v0.1.0 release ships cross-platform binaries and a signed checksum manifest.
 
 ## License
 
-TBD.
+MIT (see `LICENSE`).

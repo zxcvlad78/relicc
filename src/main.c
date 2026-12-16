@@ -45,7 +45,8 @@ static void usage(FILE *out) {
         "  relicc add <name> [--header H ...] [--pkg-config P] [--link L] [-I dir] [-L dir]\n"
         "  relicc lock|fetch [--locked] [--update] [--offline]\n"
         "  relicc tree\n"
-        "  relicc doctor\n",
+        "  relicc doctor\n"
+        "  relicc verify --checksums SHA256SUMS [--sig SHA256SUMS.minisig] [--pubkey keys/relic-release.pub] [--dir .]\n",
         RELIC_NAME, RELIC_VERSION);
 }
 
@@ -2606,6 +2607,61 @@ static int cmd_build_project_or_file(int argc, char **argv, bool run_mode) {
     return rc;
 }
 
+static int cmd_verify(int argc, char **argv) {
+    const char *checksums=NULL,*sig=NULL,*pubkey=NULL,*dir=NULL;
+    for(int i=2;i<argc;i++){
+        if(strcmp(argv[i],"--checksums")==0 && i+1<argc) checksums=argv[++i];
+        else if(strcmp(argv[i],"--sig")==0 && i+1<argc) sig=argv[++i];
+        else if(strcmp(argv[i],"--pubkey")==0 && i+1<argc) pubkey=argv[++i];
+        else if(strcmp(argv[i],"--dir")==0 && i+1<argc) dir=argv[++i];
+        else { fprintf(stderr,"relicc: error: unknown verify arg: %s\n", argv[i]); return 1; }
+    }
+    if(!checksums){ fprintf(stderr,"relicc: error: verify requires --checksums <file>\n"); return 1; }
+    if((sig && !pubkey) || (!sig && pubkey)){ fprintf(stderr,"relicc: error: --sig and --pubkey must be used together\n"); return 1; }
+    if(sig && pubkey){
+        char *const ms[] = {"minisign","-Vm",(char*)checksums,"-p",(char*)pubkey,"-x",(char*)sig,NULL};
+        int rc = plat_run_process(ms);
+        if(rc!=0){ fprintf(stderr,"relicc: error: minisign signature verification failed (is minisign installed?)\n"); return 1; }
+        printf("OK: signature verified (%s)\n", checksums);
+    }
+    size_t len=0; char *src = fs_read_file(checksums,&len);
+    if(!src){ fprintf(stderr,"relicc: error: cannot read checksums: %s\n", checksums); return 1; }
+    char basebuf[4096]; basebuf[0]=0;
+    if(dir) snprintf(basebuf,sizeof(basebuf),"%s",dir);
+    else { char *d=dirname_dup(checksums); if(d){ snprintf(basebuf,sizeof(basebuf),"%s",d); free(d);} else snprintf(basebuf,sizeof(basebuf),"."); }
+    int bad=0,ok=0;
+    char *line=src;
+    while(line && *line){
+        char *nl=strpbrk(line,"\n\r"); if(nl) *nl=0;
+        while(*line==' '||*line=='\t') line++;
+        if(*line==0 || *line=='#'){ if(!nl) break; line=nl+1; continue; }
+        char hash[256]; hash[0]=0; char name[1024]; name[0]=0;
+        if(sscanf(line, "%255s %1023[^\n]", hash, name) < 2){ if(!nl) break; line=nl+1; continue; }
+        char *fn=name; while(*fn==' '||*fn=='\t'||*fn=='*') fn++;
+        size_t n=strlen(fn); while(n>0 && (fn[n-1]==' '||fn[n-1]=='\t'||fn[n-1]=='\r')) fn[--n]=0;
+        if(!*fn){ if(!nl) break; line=nl+1; continue; }
+        char full[8192];
+        if(fn[0]=='/') snprintf(full,sizeof(full),"%s",fn);
+        else snprintf(full,sizeof(full),"%s/%s", basebuf, fn);
+        char *tmp=plat_make_temp_path(".sha"); if(!tmp){ fprintf(stderr,"relicc: error: temp path failed\n"); free(src); return 1; }
+        char cmd[32768];
+        snprintf(cmd,sizeof(cmd)," (sha256sum '%s' 2>/dev/null || shasum -a 256 '%s' 2>/dev/null) > '%s'", full, full, tmp);
+        char *const shargv[]={"sh","-c",cmd,NULL};
+        int rc=plat_run_process(shargv);
+        if(rc!=0){ fprintf(stderr,"FAIL: %s (cannot hash)\n", fn); bad++; plat_unlink(tmp); free(tmp); if(!nl) break; line=nl+1; continue; }
+        FILE *hf=fopen(tmp,"rb"); if(!hf){ fprintf(stderr,"FAIL: %s (cannot read hash)\n", fn); bad++; plat_unlink(tmp); free(tmp); if(!nl) break; line=nl+1; continue; }
+        char gotbuf[512]; size_t gn=fread(gotbuf,1,sizeof(gotbuf)-1,hf); gotbuf[gn]=0; fclose(hf); plat_unlink(tmp); free(tmp);
+        char got[256]; got[0]=0; sscanf(gotbuf,"%255s", got);
+        if(got[0] && strcmp(got,hash)==0){ printf("OK: %s\n", fn); ok++; }
+        else { fprintf(stderr,"FAIL: %s (expected %s got %s)\n", fn, hash, got[0]?got:"(none)"); bad++; }
+        if(!nl) break; line=nl+1;
+    }
+    free(src);
+    if(bad>0){ fprintf(stderr,"relicc: error: %d checksum(s) failed, %d ok\n", bad, ok); return 1; }
+    printf("OK: %d checksum(s) verified\n", ok);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage(stderr); return 1; }
     bool off=false,locked=false,upd=false;
@@ -2693,6 +2749,9 @@ int main(int argc, char **argv) {
         printf("pkg-config: %s\n", system("pkg-config --version >/dev/null 2>&1")==0?"ok":"missing");
         const char*e=getenv("RELIC_REGISTRY"); printf("RELIC_REGISTRY: %s\n", e&&e[0]?e:"(unset)");
         return 0;
+    }
+    if (strcmp(cmd,"verify")==0) {
+        return cmd_verify(argc, argv);
     }
     if (strcmp(cmd,"bind")==0) {
         if (argc < 4) { fprintf(stderr,"relicc: error: usage: relicc bind <header.h> -o <out.rl> [-I <dir> ...]\n"); return 1; }
