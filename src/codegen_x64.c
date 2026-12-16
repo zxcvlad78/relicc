@@ -103,7 +103,35 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
     IRInst *next = &f->code.items[ni];
     int refs = ir_inst_temp_refs(next, temp);
     if (refs <= 0) return false;
-    if (refs != temp_use_count[temp]) return false; /* all remaining uses must be in this instruction */
+    if (refs != temp_use_count[temp]) {
+        /* special: cmp fused with brz/brnz keeps lhs in rax and seeds target; allow if only other use is RET temp at target */
+        bool is_cmp = (next->op == IR_OP_EQ || next->op == IR_OP_NE || next->op == IR_OP_LT || next->op == IR_OP_GT || next->op == IR_OP_LE || next->op == IR_OP_GE);
+        if (is_cmp && refs == 1 && temp_use_count[temp] == 2 && ni + 1 < f->code.count) {
+            IRInst *br = &f->code.items[ni + 1];
+            bool br_uses_cmp = ((br->op == IR_OP_BRZ || br->op == IR_OP_BRNZ) && br->a == next->dst && temp_use_count[next->dst] == 1);
+            if (br_uses_cmp && br->label) {
+                int lhs = next->a, rhs = next->b;
+                if (rhs == temp && lhs != temp) { lhs = next->b; rhs = next->a; }
+                if (lhs == temp) {
+                    /* require single-predecessor target so codegen seeds rax_temp */
+                    int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && strcmp(f->code.items[k].label, br->label)==0) ec++; }
+                    if (ec == 1) {
+                        bool ok = false;
+                        for (size_t k=0;k<f->code.count;k++) {
+                            if (f->code.items[k].op == IR_OP_LABEL && f->code.items[k].label && strcmp(f->code.items[k].label, br->label)==0) {
+                                size_t j=k+1;
+                                while (j < f->code.count && f->code.items[j].op == IR_OP_LABEL) j++;
+                                if (j < f->code.count && f->code.items[j].op == IR_OP_RET && f->code.items[j].a == temp) ok = true;
+                                break;
+                            }
+                        }
+                        if (ok) return true;
+                    }
+                }
+            }
+        }
+        return false; /* all remaining uses must be in this instruction */
+    }
     if (next->op == IR_OP_RET && next->a == temp) return true;
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
     if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
