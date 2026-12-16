@@ -3051,6 +3051,80 @@ static void ir_peephole_func(IRFunc *f) {
     }
     #undef DEF
     #undef USE
+    /* constant folding for pure integer ops with known IMM operands (straight-line) */
+    {
+        long long *ival = (long long*)malloc(sizeof(long long) * (size_t)n);
+        unsigned char *is_const = (unsigned char*)calloc((size_t)n, 1);
+        if (ival && is_const) {
+            for (size_t i=0;i<f->code.count;i++) {
+                IRInst *ins = &f->code.items[i];
+                /* clear dst const by default when defined */
+                int dst = ins->dst;
+                bool defines = false;
+                switch(ins->op){
+                    case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+                    case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                    case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+                    case IR_OP_LOAD_PTR:
+                    case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                    case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                    case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                    case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                    case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                        defines = (dst >= 0 && dst < n); break;
+                    case IR_OP_CALL:
+                        if (dst >= 0 && dst < n) { is_const[dst]=0; }
+                        if (ins->call_ret_agg2 > 1 && ins->b >= 0 && ins->b < n) { is_const[ins->b]=0; }
+                        defines = false;
+                        break;
+                    default: break;
+                }
+                if (defines) is_const[dst] = 0;
+
+                if (ins->op == IR_OP_IMM) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ins->imm; }
+                    continue;
+                }
+                if (ins->op == IR_OP_MOV && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[ins->a]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_NEG && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=-ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_NOT && ins->a>=0 && ins->a<n && is_const[ins->a]) {
+                    if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=~ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
+                    continue;
+                }
+                /* binary int ops */
+                if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_const[ins->a] && is_const[ins->b] && dst>=0 && dst<n) {
+                    long long a=ival[ins->a], b=ival[ins->b], r=0; bool ok=true;
+                    switch(ins->op){
+                        case IR_OP_ADD: r=a+b; break;
+                        case IR_OP_SUB: r=a-b; break;
+                        case IR_OP_MUL: r=a*b; break;
+                        case IR_OP_DIV: if(b==0) ok=false; else r=a/b; break;
+                        case IR_OP_MOD: if(b==0) ok=false; else r=a%b; break;
+                        case IR_OP_AND: r=a&b; break;
+                        case IR_OP_OR:  r=a|b; break;
+                        case IR_OP_XOR: r=a^b; break;
+                        case IR_OP_SHL: r=(b>=0 && b<64)?(a<<b):0; ok=(b>=0 && b<64); break;
+                        case IR_OP_SHR: r=(b>=0 && b<64)?(a>>b):0; ok=(b>=0 && b<64); break;
+                        case IR_OP_EQ: r=(a==b); break;
+                        case IR_OP_NE: r=(a!=b); break;
+                        case IR_OP_LT: r=(a<b); break;
+                        case IR_OP_GT: r=(a>b); break;
+                        case IR_OP_LE: r=(a<=b); break;
+                        case IR_OP_GE: r=(a>=b); break;
+                        default: ok=false; break;
+                    }
+                    if (ok) { ins->op=IR_OP_IMM; ins->imm=r; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=r; }
+                }
+            }
+            free(ival); free(is_const);
+        }
+    }
     /* propagate single-use MOV temps: replace uses of dst with src */
     /* build replacement map */
     int *rep=(int*)malloc(sizeof(int)*(size_t)n);
