@@ -2941,6 +2941,39 @@ void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema) {
     memset(g,0,sizeof(*g)); g->arena=arena; g->diag=diag; g->prog=prog; g->sema=sema;
 }
 
+static bool ir_label_refd(IRFunc *f, const char *name) {
+    if (!name) return false;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if ((ins->op==IR_OP_JMP || ins->op==IR_OP_BRZ || ins->op==IR_OP_BRNZ) && ins->label && strcmp(ins->label, name)==0) return true;
+    }
+    return false;
+}
+
+static void ir_drop_unreachable(IRFunc *f) {
+    if (f->code.count == 0) return;
+    for (int pass=0; pass<2; pass++) {
+        unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+        if (!drop) return;
+        bool dead = false;
+        for (size_t i=0;i<f->code.count;i++) {
+            IRInst *ins=&f->code.items[i];
+            if (dead) {
+                if (ins->op == IR_OP_LABEL) {
+                    if (ir_label_refd(f, ins->label)) { dead = false; /* reachable label */ }
+                    else { drop[i] = 1; continue; /* unreachable label */ }
+                } else { drop[i] = 1; continue; }
+            }
+            if (ins->op == IR_OP_JMP || ins->op == IR_OP_RET) dead = true;
+        }
+        size_t w=0; size_t removed=0;
+        for(size_t i=0;i<f->code.count;i++){ if(drop[i]) { removed++; continue; } if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count = w;
+        free(drop);
+        if (removed == 0) break;
+    }
+}
+
 static void ir_dce_dead_pure(IRFunc *f) {
     if (f->temp_count <= 0 || f->code.count == 0) return;
     int n = f->temp_count;
@@ -3444,6 +3477,8 @@ bool irgen_build(IRGen *g) {
         ir_peephole_func(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
+        ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
