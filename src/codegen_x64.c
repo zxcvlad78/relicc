@@ -242,7 +242,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 rax_temp = -1; rax_local = -1;
                 break;
             case IR_OP_IMM:
-                fprintf(out, "    movq $%lld, %%rax\n", ins->imm);
+                if (ins->imm == 0) fprintf(out, "    xorl %%eax, %%eax\n");
+                else fprintf(out, "    movq $%lld, %%rax\n", ins->imm);
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_FIMM:
@@ -658,7 +659,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                     }
                 } else {
-                    fprintf(out, "    movq $0, %%rax\n");
+                    fprintf(out, "    xorl %%eax, %%eax\n");
                 }
                 fprintf(out, "    movq %%rbp, %%rsp\n");
                 fprintf(out, "    popq %%rbp\n");
