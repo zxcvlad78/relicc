@@ -3252,6 +3252,63 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_fold_bool_return_branch(IRFunc *f) {
+    if (f->code.count < 6) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    bool changed=false;
+    for (size_t i = 0; i + 6 <= f->code.count; i++) {
+        IRInst *b = &f->code.items[i];
+        if (b->op != IR_OP_BRZ && b->op != IR_OP_BRNZ) continue;
+        IRInst *imm1 = &f->code.items[i+1];
+        IRInst *ret1 = &f->code.items[i+2];
+        IRInst *lab  = &f->code.items[i+3];
+        IRInst *imm2 = &f->code.items[i+4];
+        IRInst *ret2 = &f->code.items[i+5];
+        if (imm1->op != IR_OP_IMM || ret1->op != IR_OP_RET) continue;
+        if (lab->op  != IR_OP_LABEL) continue;
+        if (imm2->op != IR_OP_IMM || ret2->op != IR_OP_RET) continue;
+        if (!lab->label || !b->label || strcmp(lab->label, b->label) != 0) continue;
+        if (ret1->a != imm1->dst || ret2->a != imm2->dst) continue;
+        long long v1 = imm1->imm;
+        long long v2 = imm2->imm;
+        bool ret1_is_one = (v1 == 1);
+        bool ret1_is_zero = (v1 == 0);
+        bool ret2_is_one = (v2 == 1);
+        bool ret2_is_zero = (v2 == 0);
+        if (!((ret1_is_one && ret2_is_zero) || (ret1_is_zero && ret2_is_one))) continue;
+        /* ensure label only referenced by this branch */
+        int refs = 0;
+        for (size_t k=0;k<f->code.count;k++) {
+            IRInst *x=&f->code.items[k];
+            if ((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ) && x->label && strcmp(x->label, lab->label)==0) refs++;
+        }
+        if (refs != 1) continue;
+        bool want_cond_true = ret1_is_one; /* value returned on fallthrough */
+        bool cond_is_truthy;
+        if (b->op == IR_OP_BRZ) {
+            cond_is_truthy = want_cond_true; /* fallthrough when cond != 0 */
+        } else {
+            cond_is_truthy = !want_cond_true; /* fallthrough when cond == 0 */
+        }
+        int cond = b->a;
+        int zero_tmp = imm2->dst; /* reuse dead temp */
+        int res_tmp = imm1->dst;  /* reuse */
+        IRInst imm0; memset(&imm0,0,sizeof(imm0)); imm0.op=IR_OP_IMM; imm0.dst=zero_tmp; imm0.imm=0;
+        IRInst cmpi; memset(&cmpi,0,sizeof(cmpi)); cmpi.op=cond_is_truthy?IR_OP_NE:IR_OP_EQ; cmpi.dst=res_tmp; cmpi.a=cond; cmpi.b=zero_tmp;
+        IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=res_tmp;
+        *b = imm0; *imm1 = cmpi; *ret1 = reti;
+        drop[i+3]=1; drop[i+4]=1; drop[i+5]=1;
+        changed=true;
+        i += 5;
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop);
+}
+
 static void ir_fold_addsub_cancel(IRFunc *f) {
     if (f->code.count == 0 || f->temp_count <= 0) return;
     int n = f->temp_count;
@@ -4217,6 +4274,7 @@ bool irgen_build(IRGen *g) {
         ir_fold_addsub_cancel(&g->ir.funcs.items[i]);
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
+        ir_fold_bool_return_branch(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
