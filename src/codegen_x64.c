@@ -354,6 +354,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k;
                             }
                             if (sh > 0) fprintf(out, "    shlq $%d, %%rax\n", sh);
+                            else if (mv == 3) fprintf(out, "    leaq (%%rax,%%rax,2), %%rax\n");
+                            else if (mv == 5) fprintf(out, "    leaq (%%rax,%%rax,4), %%rax\n");
+                            else if (mv == 9) fprintf(out, "    leaq (%%rax,%%rax,8), %%rax\n");
                             else if (mv == 1) { /* identity, no-op */ }
                             else if (mv == -1) fprintf(out, "    negq %%rax\n");
                             else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
