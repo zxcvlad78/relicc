@@ -3252,6 +3252,65 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_fold_redundant_zero_return(IRFunc *f) {
+    if (f->code.count < 4) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    bool changed=false;
+    for (size_t i = 0; i + 4 < f->code.count; i++) {
+        IRInst *b = &f->code.items[i];
+        /* Pattern A: brnz cond,L; imm 0; ret imm; L; ret cond */
+        if (b->op == IR_OP_BRNZ) {
+            IRInst *imm = &f->code.items[i+1];
+            IRInst *ret1 = &f->code.items[i+2];
+            IRInst *lab = &f->code.items[i+3];
+            IRInst *ret2 = &f->code.items[i+4];
+            if (imm->op == IR_OP_IMM && imm->imm == 0 && ret1->op == IR_OP_RET && ret1->a == imm->dst &&
+                lab->op == IR_OP_LABEL && lab->label && b->label && strcmp(lab->label, b->label) == 0 &&
+                ret2->op == IR_OP_RET && ret2->a == b->a) {
+                int refs = 0;
+                for (size_t k=0;k<f->code.count;k++) {
+                    IRInst *x=&f->code.items[k];
+                    if ((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ) && x->label && strcmp(x->label, lab->label)==0) refs++;
+                }
+                if (refs == 1) {
+                    IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=b->a;
+                    *b = reti;
+                    drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; drop[i+4]=1;
+                    changed=true; i += 4; continue;
+                }
+            }
+        }
+        /* Pattern B: brz cond,L; ret cond; L; imm 0; ret imm */
+        if (b->op == IR_OP_BRZ) {
+            IRInst *ret1 = &f->code.items[i+1];
+            IRInst *lab = &f->code.items[i+2];
+            IRInst *imm = &f->code.items[i+3];
+            IRInst *ret2 = &f->code.items[i+4];
+            if (ret1->op == IR_OP_RET && ret1->a == b->a &&
+                lab->op == IR_OP_LABEL && lab->label && b->label && strcmp(lab->label, b->label) == 0 &&
+                imm->op == IR_OP_IMM && imm->imm == 0 && ret2->op == IR_OP_RET && ret2->a == imm->dst) {
+                int refs = 0;
+                for (size_t k=0;k<f->code.count;k++) {
+                    IRInst *x=&f->code.items[k];
+                    if ((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ) && x->label && strcmp(x->label, lab->label)==0) refs++;
+                }
+                if (refs == 1) {
+                    IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=b->a;
+                    *b = reti;
+                    drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; drop[i+4]=1;
+                    changed=true; i += 4; continue;
+                }
+            }
+        }
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop);
+}
+
 static void ir_fold_bool_return_branch(IRFunc *f) {
     if (f->code.count < 6) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -4447,6 +4506,7 @@ bool irgen_build(IRGen *g) {
         ir_fold_addsub_cancel(&g->ir.funcs.items[i]);
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
+        ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
         ir_fold_bool_return_branch(&g->ir.funcs.items[i]);
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
@@ -4467,6 +4527,10 @@ bool irgen_build(IRGen *g) {
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
+        ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
+        ir_drop_unreachable(&g->ir.funcs.items[i]);
+        ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
