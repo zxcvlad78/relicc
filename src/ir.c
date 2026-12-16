@@ -3252,6 +3252,41 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_dce_redundant_store_local(IRFunc *f) {
+    if (f->code.count == 0 || f->local_count <= 0) return;
+    for (size_t i=0;i<f->code.count;i++) if (f->code.items[i].op == IR_OP_ADDR_LOCAL) return;
+    int *last_temp = (int*)malloc(sizeof(int) * (size_t)f->local_count);
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!last_temp || !drop) { free(last_temp); free(drop); return; }
+    for (int i=0;i<f->local_count;i++) last_temp[i] = -1;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        if (ins->op == IR_OP_LABEL || ins->op == IR_OP_JMP || ins->op == IR_OP_RET) {
+            for (int k=0;k<f->local_count;k++) last_temp[k] = -1;
+            continue;
+        }
+        /* BRZ/BRNZ fall through; taken edge is handled when we reach its LABEL */
+        if (ins->op == IR_OP_STORE_LOCAL) {
+            int slot = ins->a;
+            int v = ins->b;
+            if (slot >= 0 && slot < f->local_count) {
+                if (v >= 0 && last_temp[slot] == v) { drop[i] = 1; continue; }
+                last_temp[slot] = v;
+            } else {
+                for (int k=0;k<f->local_count;k++) last_temp[k] = -1;
+            }
+            continue;
+        }
+        /* other ops do not mutate locals when no ADDR_LOCAL exists */
+    }
+    size_t removed=0; for(size_t i=0;i<f->code.count;i++) if(drop[i]) removed++;
+    if (removed>0) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(last_temp); free(drop);
+}
+
 static void ir_dce_dead_store_local_block(IRFunc *f) {
     if (f->code.count == 0 || f->local_count <= 0) return;
     /* conservative: skip if any ADDR_LOCAL exists */
@@ -4021,6 +4056,7 @@ bool irgen_build(IRGen *g) {
         ir_thread_jumps(&g->ir.funcs.items[i]);
         ir_forward_local_loads_blocks(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_redundant_store_local(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
