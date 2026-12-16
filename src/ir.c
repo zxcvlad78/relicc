@@ -3039,6 +3039,46 @@ static void ir_drop_unreachable(IRFunc *f) {
     }
 }
 
+static void ir_forward_local_loads_blocks(IRFunc *f) {
+    if (f->code.count == 0 || f->local_count <= 0) return;
+    bool has_addr_local=false;
+    for (size_t i=0;i<f->code.count;i++) if (f->code.items[i].op==IR_OP_ADDR_LOCAL) { has_addr_local=true; break; }
+    int *slot_temp = (int*)malloc(sizeof(int) * (size_t)f->local_count);
+    if (!slot_temp) return;
+    for (int i=0;i<f->local_count;i++) slot_temp[i] = -1;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_LABEL) { for (int s=0;s<f->local_count;s++) slot_temp[s] = -1; continue; }
+        if (ins->op == IR_OP_STORE_LOCAL) {
+            if (ins->a>=0 && ins->a<f->local_count) slot_temp[ins->a] = ins->b;
+            continue;
+        }
+        if (ins->op == IR_OP_LOAD_LOCAL) {
+            if (ins->a>=0 && ins->a<f->local_count && slot_temp[ins->a] >= 0) {
+                ins->op = IR_OP_MOV;
+                ins->b = 0;
+                /* a becomes known source temp */
+                ins->a = slot_temp[ins->a];
+                /* keep dst as-is */
+            } else if (ins->a>=0 && ins->a<f->local_count) {
+                slot_temp[ins->a] = ins->dst;
+            }
+            continue;
+        }
+        if (ins->op == IR_OP_CALL || ins->op == IR_OP_STORE_PTR || ins->op == IR_OP_JMP || ins->op == IR_OP_RET) {
+            for (int s=0;s<f->local_count;s++) slot_temp[s] = -1;
+            continue;
+        }
+        if (ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) {
+            /* fallthrough preserves known slot temps; taken path reaches label which clears */
+            continue;
+        }
+        if (ins->op == IR_OP_LOAD_PTR && has_addr_local) { for (int s=0;s<f->local_count;s++) slot_temp[s] = -1; continue; }
+        if (ins->op == IR_OP_ADDR_LOCAL) { if (ins->a>=0 && ins->a<f->local_count) slot_temp[ins->a] = -1; continue; }
+    }
+    free(slot_temp);
+}
+
 static void ir_dce_dead_store_local_block(IRFunc *f) {
     if (f->code.count == 0 || f->local_count <= 0) return;
     /* conservative: skip if any ADDR_LOCAL exists */
@@ -3589,6 +3629,7 @@ bool irgen_build(IRGen *g) {
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
         ir_thread_jumps(&g->ir.funcs.items[i]);
+        ir_forward_local_loads_blocks(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
