@@ -597,12 +597,19 @@ static void emit_func(FILE *out, IRFunc *f) {
                     }
                 }
                 if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
-                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
-                else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
-                else fprintf(out, "    imulq %%rcx, %%rax\n");
-                emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                if (lhs == rhs && (ins->op == IR_OP_ADD || ins->op == IR_OP_MUL)) {
+                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %%rax\n");
+                    else fprintf(out, "    imulq %%rax, %%rax\n");
+                    emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                } else {
+                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
+                    else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
+                    else fprintf(out, "    imulq %%rcx, %%rax\n");
+                    emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                }
                 break;
             }
             case IR_OP_DIV:
