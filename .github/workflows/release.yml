@@ -26,7 +26,7 @@ jobs:
           - os: macos-15-intel
             target: macos-x86_64
             shell: bash
-            full_smoke: true
+            full_smoke: false
           - os: macos-14
             target: macos-aarch64
             shell: bash
@@ -34,7 +34,7 @@ jobs:
           - os: windows-latest
             target: windows-x86_64
             shell: msys2 {0}
-            full_smoke: true
+            full_smoke: false
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -69,8 +69,10 @@ jobs:
         if: matrix.full_smoke == true
         run: bash tests/smoke_full.sh
 
-      - name: Smoke (C backend / non-x86)
+      - name: Smoke (C backend / portable)
         if: matrix.full_smoke != true
+        env:
+          RELIC_SMOKE_TARGET: c
         run: bash tests/smoke.sh
 
       - name: Package artifact

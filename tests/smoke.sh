@@ -5,6 +5,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 BIN="$ROOT/relicc"
+TARGET="${RELIC_SMOKE_TARGET:-native}"
+TARGET_FLAG=()
+if [ "$TARGET" = "c" ]; then
+  TARGET_FLAG=(--target c)
+fi
 
 echo "[1] build compiler"
 make -s
@@ -24,23 +29,23 @@ echo "[4] emit-ir / emit-asm"
 echo "[5] build and run examples"
 mkdir -p build
 
-"$BIN" build examples/hello.rl -o build/hello
+"$BIN" build examples/hello.rl ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"} -o build/hello
 set +e
-./build/hello
+if [ -x ./build/hello.exe ]; then ./build/hello.exe; else ./build/hello; fi
 rc=$?
 set -e
 if [ "$rc" -ne 0 ]; then echo "hello expected exit 0, got $rc"; exit 1; fi
 
-"$BIN" build examples/fib.rl -o build/fib
+"$BIN" build examples/fib.rl ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"} -o build/fib
 set +e
-./build/fib
+if [ -x ./build/fib.exe ]; then ./build/fib.exe; else ./build/fib; fi
 rc=$?
 set -e
 if [ "$rc" -ne 55 ]; then echo "fib(10) expected exit 55, got $rc"; exit 1; fi
 
-"$BIN" build examples/generic_id.rl -o build/generic_id
+"$BIN" build examples/generic_id.rl ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"} -o build/generic_id
 set +e
-./build/generic_id
+if [ -x ./build/generic_id.exe ]; then ./build/generic_id.exe; else ./build/generic_id; fi
 rc=$?
 set -e
 if [ "$rc" -ne 42 ]; then echo "generic_id expected exit 42, got $rc"; exit 1; fi
@@ -55,7 +60,7 @@ grep -q "immutable" build/mut_err.out
 
 echo "[7] run command"
 set +e
-"$BIN" run examples/hello.rl >/dev/null
+"$BIN" run examples/hello.rl ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"} >/dev/null
 rc=$?
 set -e
 if [ "$rc" -ne 0 ]; then echo "run hello expected 0, got $rc"; exit 1; fi

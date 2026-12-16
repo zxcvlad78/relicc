@@ -2,6 +2,44 @@
 #include <string.h>
 #include <ctype.h>
 
+static const FuncDecl *g_cur_decl = NULL;
+static Type *g_type_args = NULL;
+static size_t g_type_arg_count = 0;
+
+static bool c_name_eq(const char *a, size_t al, const char *b, size_t bl) {
+    return al == bl && (al == 0 || memcmp(a, b, al) == 0);
+}
+
+static void emit_resolved_name_type(FILE *out, Type t) {
+    switch (t.kind) {
+        case TY_I8: fprintf(out, "int8_t"); return;
+        case TY_I16: fprintf(out, "int16_t"); return;
+        case TY_I32: fprintf(out, "int32_t"); return;
+        case TY_I64: fprintf(out, "int64_t"); return;
+        case TY_U8: fprintf(out, "uint8_t"); return;
+        case TY_U16: fprintf(out, "uint16_t"); return;
+        case TY_U32: fprintf(out, "uint32_t"); return;
+        case TY_U64: fprintf(out, "uint64_t"); return;
+        case TY_ISIZE: fprintf(out, "intptr_t"); return;
+        case TY_USIZE: fprintf(out, "uintptr_t"); return;
+        case TY_BOOL: fprintf(out, "bool"); return;
+        case TY_CHAR: fprintf(out, "char"); return;
+        case TY_VOID: fprintf(out, "void"); return;
+        case TY_F32: fprintf(out, "float"); return;
+        case TY_F64: fprintf(out, "double"); return;
+        case TY_STRUCT:
+        case TY_ENUM:
+            fprintf(out, "%.*s", (int)t.name_len, t.name ? t.name : "");
+            return;
+        case TY_PTR:
+            if (t.inner) { emit_resolved_name_type(out, *t.inner); fprintf(out, "*"); }
+            else fprintf(out, "void*");
+            return;
+        default:
+            fprintf(out, "int32_t"); return;
+    }
+}
+
 static void emit_type(FILE *out, TypeRef t) {
     if (t.is_ptr) {
         /* map void* (represented as *mut u8) to C void* for better FFI compat */
@@ -12,6 +50,16 @@ static void emit_type(FILE *out, TypeRef t) {
         emit_type(out, *t.inner);
         fprintf(out, "*");
         return;
+    }
+    /* generic param substitution */
+    if (g_cur_decl && g_cur_decl->is_generic && g_type_args) {
+        for (size_t i = 0; i < g_cur_decl->generic_params.count && i < g_type_arg_count; i++) {
+            GenericParam *gp = &g_cur_decl->generic_params.items[i];
+            if (c_name_eq(t.name, t.name_len, gp->name, gp->name_len)) {
+                emit_resolved_name_type(out, g_type_args[i]);
+                return;
+            }
+        }
     }
     if (t.name_len == 3 && memcmp(t.name, "i32", 3) == 0) { fprintf(out, "int32_t"); return; }
     if (t.name_len == 3 && memcmp(t.name, "i64", 3) == 0) { fprintf(out, "int64_t"); return; }
@@ -352,17 +400,42 @@ bool codegen_c_emit(FILE *out, Program *prog, Sema *sema) {
         for (size_t j=0;j<f->params.count;j++){ if(j) fprintf(out,", "); emit_type(out,f->params.items[j].type); fprintf(out," %.*s",(int)f->params.items[j].name_len,f->params.items[j].name); }
         fprintf(out, ");\n");
     }
+    /* generic instantiation prototypes */
+    for (size_t i=0; sema && i<sema->instances.count; i++) {
+        FuncInstance *inst = &sema->instances.items[i];
+        if (!inst->is_generic_inst) continue;
+        if (!inst->decl || inst->decl->is_extern) continue;
+        g_cur_decl = inst->decl; g_type_args = inst->args; g_type_arg_count = inst->arg_count;
+        emit_type(out, inst->decl->ret_type); fprintf(out, " %s(", inst->mangled ? inst->mangled : "");
+        for (size_t j=0;j<inst->decl->params.count;j++){ if(j) fprintf(out,", "); emit_type(out,inst->decl->params.items[j].type); fprintf(out," %.*s",(int)inst->decl->params.items[j].name_len,inst->decl->params.items[j].name); }
+        fprintf(out, ");\n");
+        g_cur_decl = NULL; g_type_args = NULL; g_type_arg_count = 0;
+    }
     fprintf(out, "\n");
 
     /* function bodies */
     for (size_t i=0;i<prog->funcs.count;i++) {
         FuncDecl *f = prog->funcs.items[i];
         if (f->is_generic || f->is_extern || !f->has_body) continue;
+        g_cur_decl = NULL; g_type_args = NULL; g_type_arg_count = 0;
         emit_type(out, f->ret_type); fprintf(out, " %.*s(", (int)f->name_len, f->name);
         for (size_t j=0;j<f->params.count;j++){ if(j) fprintf(out,", "); emit_type(out,f->params.items[j].type); fprintf(out," %.*s",(int)f->params.items[j].name_len,f->params.items[j].name); }
         fprintf(out, ") ");
         emit_block(out, &f->body, 0, true, &f->ret_type);
         fprintf(out, "\n");
+    }
+    /* generic instantiation bodies */
+    for (size_t i=0; sema && i<sema->instances.count; i++) {
+        FuncInstance *inst = &sema->instances.items[i];
+        if (!inst->is_generic_inst) continue;
+        if (!inst->decl || inst->decl->is_extern || !inst->decl->has_body) continue;
+        g_cur_decl = inst->decl; g_type_args = inst->args; g_type_arg_count = inst->arg_count;
+        emit_type(out, inst->decl->ret_type); fprintf(out, " %s(", inst->mangled ? inst->mangled : "");
+        for (size_t j=0;j<inst->decl->params.count;j++){ if(j) fprintf(out,", "); emit_type(out,inst->decl->params.items[j].type); fprintf(out," %.*s",(int)inst->decl->params.items[j].name_len,inst->decl->params.items[j].name); }
+        fprintf(out, ") ");
+        emit_block(out, &inst->decl->body, 0, true, &inst->decl->ret_type);
+        fprintf(out, "\n");
+        g_cur_decl = NULL; g_type_args = NULL; g_type_arg_count = 0;
     }
 
     return true;
