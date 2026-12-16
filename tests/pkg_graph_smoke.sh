@@ -434,6 +434,82 @@ RC_BADZ=$?
 set -e
 [ "$RC_BADZ" != "0" ]
 
+# zip Unicode Path extra field must be rejected
+python3 - "$TMP" <<'PYY'
+import zipfile, struct, sys
+p=sys.argv[1]+'/badupath.zip'
+with zipfile.ZipFile(p,'w', zipfile.ZIP_STORED) as z:
+    z.writestr('safe.txt','ok')
+b=bytearray(open(p,'rb').read())
+# inject 0x7075 extra field into central directory
+idx=b.find(b'PK\x01\x02')
+assert idx!=-1
+fnlen=struct.unpack('<H', b[idx+28:idx+30])[0]
+exlen=struct.unpack('<H', b[idx+30:idx+32])[0]
+cmlen=struct.unpack('<H', b[idx+32:idx+34])[0]
+# build extra field: id=0x7075, size=5, data 'xxxxx'
+extra = struct.pack('<HH', 0x7075, 5) + b'xxxxx'
+new_ex = b[idx+46+fnlen:idx+46+fnlen+exlen] + extra
+b = b[:idx+30] + struct.pack('<H', len(new_ex)) + b[idx+32:idx+46+fnlen] + new_ex + b[idx+46+fnlen+exlen:]
+# also patch local header
+lidx=b.find(b'PK\x03\x04')
+lfn=struct.unpack('<H', b[lidx+26:lidx+28])[0]
+lex=struct.unpack('<H', b[lidx+28:lidx+30])[0]
+new_lex = b[lidx+30+lfn:lidx+30+lfn+lex] + extra
+b = b[:lidx+28] + struct.pack('<H', len(new_lex)) + b[lidx+30:lidx+30+lfn] + new_lex + b[lidx+30+lfn+lex:]
+open(p,'wb').write(b)
+PYY
+SHA_BADUP=$(sha256sum "$TMP/badupath.zip" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/badup/1.0.0"
+cat > "$TMP/index/v1/packages/badup/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/badup/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"badup", "version":"1.0.0", "url":"file://$TMP/badupath.zip", "sha256":"$SHA_BADUP" }
+JSON
+mkdir -p "$TMP/projbadup/src"
+cat > "$TMP/projbadup/relic.toml" << TOML
+[package]
+name = "projbadup"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+badup = "1.0.0"
+TOML
+cat > "$TMP/projbadup/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadup" && HOME="$TMP/homebadup" "$RELICC" lock >"$TMP/badup.out" 2>&1)
+RC_BADUP=$?
+set -e
+[ "$RC_BADUP" != "0" ]
+
+# semver leading zero / partial version must be rejected
+mkdir -p "$TMP/projbadsem2/src"
+cat > "$TMP/projbadsem2/relic.toml" << TOML
+[package]
+name = "projbadsem2"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "01.2.3"
+TOML
+cat > "$TMP/projbadsem2/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadsem2" && HOME="$TMP/homebadsem2" "$RELICC" lock >"$TMP/badsem2.out" 2>&1)
+RC_BADSEM2=$?
+set -e
+[ "$RC_BADSEM2" != "0" ]
+
 
 # archive safety regressions (tar traversal/symlink rejected)
 mkdir -p "$TMP/badpkg" "$TMP/projbad/src"

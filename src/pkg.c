@@ -144,20 +144,20 @@ static bool archive_path_is_safe(const char*full){
     return true;
 }
 
-static bool tar_parse_octal_size(const unsigned char field[12], unsigned long *out){
+static bool tar_parse_octal_size(const unsigned char field[12], uint64_t *out){
     /* reject base-256 (high bit set) */
     if(field[0] & 0x80) return false;
     size_t i=0;
     while(i<12 && (field[i]==' ' || field[i]=='\0')) i++;
     if(i==12){ *out=0; return true; }
-    unsigned long v=0;
+    uint64_t v=0;
     size_t digits=0;
     for(; i<12; i++){
         unsigned char c=field[i];
         if(c==' ' || c=='\0') break;
         if(c<'0' || c>'7') return false;
-        if(v > (ULONG_MAX - (unsigned long)(c-'0'))/8) return false;
-        v = v*8 + (unsigned long)(c-'0');
+        if(v > (UINT64_MAX - (uint64_t)(c-'0'))/8) return false;
+        v = v*8 + (uint64_t)(c-'0');
         digits++;
     }
     if(digits==0) return false;
@@ -196,7 +196,7 @@ static bool tar_archive_is_safe(const char*archive){
     int zero_blocks=0;
     for(;;){
         size_t n=fread(buf,1,512,f);
-        if(n==0) break;
+        if(n==0){ fclose(f); return false; /* unexpected EOF without terminator */ }
         if(n!=512){ fclose(f); return false; }
         bool allzero=true; for(int i=0;i<512;i++){ if(buf[i]!=0){ allzero=false; break; } }
         if(allzero){ zero_blocks++; if(zero_blocks>=2) break; continue; }
@@ -212,21 +212,43 @@ static bool tar_archive_is_safe(const char*archive){
         /* allow regular files ('0' or NUL) and directories ('5') only */
         if(!(typeflag==0 || typeflag=='0' || typeflag=='5')){ fclose(f); return false; }
         /* reject pax/gnu longname/longlink/symlink/hardlink/device/etc by typeflag above */
-        unsigned long sz=0;
+        uint64_t sz=0;
         if(!tar_parse_octal_size(buf+124, &sz)){ fclose(f); return false; }
         /* directories should not carry payload */
         if((typeflag=='5') && sz!=0){ fclose(f); return false; }
-        unsigned long blocks=(sz+511UL)/512UL;
-        if(blocks > (ULONG_MAX/512UL)) { fclose(f); return false; }
-        long offset = (long)(blocks*512UL);
-        if(offset < 0){ fclose(f); return false; }
-        if(fseek(f,offset,SEEK_CUR)!=0){ fclose(f); return false; }
+        if(sz > UINT64_MAX - 511ULL){ fclose(f); return false; }
+        uint64_t blocks=(sz + 511ULL) / 512ULL;
+        if(blocks > (UINT64_MAX / 512ULL)) { fclose(f); return false; }
+        uint64_t offset64 = blocks * 512ULL;
+        if(offset64 > (uint64_t)LONG_MAX){ fclose(f); return false; }
+        if(fseek(f,(long)offset64,SEEK_CUR)!=0){ fclose(f); return false; }
     }
     fclose(f); return true;
 }
 
 static uint16_t rd_u16_le(const unsigned char*p){ return (uint16_t)(p[0] | ((uint16_t)p[1]<<8)); }
 static uint32_t rd_u32_le(const unsigned char*p){ return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
+
+static bool zip_extra_fields_safe(FILE*f, uint16_t exlen){
+    if(exlen==0) return true;
+    unsigned char *buf=(unsigned char*)malloc(exlen);
+    if(!buf) return false;
+    if(fread(buf,1,exlen,f)!=exlen){ free(buf); return false; }
+    size_t off=0;
+    while(off + 4 <= exlen){
+        uint16_t id = rd_u16_le(buf+off);
+        uint16_t sz = rd_u16_le(buf+off+2);
+        off += 4;
+        if((size_t)sz > (size_t)exlen - off){ free(buf); return false; }
+        /* reject fields that can carry alternate names/paths or ambiguous metadata */
+        if(id==0x7075u /*Info-ZIP Unicode Path*/ || id==0x756eu /*ASi Unix*/ || id==0x6375u /*Unicode Comment*/){ free(buf); return false; }
+        /* fail closed on unknown extra fields? No - too strict. allow others. */
+        off += sz;
+    }
+    if(off != exlen){ free(buf); return false; }
+    free(buf);
+    return true;
+}
 
 static bool zip_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
@@ -253,7 +275,7 @@ static bool zip_archive_is_safe(const char*archive){
             /* reject encrypted entries */
             if(flags & 0x1){ fclose(f); return false; }
             (void)method; (void)usize;
-            if(fseek(f,exlen,SEEK_CUR)!=0){ fclose(f); return false; }
+            if(!zip_extra_fields_safe(f, exlen)){ fclose(f); return false; }
             /* skip data: only when sizes are known and no data descriptor */
             bool has_dd = (flags & 0x8) != 0;
             if(has_dd || csize==0xFFFFFFFFu){ fclose(f); return false; /* unsupported for safety */ }
@@ -286,7 +308,8 @@ static bool zip_archive_is_safe(const char*archive){
                 /* DOS attrs: reject symlink-like impossible here; still reject weird attrs? */
                 (void)ext_attrs;
             }
-            if(fseek(f,(long)exlen + (long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
+            if(!zip_extra_fields_safe(f, exlen)){ fclose(f); return false; }
+            if(fseek(f,(long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
             saw_entry=true;
             saw_central=true;
         } else if(s==0x06054b50u){
@@ -335,20 +358,34 @@ typedef struct { int major,minor,patch; bool ok; } SemVer;
 typedef struct { SemVer min; SemVer max; bool has_min; bool has_max; bool max_inclusive; bool exact; bool any; bool ok; } SemRange;
 
 static SemVer semver_make(int major,int minor,int patch){ SemVer v; v.major=major; v.minor=minor; v.patch=patch; v.ok=true; return v; }
+static bool parse_u31_strict(const char*s, const char**end, int*out){
+    if(!s||!*s||s[0]<'0'||s[0]>'9') return false;
+    if(s[0]=='0' && s[1]>='0' && s[1]<='9') return false; /* leading zero */
+    errno=0;
+    char *e=NULL;
+    long v=strtol(s,&e,10);
+    if(e==s) return false;
+    if(errno==ERANGE || v<0 || v>INT_MAX) return false;
+    /* ensure digits only consumed */
+    for(const char*p=s;p<e;p++){ if(*p<'0'||*p>'9') return false; }
+    *out=(int)v;
+    *end=e;
+    return true;
+}
+
 static SemVer semver_parse(const char*s){
     SemVer v={0,0,0,false}; if(!s||!*s) return v;
     if(s[0]=='v') s++;
-    char*e=NULL; long a=strtol(s,&e,10); if(e==s||a<0) return v;
-    v.major=(int)a; v.minor=0; v.patch=0;
-    if(*e=='.'){
-        s=e+1; long b=strtol(s,&e,10); if(e==s||b<0) return v; v.minor=(int)b;
-        if(*e=='.'){
-            s=e+1; long c=strtol(s,&e,10); if(e==s||c<0) return v; v.patch=(int)c; e=(char*)e; /* advance */
-        }
-    }
-    /* reject trailing garbage (allow only end) */
+    const char*p=s; const char*e=NULL; int a=0,b=0,c=0;
+    if(!parse_u31_strict(p,&e,&a)) return v;
+    if(*e!='.') return v; /* require major.minor.patch */
+    p=e+1;
+    if(!parse_u31_strict(p,&e,&b)) return v;
+    if(*e!='.') return v;
+    p=e+1;
+    if(!parse_u31_strict(p,&e,&c)) return v;
     if(*e!='\0') return v;
-    v.ok=true;
+    v.major=a; v.minor=b; v.patch=c; v.ok=true;
     return v;
 }
 static int semver_cmp(SemVer a,SemVer b){ if(a.major!=b.major) return a.major-b.major; if(a.minor!=b.minor) return a.minor-b.minor; return a.patch-b.patch; }
