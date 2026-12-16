@@ -44,7 +44,28 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
     if (next->op == IR_OP_RET && next->a == temp) return true;
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
     if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
-    return false;
+    /* binary/unary ops that will load/keep this temp in rax immediately */
+    switch (next->op) {
+        case IR_OP_ADD: case IR_OP_MUL: case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR:
+        case IR_OP_EQ: case IR_OP_NE:
+            /* commutative: codegen swaps if rhs is already in rax */
+            if (next->a == temp || next->b == temp) return true;
+            return false;
+        case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+            /* compare: codegen swaps operands/condition when rhs is already in rax */
+            if (next->a == temp || next->b == temp) return true;
+            return false;
+        case IR_OP_SUB: case IR_OP_DIV: case IR_OP_MOD: case IR_OP_SHL: case IR_OP_SHR:
+        case IR_OP_F2I:
+        case IR_OP_NEG: case IR_OP_NOT:
+            if (next->a == temp) return true;
+            return false;
+        case IR_OP_STORE_PTR:
+            /* store_ptr uses a as addr, b as val; both loaded but a loaded to rax first in our codegen? check */
+            return false;
+        default:
+            return false;
+    }
 }
 
 static void emit_store_temp(FILE *out, IRFunc *f, const char *reg, int temp, int *rax_temp, int *rax_local, const int *temp_use_count, const int *temp_slot_map, size_t cur_i, int effective_local_count) {
