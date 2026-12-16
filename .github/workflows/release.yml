@@ -106,18 +106,27 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Sign checksums (minisign, optional)
+      - name: Sign checksums (minisign)
         env:
           RELIC_MINISIGN_KEY: ${{ secrets.RELIC_MINISIGN_KEY }}
+          RELIC_MINISIGN_KEY_PASSWORD: ${{ secrets.RELIC_MINISIGN_KEY_PASSWORD }}
         run: |
-          if [ -n "${RELIC_MINISIGN_KEY:-}" ]; then
-            sudo apt-get update && sudo apt-get install -y minisign
-            printf '%s\n' "$RELIC_MINISIGN_KEY" > /tmp/minisign.key
-            minisign -Sm dist/SHA256SUMS -s /tmp/minisign.key
-            rm -f /tmp/minisign.key
-          else
-            echo "RELIC_MINISIGN_KEY not set; skipping signature (NOT release-ready)."
+          if [ -z "${RELIC_MINISIGN_KEY:-}" ]; then
+            echo "RELIC_MINISIGN_KEY not set; refusing to publish unsigned release."
+            exit 1
           fi
+          curl -fsSL -o /tmp/minisign.tar.gz https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+          tar -xzf /tmp/minisign.tar.gz -C /tmp
+          MS=/tmp/minisign-linux/x86_64/minisign
+          chmod +x "$MS"
+          umask 077
+          printf '%s\n' "$RELIC_MINISIGN_KEY" > /tmp/minisign.key
+          if [ -n "${RELIC_MINISIGN_KEY_PASSWORD:-}" ]; then
+            python3 -c $'import os,pty,sys\npw=(os.environ["RELIC_MINISIGN_KEY_PASSWORD"]+"\\n").encode()\nm,s=pty.openpty(); os.write(m,pw); os.close(m)\npid=os.fork()\nif pid==0:\n os.close(0); os.dup2(s,0); os.close(s); os.execvp(sys.argv[1],sys.argv[1:])\nos.close(s); _,st=os.waitpid(pid,0); raise SystemExit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1))' "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key
+          else
+            "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key -W
+          fi
+          rm -f /tmp/minisign.key
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
