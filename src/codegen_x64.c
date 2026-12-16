@@ -296,21 +296,34 @@ static void emit_func(FILE *out, IRFunc *f) {
         else { param_gp[i] = gp++; param_fp[i] = -1; }
     }
     int save_gp = 0, save_fp = 0;
+    bool need_gp_save[6] = {false,false,false,false,false,false};
+    bool need_fp_save[8] = {false,false,false,false,false,false,false,false};
     if (has_param) {
-        if (f->decl && f->decl->is_variadic) { save_gp = 6; save_fp = 8; }
+        if (f->decl && f->decl->is_variadic) { save_gp = 6; save_fp = 8; for(int i=0;i<6;i++) need_gp_save[i]=true; for(int i=0;i<8;i++) need_fp_save[i]=true; }
         else {
+            bool sim_gp_live[6] = {true,true,true,true,true,true};
+            bool sim_fp_live[8] = {true,true,true,true,true,true,true,true};
             for (size_t pi=0; pi<f->code.count; pi++) {
-                if (f->code.items[pi].op != IR_OP_PARAM) continue;
-                long long idx = f->code.items[pi].imm;
+                IRInst *pins = &f->code.items[pi];
+                if (pins->op == IR_OP_CALL) { for(int j=0;j<6;j++) sim_gp_live[j]=false; for(int j=0;j<8;j++) sim_fp_live[j]=false; }
+                if (pins->op == IR_OP_DIV || pins->op == IR_OP_MOD) { sim_gp_live[2]=false; sim_gp_live[3]=false; }
+                if (pins->op == IR_OP_SHL || pins->op == IR_OP_SHR) { sim_gp_live[3]=false; }
+                if (pins->op != IR_OP_PARAM) continue;
+                long long idx = pins->imm;
                 if (idx >= 0 && (size_t)idx < pc && param_fp[(size_t)idx] >= 0) {
                     int fpidx = param_fp[(size_t)idx]; if (fpidx < 8 && fpidx + 1 > save_fp) save_fp = fpidx + 1;
+                    if (fpidx >= 0 && fpidx < 8 && !sim_fp_live[fpidx]) need_fp_save[fpidx] = true;
                 } else if (idx >= 0 && (size_t)idx < pc && param_gp[(size_t)idx] >= 0) {
                     int gpidx = param_gp[(size_t)idx]; if (gpidx < 6 && gpidx + 1 > save_gp) save_gp = gpidx + 1;
+                    if (gpidx >= 0 && gpidx < 6 && !sim_gp_live[gpidx]) need_gp_save[gpidx] = true;
                 } else if (idx >= 0 && idx < 6) {
                     int gpidx = (int)idx; if (gpidx + 1 > save_gp) save_gp = gpidx + 1; /* fallback/sret */
+                    if (!sim_gp_live[gpidx]) need_gp_save[gpidx] = true;
+                } else {
+                    /* stack-passed: no reg save */
                 }
             }
-            if (pc == 0 && save_gp == 0 && save_fp == 0) { save_gp = 6; save_fp = 8; } /* conservative */
+            if (pc == 0 && save_gp == 0 && save_fp == 0) { save_gp = 6; save_fp = 8; for(int i=0;i<6;i++) need_gp_save[i]=true; for(int i=0;i<8;i++) need_fp_save[i]=true; } /* conservative */
         }
     }
 
@@ -324,12 +337,14 @@ static void emit_func(FILE *out, IRFunc *f) {
     } else if (leaf_align) {
         fprintf(out, "    subq $8, %%rsp\n");
     }
-    /* save arg regs (only those actually used by params) */
+    /* save arg regs only when their home slot may be read */
     if (has_param) {
         for (int i = 0; i < save_gp; i++) {
+            if (!need_gp_save[i]) continue;
             emit_store_slot(out, arg_regs[i], gpr_base + i);
         }
         for (int i = 0; i < save_fp; i++) {
+            if (!need_fp_save[i]) continue;
             /* store xmmN to slot */
             fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", i, slot_offset(xmm_base + i, 0));
         }
@@ -369,6 +384,8 @@ static void emit_func(FILE *out, IRFunc *f) {
             }
             if (!consumes) pending_imm_temp = -1;
         }
+        if (ins->op == IR_OP_DIV || ins->op == IR_OP_MOD) { gp_live[2]=false; gp_live[3]=false; }
+        if (ins->op == IR_OP_SHL || ins->op == IR_OP_SHR) { gp_live[3]=false; }
         switch (ins->op) {
             case IR_OP_LABEL: {
                 fprintf(out, "%s:\n", ins->label);
