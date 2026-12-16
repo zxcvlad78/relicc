@@ -109,7 +109,6 @@ jobs:
       - name: Sign checksums (minisign)
         env:
           RELIC_MINISIGN_KEY: ${{ secrets.RELIC_MINISIGN_KEY }}
-          RELIC_MINISIGN_KEY_PASSWORD: ${{ secrets.RELIC_MINISIGN_KEY_PASSWORD }}
         run: |
           if [ -z "${RELIC_MINISIGN_KEY:-}" ]; then
             echo "RELIC_MINISIGN_KEY not set; refusing to publish unsigned release."
@@ -121,11 +120,7 @@ jobs:
           chmod +x "$MS"
           umask 077
           printf '%s\n' "$RELIC_MINISIGN_KEY" > /tmp/minisign.key
-          if [ -n "${RELIC_MINISIGN_KEY_PASSWORD:-}" ]; then
-            python3 -c $'import os,pty,sys\npw=(os.environ["RELIC_MINISIGN_KEY_PASSWORD"]+"\\n").encode()\nm,s=pty.openpty(); os.write(m,pw); os.close(m)\npid=os.fork()\nif pid==0:\n os.close(0); os.dup2(s,0); os.close(s); os.execvp(sys.argv[1],sys.argv[1:])\nos.close(s); _,st=os.waitpid(pid,0); raise SystemExit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1))' "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key
-          else
-            "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key -W
-          fi
+          "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key -W
           rm -f /tmp/minisign.key
 
       - name: Create GitHub Release
