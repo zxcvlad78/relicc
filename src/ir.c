@@ -2948,6 +2948,40 @@ static void ir_peephole_func(IRFunc *f) {
         IROp op=f->code.items[i].op;
         if (op==IR_OP_JMP||op==IR_OP_BRZ||op==IR_OP_BRNZ||op==IR_OP_LABEL) return;
     }
+    /* forward local loads after stores (straight-line, conservative around memory ops) */
+    {
+        int *slot_temp = (int*)malloc(sizeof(int) * (size_t)(f->local_count > 0 ? f->local_count : 1));
+        if (slot_temp) {
+            for (int i=0;i<f->local_count;i++) slot_temp[i] = -1;
+            bool has_addr_local = false;
+            for (size_t i=0;i<f->code.count;i++) if (f->code.items[i].op == IR_OP_ADDR_LOCAL) { has_addr_local = true; break; }
+            for (size_t i=0;i<f->code.count;i++) {
+                IRInst *ins = &f->code.items[i];
+                if (ins->op == IR_OP_STORE_LOCAL) {
+                    if (ins->a >= 0 && ins->a < f->local_count) slot_temp[ins->a] = ins->b;
+                } else if (ins->op == IR_OP_LOAD_LOCAL) {
+                    if (ins->a >= 0 && ins->a < f->local_count && slot_temp[ins->a] >= 0) {
+                        /* replace load with mov from known temp */
+                        ins->op = IR_OP_MOV;
+                        ins->b = 0;
+                        ins->a = slot_temp[ins->a];
+                        /* dst stays same */
+                    } else if (ins->a >= 0 && ins->a < f->local_count) {
+                        slot_temp[ins->a] = ins->dst;
+                    }
+                } else if (ins->op == IR_OP_CALL || ins->op == IR_OP_STORE_PTR || ins->op == IR_OP_LOAD_PTR) {
+                    /* conservative: calls/pointer stores may affect locals (if addressed); pointer loads don't but keep simple */
+                    if (ins->op == IR_OP_CALL || ins->op == IR_OP_STORE_PTR || (has_addr_local && ins->op == IR_OP_LOAD_PTR)) {
+                        for (int s=0;s<f->local_count;s++) slot_temp[s] = -1;
+                    }
+                } else if (ins->op == IR_OP_ADDR_LOCAL) {
+                    /* address taken - invalidate that slot */
+                    if (ins->a >= 0 && ins->a < f->local_count) slot_temp[ins->a] = -1;
+                }
+            }
+            free(slot_temp);
+        }
+    }
     int n=f->temp_count;
     int *def_count=(int*)calloc((size_t)n,sizeof(int));
     int *use_count=(int*)calloc((size_t)n,sizeof(int));
