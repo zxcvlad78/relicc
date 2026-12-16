@@ -3351,6 +3351,11 @@ static void ir_peephole_func(IRFunc *f) {
                     if (ins->op == IR_OP_XOR && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
                     if ((ins->op == IR_OP_SHL || ins->op == IR_OP_SHR) && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
                     if (ins->op == IR_OP_DIV && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MOD && b_const && (bv == 1 || bv == -1)) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_AND && b_const && bv == -1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_AND && a_const && av == -1) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_OR && b_const && bv == -1) { ins->op=IR_OP_IMM; ins->imm=-1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=-1; continue; }
+                    if (ins->op == IR_OP_OR && a_const && av == -1) { ins->op=IR_OP_IMM; ins->imm=-1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=-1; continue; }
                 }
                 /* binary int ops */
                 if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_const[ins->a] && is_const[ins->b] && dst>=0 && dst<n) {
