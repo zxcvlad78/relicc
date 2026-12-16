@@ -3462,6 +3462,36 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
                 }
             }
         }
+        /* (x * c1) * c2 => x * (c1*c2) */
+        if (ins->op == IR_OP_MUL) {
+            int c2t = -1; int other = -1;
+            if (ins->b >= 0 && ins->b < n && is_const[ins->b]) { c2t = ins->b; other = ins->a; }
+            else if (ins->a >= 0 && ins->a < n && is_const[ins->a]) { c2t = ins->a; other = ins->b; }
+            if (c2t >= 0 && other >= 0 && other < n && use_count[c2t] == 1) {
+                int di = def_idx[other];
+                if (di >= 0) {
+                    IRInst *def = &f->code.items[(size_t)di];
+                    if (def->op == IR_OP_MUL) {
+                        int c1t = -1; int xt = -1;
+                        if (def->b >= 0 && def->b < n && is_const[def->b]) { c1t = def->b; xt = def->a; }
+                        else if (def->a >= 0 && def->a < n && is_const[def->a]) { c1t = def->a; xt = def->b; }
+                        if (c1t >= 0 && xt >= 0 && use_count[c1t] == 1) {
+                            long long prod = ival[c1t] * ival[c2t];
+                            int cdef = def_idx[c2t];
+                            if (cdef >= 0 && f->code.items[(size_t)cdef].op == IR_OP_IMM) {
+                                if (prod == 0) { ins->op = IR_OP_IMM; ins->imm = 0; ins->a = 0; ins->b = 0; continue; }
+                                if (prod == 1) { ins->op = IR_OP_MOV; ins->a = xt; ins->b = 0; continue; }
+                                if (prod == -1) { ins->op = IR_OP_NEG; ins->a = xt; ins->b = 0; continue; }
+                                f->code.items[(size_t)cdef].imm = prod;
+                                ival[c2t] = prod;
+                                ins->op = IR_OP_MUL; ins->a = xt; ins->b = c2t;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     free(def_idx); free(is_const); free(ival); free(use_count);
 }
