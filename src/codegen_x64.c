@@ -476,13 +476,13 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_BRZ:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                fprintf(out, "    cmpq $0, %%rax\n");
+                fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    je %s\n", ins->label);
                 rax_temp = -1; rax_local = -1;
                 break;
             case IR_OP_BRNZ:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                fprintf(out, "    cmpq $0, %%rax\n");
+                fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    jne %s\n", ins->label);
                 rax_temp = -1; rax_local = -1;
                 break;
