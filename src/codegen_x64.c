@@ -130,6 +130,29 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
     }
 }
 
+static bool temp_rax_only(IRFunc *f, int t, const int *temp_use_count) {
+    if (!temp_use_count || t<0 || t>=f->temp_count || temp_use_count[t]!=1) return false;
+    int def_i = -1; int defs=0;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        int dst = -999;
+        switch(ins->op){
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+            case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_CALL: dst=ins->dst; break;
+            default: dst=-999; break;
+        }
+        if (dst == t) { def_i = (int)i; defs++; if (defs>1) return false; }
+    }
+    if (defs!=1 || def_i<0) return false;
+    return next_consumes_temp_rax(f, (size_t)def_i, t, temp_use_count);
+}
+
 static void emit_store_temp(FILE *out, IRFunc *f, const char *reg, int temp, int *rax_temp, int *rax_local, const int *temp_use_count, const int *temp_slot_map, size_t cur_i, int effective_local_count) {
     (void)f;
     if (temp_use_count && temp >= 0 && temp < f->temp_count && temp_use_count[temp] == 0) {
@@ -223,10 +246,11 @@ static void emit_func(FILE *out, IRFunc *f) {
         #undef DEF_T
         #undef USE_T
     }
-    /* compact stack slots: drop dead temps, keep live temp order (safe) */
+    /* compact stack slots: drop dead temps and rax-only single-use temps (safe) */
     int slot_count = 0;
     for (int t=0;t<f->temp_count;t++) {
         if (temp_use_count[t] == 0) { temp_slot_map[t] = 0; continue; }
+        if (temp_rax_only(f, t, temp_use_count)) { temp_slot_map[t] = 0; continue; }
         temp_slot_map[t] = slot_count++;
     }
     int effective_temp_slots = slot_count;
@@ -922,7 +946,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 } else {
                     fprintf(out, "    xorl %%eax, %%eax\n");
                 }
-                fprintf(out, "    movq %%rbp, %%rsp\n");
+                if (frame > 0) fprintf(out, "    movq %%rbp, %%rsp\n");
                 fprintf(out, "    popq %%rbp\n");
                 fprintf(out, "    ret\n");
                 dead_after_term = true;
@@ -1052,7 +1076,7 @@ static void emit_func(FILE *out, IRFunc *f) {
     // fallback return (skip if function already terminated)
     if (!dead_after_term) {
         fprintf(out, "    movq $0, %%rax\n");
-        fprintf(out, "    movq %%rbp, %%rsp\n");
+        if (frame > 0) fprintf(out, "    movq %%rbp, %%rsp\n");
         fprintf(out, "    popq %%rbp\n");
         fprintf(out, "    ret\n");
     }
