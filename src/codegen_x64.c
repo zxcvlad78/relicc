@@ -1081,7 +1081,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                     fprintf(out, "    xorl %%eax, %%eax\n");
                 }
                 if (shared_epilogue) {
-                    fprintf(out, "    jmp .Lret_%s\n", f->name);
+                    bool only_labels_follow = true;
+                    for (size_t j=i+1; j<f->code.count; j++) { if (f->code.items[j].op != IR_OP_LABEL) { only_labels_follow=false; break; } }
+                    if (!only_labels_follow) fprintf(out, "    jmp .Lret_%s\n", f->name);
                 } else {
                     if (frame > 0) {
                         fprintf(out, "    movq %%rbp, %%rsp\n");
