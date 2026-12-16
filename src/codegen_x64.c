@@ -472,7 +472,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                             default: break;
                         }
                         fprintf(out, "    %s %s\n", jcc, next->label);
-                        rax_temp = -1; rax_local = -1;
+                        /* cmpq does not clobber rax; keep rax_temp=lhs for fallthrough, clear local */
+                        rax_local = -1;
+                        rax_temp = lhs;
                         i++; /* skip BRZ/BRNZ */
                         break;
                     }
@@ -598,13 +600,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    je %s\n", ins->label);
-                rax_temp = -1; rax_local = -1;
+                /* testq preserves rax; keep rax_temp for fallthrough */
+                rax_local = -1;
                 break;
             case IR_OP_BRNZ:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    jne %s\n", ins->label);
-                rax_temp = -1; rax_local = -1;
+                /* testq preserves rax; keep rax_temp for fallthrough */
+                rax_local = -1;
                 break;
             case IR_OP_PARAM: {
                 long long idx = ins->imm;
