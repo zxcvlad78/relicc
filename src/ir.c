@@ -4448,6 +4448,9 @@ bool irgen_build(IRGen *g) {
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_bool_return_branch(&g->ir.funcs.items[i]);
+        ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
