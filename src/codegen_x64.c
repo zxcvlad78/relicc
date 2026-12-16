@@ -82,11 +82,14 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
             if (next->a == temp || next->b == temp) return true;
             return false;
         case IR_OP_SUB: case IR_OP_DIV: case IR_OP_MOD: case IR_OP_SHL: case IR_OP_SHR:
-        case IR_OP_F2I:
+        case IR_OP_F2I: case IR_OP_I2F:
         case IR_OP_NEG: case IR_OP_NOT:
+        case IR_OP_LOAD_PTR:
             if (next->a == temp) return true;
             return false;
         case IR_OP_STORE_PTR:
+            /* addr (a) is loaded into rax first */
+            if (next->a == temp && next->b != temp) return true;
             return false;
         default:
             return false;
