@@ -3252,6 +3252,75 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_fold_addsub_cancel(IRFunc *f) {
+    if (f->code.count == 0 || f->temp_count <= 0) return;
+    int n = f->temp_count;
+    int *def_idx = (int*)malloc(sizeof(int) * (size_t)n);
+    unsigned char *is_const = (unsigned char*)malloc((size_t)n);
+    long long *ival = (long long*)malloc(sizeof(long long) * (size_t)n);
+    if (!def_idx || !is_const || !ival) { free(def_idx); free(is_const); free(ival); return; }
+    for (int i=0;i<n;i++){ def_idx[i]=-1; is_const[i]=0; ival[i]=0; }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        int dst = -1;
+        switch (ins->op) {
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+            case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+            case IR_OP_CALL:
+                dst = ins->dst; break;
+            default: dst = -1; break;
+        }
+        if (dst >= 0 && dst < n) {
+            def_idx[dst] = (int)i;
+            if (ins->op == IR_OP_IMM) { is_const[dst] = 1; ival[dst] = ins->imm; }
+            else { is_const[dst] = 0; ival[dst] = 0; }
+        }
+        if (ins->op == IR_OP_LABEL) { /* keep defs; temps are SSA-like */ }
+    }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        /* (x + c) - c  => x   and  (c + x) - c => x */
+        if (ins->op == IR_OP_SUB && ins->b >= 0 && ins->b < n && is_const[ins->b]) {
+            long long c = ival[ins->b];
+            int di = (ins->a >= 0 && ins->a < n) ? def_idx[ins->a] : -1;
+            if (di >= 0) {
+                IRInst *def = &f->code.items[(size_t)di];
+                if (def->op == IR_OP_ADD) {
+                    if (def->b >= 0 && def->b < n && is_const[def->b] && ival[def->b] == c) {
+                        ins->op = IR_OP_MOV; ins->a = def->a; ins->b = 0; continue;
+                    }
+                    if (def->a >= 0 && def->a < n && is_const[def->a] && ival[def->a] == c) {
+                        ins->op = IR_OP_MOV; ins->a = def->b; ins->b = 0; continue;
+                    }
+                }
+            }
+        }
+        /* (x - c) + c => x  and  c + (x - c) => x */
+        if (ins->op == IR_OP_ADD) {
+            int add_const = -1; int other = -1;
+            if (ins->b >= 0 && ins->b < n && is_const[ins->b]) { add_const = ins->b; other = ins->a; }
+            else if (ins->a >= 0 && ins->a < n && is_const[ins->a]) { add_const = ins->a; other = ins->b; }
+            if (add_const >= 0 && other >= 0 && other < n) {
+                long long c = ival[add_const];
+                int di = def_idx[other];
+                if (di >= 0) {
+                    IRInst *def = &f->code.items[(size_t)di];
+                    if (def->op == IR_OP_SUB && def->b >= 0 && def->b < n && is_const[def->b] && ival[def->b] == c) {
+                        ins->op = IR_OP_MOV; ins->a = def->a; ins->b = 0; continue;
+                    }
+                    /* (c - x)? not identity for add */
+                }
+            }
+        }
+    }
+    free(def_idx); free(is_const); free(ival);
+}
+
 static void ir_fold_not_cmp(IRFunc *f) {
     if (f->code.count == 0 || f->temp_count <= 0) return;
     int n = f->temp_count;
@@ -4145,6 +4214,7 @@ bool irgen_build(IRGen *g) {
         ir_peephole_func(&g->ir.funcs.items[i]);
         ir_constfold_algebraic_func(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
+        ir_fold_addsub_cancel(&g->ir.funcs.items[i]);
         ir_fold_double_neg(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
