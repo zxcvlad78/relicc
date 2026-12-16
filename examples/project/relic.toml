@@ -1,7 +1,7 @@
 [package]
 name = "hello_relic"
 version = "0.1.0"
-type = "bin"
 
 [build]
+entry = "src/main.rl"
 target = "native"

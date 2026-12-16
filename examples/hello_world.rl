@@ -1,4 +1,6 @@
+extern "C" i32 puts(*char s);
+
 i32 main() {
-    print("Hello World!");
+    puts("Hello, World!");
     0
 }

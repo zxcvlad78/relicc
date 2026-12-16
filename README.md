@@ -109,6 +109,24 @@ Notes:
 - `relic.lock` pins resolved versions/URLs/sha256/paths and dependency graph edges (`requires`).
 - Semver ranges supported (exact, `*`, `^`, `~`, `>=`, `x.y.*`); `--locked/--offline/--update` control resolution.
 
+## Examples
+
+See `examples/` (all positive examples build with current `relicc`):
+
+- `hello_world.rl` — basic C FFI + hello world
+- `fib.rl` — recursion
+- `struct_point.rl` / `ret_struct.rl` — structs
+- `enum_match.rl` / `enum_payload.rl` / `enum_struct_payload.rl` — enums + match
+- `generic_id.rl` — generics
+- `ptr_basic.rl` — pointers
+- `ffi_*.rl` — C FFI
+- `modules/` — imports/modules (`math::`, `util::`, ...)
+- `std_*.rl` — std module usage (`std.math`, `std.str`, `std.core`, `std.io`)
+- `project/` — minimal `relic.toml` project
+- `project_cdep/` — C dependency project (header bind + link)
+
+Negative examples (expected errors): `mutability_error.rl`, `enum_payload_bad.rl`.
+
 ## Backends / platform notes
 
 - `--target native`: x86_64 native codegen (currently ELF-oriented).
