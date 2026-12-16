@@ -3288,6 +3288,30 @@ static void ir_hoist_common_diamond_store(IRFunc *f) {
     free(drop);
 }
 
+static void ir_fold_same_return_branch(IRFunc *f) {
+    if (f->code.count < 4) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    bool changed=false;
+    for (size_t i = 0; i + 3 < f->code.count; i++) {
+        IRInst *b = &f->code.items[i];
+        if (b->op != IR_OP_BRZ && b->op != IR_OP_BRNZ) continue;
+        IRInst *r1 = &f->code.items[i+1];
+        IRInst *lab = &f->code.items[i+2];
+        IRInst *r2 = &f->code.items[i+3];
+        if (r1->op == IR_OP_RET && lab->op == IR_OP_LABEL && r2->op == IR_OP_RET &&
+            lab->label && b->label && strcmp(lab->label, b->label) == 0 && r1->a == r2->a) {
+            int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
+            if (refs==1) { IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=r1->a; *b=reti; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; changed=true; i+=3; continue; }
+        }
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop);
+}
+
 static void ir_fold_redundant_zero_return(IRFunc *f) {
     if (f->code.count < 4) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -4636,6 +4660,9 @@ bool irgen_build(IRGen *g) {
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
+        ir_drop_unused_labels(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
+        ir_fold_same_return_branch(&g->ir.funcs.items[i]);
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
