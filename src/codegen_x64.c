@@ -275,16 +275,6 @@ static void emit_func(FILE *out, IRFunc *f) {
     int total_slots = effective_local_count + effective_temp_slots;
     bool has_param = false;
     for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_PARAM) { has_param = true; break; } }
-    /* reserve slots: GPR arg regs (6) + XMM arg regs (8) only when params exist */
-    int gpr_base = total_slots;
-    int xmm_base = total_slots + (has_param ? 6 : 0);
-    int frame_slots = total_slots + (has_param ? 14 : 0);
-    int frame = frame_slots * 8;
-    // align to 16
-    if (frame % 16 != 0) frame += 16 - (frame % 16);
-    bool has_call = false;
-    for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_CALL) { has_call = true; break; } }
-    bool leaf_align = (frame == 0 && has_call);
 
     /* precompute param class indices */
     int param_gp[64]; int param_fp[64]; int gp=0, fp=0;
@@ -326,6 +316,20 @@ static void emit_func(FILE *out, IRFunc *f) {
             if (pc == 0 && save_gp == 0 && save_fp == 0) { save_gp = 6; save_fp = 8; for(int i=0;i<6;i++) need_gp_save[i]=true; for(int i=0;i<8;i++) need_fp_save[i]=true; } /* conservative */
         }
     }
+    bool any_arg_save = false;
+    for (int i=0;i<save_gp;i++) if (need_gp_save[i]) { any_arg_save = true; break; }
+    for (int i=0;i<save_fp;i++) if (need_fp_save[i]) { any_arg_save = true; break; }
+
+    /* reserve slots: GPR arg regs (6) + XMM arg regs (8) only when home-slot saves are needed */
+    int gpr_base = total_slots;
+    int xmm_base = total_slots + (any_arg_save ? 6 : 0);
+    int frame_slots = total_slots + (any_arg_save ? 14 : 0);
+    int frame = frame_slots * 8;
+    // align to 16
+    if (frame % 16 != 0) frame += 16 - (frame % 16);
+    bool has_call = false;
+    for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_CALL) { has_call = true; break; } }
+    bool leaf_align = (frame == 0 && has_call);
 
     fprintf(out, ".globl %s\n", f->name);
     fprintf(out, ".type %s, @function\n", f->name);
