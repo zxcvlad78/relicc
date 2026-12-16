@@ -898,15 +898,46 @@ static void emit_func(FILE *out, IRFunc *f) {
                             rax_temp = ins->dst; /* rax_local stays */
                         }
                     } else {
-                        emit_load_slot(out, ins->a, "%rax");
-                        rax_local = ins->a;
-                        if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
-                            rax_temp = ins->dst; /* dead temp */
-                        } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
-                            rax_temp = ins->dst;
-                        } else {
-                            emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
-                            rax_temp = ins->dst;
+                        /* peephole: keep existing rax temp, load this local into rcx for next commutative alu */
+                        bool fused = false;
+                        if (rax_temp >= 0 && temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1 && i + 1 < f->code.count) {
+                            IRInst *n = &f->code.items[i + 1];
+                            if ((n->op == IR_OP_ADD || n->op == IR_OP_MUL || n->op == IR_OP_AND || n->op == IR_OP_OR || n->op == IR_OP_XOR) &&
+                                ((n->a == ins->dst && n->b == rax_temp) || (n->b == ins->dst && n->a == rax_temp)) &&
+                                n->a != n->b) {
+                                /* load local into rcx (dst temp), keep rax_temp in rax */
+                                emit_load_slot(out, ins->a, "%rcx");
+                                /* emit alu: rax has rax_temp, rcx has dst */
+                                if (n->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
+                                else if (n->op == IR_OP_MUL) fprintf(out, "    imulq %%rcx, %%rax\n");
+                                else if (n->op == IR_OP_AND) fprintf(out, "    andq %%rcx, %%rax\n");
+                                else if (n->op == IR_OP_OR) fprintf(out, "    orq %%rcx, %%rax\n");
+                                else fprintf(out, "    xorq %%rcx, %%rax\n");
+                                /* store result */
+                                int result_dst = n->dst;
+                                if (temp_use_count && result_dst >= 0 && result_dst < f->temp_count && temp_use_count[result_dst] == 0) {
+                                    rax_temp = result_dst; rax_local = -1;
+                                } else if (next_consumes_temp_rax(f, i + 1, result_dst, temp_use_count)) {
+                                    rax_temp = result_dst; rax_local = -1;
+                                } else {
+                                    emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, result_dst));
+                                    rax_temp = result_dst; rax_local = -1;
+                                }
+                                i++; /* skip ALU */
+                                fused = true;
+                            }
+                        }
+                        if (!fused) {
+                            emit_load_slot(out, ins->a, "%rax");
+                            rax_local = ins->a;
+                            if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
+                                rax_temp = ins->dst; /* dead temp */
+                            } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
+                                rax_temp = ins->dst;
+                            } else {
+                                emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
+                                rax_temp = ins->dst;
+                            }
                         }
                     }
                 }
