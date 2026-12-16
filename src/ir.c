@@ -3207,6 +3207,36 @@ static void ir_copyprop_movs(IRFunc *f) {
     free(rep);
 }
 
+static void ir_dce_dead_stores_global(IRFunc *f) {
+    if (f->code.count == 0 || f->local_count <= 0) return;
+    unsigned char *has_addr = (unsigned char*)calloc((size_t)f->local_count, 1);
+    unsigned char *has_load = (unsigned char*)calloc((size_t)f->local_count, 1);
+    if (!has_addr || !has_load) { free(has_addr); free(has_load); return; }
+    bool any_addr = false;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_ADDR_LOCAL && ins->a >= 0 && ins->a < f->local_count) { has_addr[ins->a]=1; any_addr=true; }
+        if (ins->op == IR_OP_LOAD_LOCAL && ins->a >= 0 && ins->a < f->local_count) has_load[ins->a]=1;
+    }
+    /* if any local is address-taken, be conservative and skip global removal
+       (a pointer could read any local; keep it simple/safe) */
+    if (any_addr) { free(has_addr); free(has_load); return; }
+    unsigned char *drop=(unsigned char*)calloc((size_t)f->code.count,1);
+    if (!drop) { free(has_addr); free(has_load); return; }
+    size_t removed=0;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_STORE_LOCAL && ins->a >= 0 && ins->a < f->local_count && !has_load[ins->a]) {
+            drop[i]=1; removed++;
+        }
+    }
+    if (removed>0) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop); free(has_addr); free(has_load);
+}
+
 static void ir_dce_dead_store_local_block(IRFunc *f) {
     if (f->code.count == 0 || f->local_count <= 0) return;
     /* conservative: skip if any ADDR_LOCAL exists */
@@ -3760,6 +3790,7 @@ bool irgen_build(IRGen *g) {
         ir_forward_local_loads_blocks(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
+        ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
