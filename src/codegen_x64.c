@@ -394,6 +394,21 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (comm && (rhs == pending_imm_temp || lhs == pending_imm_temp)) {
                         int other = (rhs == pending_imm_temp) ? lhs : rhs;
                         if (other != pending_imm_temp) {
+                            /* fuse add-imm + store_local back to same local as memory op */
+                            if (ins->op == IR_OP_ADD && temp_alias_local && other >= 0 && other < f->temp_count && temp_alias_local[other] >= 0 &&
+                                i + 1 < f->code.count && temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
+                                IRInst *sn = &f->code.items[i+1];
+                                int loc = temp_alias_local[other];
+                                if (sn->op == IR_OP_STORE_LOCAL && sn->b == ins->dst && sn->a == loc) {
+                                    if (pending_imm_val == 1) fprintf(out, "    incq %d(%%rbp)\n", slot_offset(loc,0));
+                                    else if (pending_imm_val == -1) fprintf(out, "    decq %d(%%rbp)\n", slot_offset(loc,0));
+                                    else fprintf(out, "    addq $%lld, %d(%%rbp)\n", pending_imm_val, slot_offset(loc,0));
+                                    for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == loc) temp_alias_local[_t] = -1; }
+                                    rax_temp = -1; rax_local = -1; pending_imm_temp = -1;
+                                    i++; /* skip STORE_LOCAL */
+                                    break;
+                                }
+                            }
                             emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                             if (ins->op == IR_OP_ADD) {
                             if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
