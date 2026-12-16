@@ -3052,10 +3052,11 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
     const char **lnames=(const char**)malloc(sizeof(char*)*(lcount?lcount:1));
     unsigned char *has_fallthrough=(unsigned char*)calloc(lcount?lcount:1,1);
     unsigned char *has_edge=(unsigned char*)calloc(lcount?lcount:1,1);
+    unsigned char *edge_seen=(unsigned char*)calloc(lcount?lcount:1,1);
     unsigned char *edge_conflict=(unsigned char*)calloc(lcount?lcount:1,1);
     int *edge_state=(int*)malloc(sizeof(int)*(lcount?lcount:1)*(size_t)f->local_count);
-    if(!lnames||!has_fallthrough||!has_edge||!edge_conflict||!edge_state){
-        free(slot_temp); free(lnames); free(has_fallthrough); free(has_edge); free(edge_conflict); free(edge_state); return;
+    if(!lnames||!has_fallthrough||!has_edge||!edge_seen||!edge_conflict||!edge_state){
+        free(slot_temp); free(lnames); free(has_fallthrough); free(has_edge); free(edge_seen); free(edge_conflict); free(edge_state); return;
     }
     size_t li=0; for(size_t i=0;i<f->code.count;i++) if(f->code.items[i].op==IR_OP_LABEL) lnames[li++]=f->code.items[i].label;
     for(size_t i=0;i<lcount*(size_t)f->local_count;i++) edge_state[i] = -2; /* -2 = unset */
@@ -3064,12 +3065,25 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
         bool fallthrough = (i>0 && f->code.items[i-1].op!=IR_OP_JMP && f->code.items[i-1].op!=IR_OP_RET);
         for(size_t k=0;k<lcount;k++) if(lnames[k] && f->code.items[i].label && strcmp(lnames[k], f->code.items[i].label)==0) has_fallthrough[k]=fallthrough?1:0;
     }
+    /* precompute which labels are branch targets (including back-edges) */
+    for(size_t i=0;i<f->code.count;i++){
+        IRInst *ins=&f->code.items[i];
+        if ((ins->op == IR_OP_JMP || ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) && ins->label) {
+            for(size_t k=0;k<lcount;k++) if(lnames[k] && strcmp(lnames[k], ins->label)==0) { has_edge[k]=1; break; }
+        }
+    }
 
     /* simulate to capture edge states */
     for (int s=0;s<f->local_count;s++) slot_temp[s] = -1;
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
-        if (ins->op == IR_OP_LABEL) { for (int s=0;s<f->local_count;s++) slot_temp[s] = -1; continue; }
+        if (ins->op == IR_OP_LABEL) {
+            /* preserve fallthrough state for labels not targeted by any branch */
+            bool targeted=false;
+            for(size_t k=0;k<lcount;k++) { if(lnames[k] && ins->label && strcmp(lnames[k],ins->label)==0) { targeted = has_edge[k]!=0; break; } }
+            if (targeted) { for (int s=0;s<f->local_count;s++) slot_temp[s] = -1; }
+            continue;
+        }
         if (ins->op == IR_OP_STORE_LOCAL) { if (ins->a>=0 && ins->a<f->local_count) slot_temp[ins->a] = ins->b; continue; }
         if (ins->op == IR_OP_LOAD_LOCAL) { if (ins->a>=0 && ins->a<f->local_count) slot_temp[ins->a] = ins->dst; continue; }
         if (ins->op == IR_OP_JMP || ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) {
@@ -3077,7 +3091,7 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
             for(size_t k=0;k<lcount;k++) {
                 if(!lnames[k] || !ins->label || strcmp(lnames[k],ins->label)!=0) continue;
                 if(edge_conflict[k]) break;
-                if(!has_edge[k]) { has_edge[k]=1; for(int s=0;s<f->local_count;s++) edge_state[k*(size_t)f->local_count + (size_t)s]=slot_temp[s]; }
+                if(!edge_seen[k]) { edge_seen[k]=1; for(int s=0;s<f->local_count;s++) edge_state[k*(size_t)f->local_count + (size_t)s]=slot_temp[s]; }
                 else { for(int s=0;s<f->local_count;s++) if(edge_state[k*(size_t)f->local_count + (size_t)s] != slot_temp[s]) edge_conflict[k]=1; }
                 break;
             }
@@ -3094,14 +3108,15 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
         if (ins->op == IR_OP_LABEL) {
-            for (int s=0;s<f->local_count;s++) slot_temp[s] = -1;
-            for(size_t k=0;k<lcount;k++) {
-                if(!lnames[k] || !ins->label || strcmp(lnames[k],ins->label)!=0) continue;
-                if(!has_fallthrough[k] && has_edge[k] && !edge_conflict[k]) {
-                    for(int s=0;s<f->local_count;s++) slot_temp[s] = edge_state[k*(size_t)f->local_count + (size_t)s];
+            bool targeted=false; size_t kfound=lcount;
+            for(size_t k=0;k<lcount;k++) { if(lnames[k] && ins->label && strcmp(lnames[k],ins->label)==0) { kfound=k; targeted = has_edge[k]!=0; break; } }
+            if (targeted) {
+                for (int s=0;s<f->local_count;s++) slot_temp[s] = -1;
+                if (kfound < lcount && !has_fallthrough[kfound] && edge_seen[kfound] && !edge_conflict[kfound]) {
+                    for(int s=0;s<f->local_count;s++) slot_temp[s] = edge_state[kfound*(size_t)f->local_count + (size_t)s];
                 }
-                break;
             }
+            /* if not targeted: preserve fallthrough state */
             continue;
         }
         if (ins->op == IR_OP_STORE_LOCAL) {
@@ -3128,7 +3143,7 @@ static void ir_forward_local_loads_blocks(IRFunc *f) {
         if (ins->op == IR_OP_LOAD_PTR && has_addr_local) { for (int s=0;s<f->local_count;s++) slot_temp[s] = -1; continue; }
         if (ins->op == IR_OP_ADDR_LOCAL) { if (ins->a>=0 && ins->a<f->local_count) slot_temp[ins->a] = -1; continue; }
     }
-    free(slot_temp); free(lnames); free(has_fallthrough); free(has_edge); free(edge_conflict); free(edge_state);
+    free(slot_temp); free(lnames); free(has_fallthrough); free(has_edge); free(edge_seen); free(edge_conflict); free(edge_state);
 }
 
 static void ir_copyprop_movs(IRFunc *f) {
