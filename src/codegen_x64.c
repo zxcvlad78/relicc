@@ -254,12 +254,6 @@ static void emit_func(FILE *out, IRFunc *f) {
         temp_slot_map[t] = slot_count++;
     }
     int effective_temp_slots = slot_count;
-    fprintf(out, ".globl %s\n", f->name);
-    fprintf(out, ".type %s, @function\n", f->name);
-    fprintf(out, "%s:\n", f->name);
-    fprintf(out, "    pushq %%rbp\n");
-    fprintf(out, "    movq %%rsp, %%rbp\n");
-
     /* trim trailing unused local slots (safe: no remap, preserves indices/contiguity) */
     int effective_local_count = f->local_count;
     {
@@ -288,7 +282,14 @@ static void emit_func(FILE *out, IRFunc *f) {
     int frame = frame_slots * 8;
     // align to 16
     if (frame % 16 != 0) frame += 16 - (frame % 16);
-    if (frame > 0) fprintf(out, "    subq $%d, %%rsp\n", frame);
+    fprintf(out, ".globl %s\n", f->name);
+    fprintf(out, ".type %s, @function\n", f->name);
+    fprintf(out, "%s:\n", f->name);
+    if (frame > 0) {
+        fprintf(out, "    pushq %%rbp\n");
+        fprintf(out, "    movq %%rsp, %%rbp\n");
+        fprintf(out, "    subq $%d, %%rsp\n", frame);
+    }
     /* save arg regs */
     if (has_param) {
         for (int i = 0; i < 6; i++) {
@@ -946,8 +947,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                 } else {
                     fprintf(out, "    xorl %%eax, %%eax\n");
                 }
-                if (frame > 0) fprintf(out, "    movq %%rbp, %%rsp\n");
-                fprintf(out, "    popq %%rbp\n");
+                if (frame > 0) {
+                    fprintf(out, "    movq %%rbp, %%rsp\n");
+                    fprintf(out, "    popq %%rbp\n");
+                }
                 fprintf(out, "    ret\n");
                 dead_after_term = true;
                 break;
@@ -1076,8 +1079,10 @@ static void emit_func(FILE *out, IRFunc *f) {
     // fallback return (skip if function already terminated)
     if (!dead_after_term) {
         fprintf(out, "    movq $0, %%rax\n");
-        if (frame > 0) fprintf(out, "    movq %%rbp, %%rsp\n");
-        fprintf(out, "    popq %%rbp\n");
+        if (frame > 0) {
+            fprintf(out, "    movq %%rbp, %%rsp\n");
+            fprintf(out, "    popq %%rbp\n");
+        }
         fprintf(out, "    ret\n");
     }
     fprintf(out, ".size %s, .-%s\n\n", f->name, f->name);
