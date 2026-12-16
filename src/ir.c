@@ -3008,6 +3008,18 @@ static void ir_fold_trivial_jumps(IRFunc *f) {
         if (j<f->code.count && f->code.items[j].op==IR_OP_LABEL && ins->label && f->code.items[j].label && strcmp(ins->label, f->code.items[j].label)==0) {
             /* JMP to next label: drop jump. BRZ/BRNZ to next label: drop branch (fallthrough same). */
             drop[i] = 1;
+            continue;
+        }
+        /* Invert branch over jump: BRZ/BRNZ cond,L1; JMP L2; L1: => BRNZ/BRZ cond,L2; L1: */
+        if ((ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) && j < f->code.count && f->code.items[j].op == IR_OP_JMP) {
+            size_t k = j + 1;
+            while (k < f->code.count && drop[k]) k++;
+            if (k < f->code.count && f->code.items[k].op == IR_OP_LABEL && ins->label && f->code.items[k].label &&
+                strcmp(ins->label, f->code.items[k].label) == 0) {
+                ins->op = (ins->op == IR_OP_BRZ) ? IR_OP_BRNZ : IR_OP_BRZ;
+                ins->label = f->code.items[j].label;
+                drop[j] = 1; /* drop jmp */
+            }
         }
     }
     size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
