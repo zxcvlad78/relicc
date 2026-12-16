@@ -3052,11 +3052,13 @@ static void ir_peephole_func(IRFunc *f) {
     }
     #undef DEF
     #undef USE
-    /* constant folding for pure integer ops with known IMM operands (straight-line) */
+    /* constant folding for pure integer/float ops with known IMM/FIMM operands (straight-line) */
     {
         long long *ival = (long long*)malloc(sizeof(long long) * (size_t)n);
         unsigned char *is_const = (unsigned char*)calloc((size_t)n, 1);
-        if (ival && is_const) {
+        long long *fval = (long long*)malloc(sizeof(long long) * (size_t)n);
+        unsigned char *is_fconst = (unsigned char*)calloc((size_t)n, 1);
+        if (ival && is_const && fval && is_fconst) {
             for (size_t i=0;i<f->code.count;i++) {
                 IRInst *ins = &f->code.items[i];
                 /* clear dst const by default when defined */
@@ -3080,14 +3082,22 @@ static void ir_peephole_func(IRFunc *f) {
                         break;
                     default: break;
                 }
-                if (defines) is_const[dst] = 0;
+                if (defines) { is_const[dst] = 0; is_fconst[dst] = 0; }
 
                 if (ins->op == IR_OP_IMM) {
                     if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ins->imm; }
                     continue;
                 }
+                if (ins->op == IR_OP_FIMM) {
+                    if (dst>=0 && dst<n) { is_fconst[dst]=1; fval[dst]=ins->imm; }
+                    continue;
+                }
                 if (ins->op == IR_OP_MOV && ins->a>=0 && ins->a<n && is_const[ins->a]) {
                     if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[ins->a]; ins->a=0; }
+                    continue;
+                }
+                if (ins->op == IR_OP_MOV && ins->a>=0 && ins->a<n && is_fconst[ins->a]) {
+                    if (dst>=0 && dst<n) { is_fconst[dst]=1; fval[dst]=fval[ins->a]; ins->op=IR_OP_FIMM; ins->imm=fval[ins->a]; ins->a=0; }
                     continue;
                 }
                 if (ins->op == IR_OP_NEG && ins->a>=0 && ins->a<n && is_const[ins->a]) {
@@ -3156,9 +3166,29 @@ static void ir_peephole_func(IRFunc *f) {
                     }
                     if (ok) { ins->op=IR_OP_IMM; ins->imm=r; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=r; }
                 }
+                /* float const ops */
+                if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_fconst[ins->a] && is_fconst[ins->b] && dst>=0 && dst<n) {
+                    double da, db, dr=0.0; memcpy(&da, &fval[ins->a], sizeof(double)); memcpy(&db, &fval[ins->b], sizeof(double));
+                    bool ok=true; bool cmp=false; long long cr=0;
+                    switch(ins->op){
+                        case IR_OP_FADD: dr=da+db; break;
+                        case IR_OP_FSUB: dr=da-db; break;
+                        case IR_OP_FMUL: dr=da*db; break;
+                        case IR_OP_FDIV: dr=da/db; break;
+                        case IR_OP_FEQ: cmp=true; cr=(da==db); break;
+                        case IR_OP_FNE: cmp=true; cr=(da!=db); break;
+                        case IR_OP_FLT: cmp=true; cr=(da<db); break;
+                        case IR_OP_FGT: cmp=true; cr=(da>db); break;
+                        case IR_OP_FLE: cmp=true; cr=(da<=db); break;
+                        case IR_OP_FGE: cmp=true; cr=(da>=db); break;
+                        default: ok=false; break;
+                    }
+                    if (ok && cmp) { ins->op=IR_OP_IMM; ins->imm=cr; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=cr; }
+                    else if (ok) { long long bits=0; memcpy(&bits, &dr, sizeof(double)); ins->op=IR_OP_FIMM; ins->imm=bits; ins->a=0; ins->b=0; is_fconst[dst]=1; fval[dst]=bits; }
+                }
             }
-            free(ival); free(is_const);
-        }
+            free(ival); free(is_const); free(fval); free(is_fconst);
+        } else { free(ival); free(is_const); free(fval); free(is_fconst); }
     }
     /* propagate single-use MOV temps: replace uses of dst with src */
     /* build replacement map */
