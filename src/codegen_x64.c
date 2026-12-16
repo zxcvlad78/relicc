@@ -259,6 +259,17 @@ static void emit_func(FILE *out, IRFunc *f) {
                 rax_temp = -1; rax_local = -1;
                 break;
             case IR_OP_IMM: {
+                /* peephole: fuse imm -> store_local as direct memory store */
+                if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1 && i + 1 < f->code.count) {
+                    IRInst *n = &f->code.items[i + 1];
+                    if (n->op == IR_OP_STORE_LOCAL && n->b == ins->dst && ins->imm >= (long long)-2147483648LL && ins->imm <= 2147483647LL) {
+                        fprintf(out, "    movq $%lld, %d(%%rbp)\n", ins->imm, slot_offset(n->a, 0));
+                        if (rax_local == n->a) rax_local = -1; /* memory changed; rax no longer holds this local */
+                        pending_imm_temp = -1;
+                        i++; /* skip STORE_LOCAL */
+                        break;
+                    }
+                }
                 /* peephole: defer immediate if next op can consume it as $imm */
                 bool deferred = false;
                 if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1 && i + 1 < f->code.count) {
