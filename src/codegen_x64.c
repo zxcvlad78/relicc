@@ -43,6 +43,7 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
     IRInst *next = &f->code.items[i + 1];
     if (next->op == IR_OP_RET && next->a == temp) return true;
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
+    if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
     return false;
 }
 
