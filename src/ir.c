@@ -3008,6 +3008,46 @@ static void ir_drop_unreachable(IRFunc *f) {
     }
 }
 
+static void ir_dce_dead_store_local_block(IRFunc *f) {
+    if (f->code.count == 0 || f->local_count <= 0) return;
+    /* conservative: skip if any ADDR_LOCAL exists */
+    for (size_t i=0;i<f->code.count;i++) if (f->code.items[i].op == IR_OP_ADDR_LOCAL) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op != IR_OP_STORE_LOCAL) continue;
+        int slot = ins->a;
+        if (slot < 0 || slot >= f->local_count) continue;
+        bool used=false;
+        for (size_t j=i+1;j<f->code.count;j++) {
+            IRInst *n2=&f->code.items[j];
+            if (n2->op == IR_OP_LABEL) break; /* end of basic block */
+            if ((n2->op == IR_OP_LOAD_LOCAL || n2->op == IR_OP_ADDR_LOCAL) && n2->a == slot) { used=true; break; }
+            if (n2->op == IR_OP_STORE_LOCAL && n2->a == slot) { used=false; break; } /* overwritten */
+            if (n2->op == IR_OP_CALL || n2->op == IR_OP_STORE_PTR || n2->op == IR_OP_LOAD_PTR) { /* conservative */ used=true; break; }
+            if (n2->op == IR_OP_JMP || n2->op == IR_OP_BRZ || n2->op == IR_OP_BRNZ || n2->op == IR_OP_RET) break;
+        }
+        if (!used) {
+            /* only safe if we actually proved overwrite or block end without use; we marked used on uncertainty */
+            /* but if we broke on label/term without finding use/overwrite, used is false => dead store */
+            /* verify there was an overwrite or no read possible in block */
+            bool overwritten=false; bool uncertain=false;
+            for (size_t j=i+1;j<f->code.count;j++) {
+                IRInst *n2=&f->code.items[j];
+                if (n2->op == IR_OP_LABEL || n2->op == IR_OP_JMP || n2->op == IR_OP_BRZ || n2->op == IR_OP_BRNZ || n2->op == IR_OP_RET) break;
+                if ((n2->op == IR_OP_LOAD_LOCAL) && n2->a == slot) { uncertain=true; break; }
+                if (n2->op == IR_OP_STORE_LOCAL && n2->a == slot) { overwritten=true; break; }
+                if (n2->op == IR_OP_CALL || n2->op == IR_OP_STORE_PTR || n2->op == IR_OP_LOAD_PTR) { uncertain=true; break; }
+            }
+            if (overwritten && !uncertain) drop[i]=1;
+        }
+    }
+    size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+    f->code.count=w;
+    free(drop);
+}
+
 static void ir_dce_dead_pure(IRFunc *f) {
     if (f->temp_count <= 0 || f->code.count == 0) return;
     int n = f->temp_count;
@@ -3517,6 +3557,7 @@ bool irgen_build(IRGen *g) {
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
+        ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
