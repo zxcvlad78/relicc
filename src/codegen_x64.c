@@ -23,6 +23,10 @@ static void emit_store_slot(FILE *out, const char *reg, int slot_index) {
 
 static void emit_load_temp(FILE *out, IRFunc *f, int temp, const char *reg, int *rax_temp, int *rax_local) {
     if (rax_temp && strcmp(reg, "%rax") == 0 && *rax_temp == temp) return;
+    if (rax_temp && strcmp(reg, "%rcx") == 0 && *rax_temp == temp) {
+        fprintf(out, "    movq %%rax, %%rcx\n");
+        return;
+    }
     emit_load_slot(out, temp_slot(f, temp), reg);
     if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = -1; }
 }
@@ -134,14 +138,18 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_ADD:
             case IR_OP_SUB:
-            case IR_OP_MUL:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local);
-                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local);
+            case IR_OP_MUL: {
+                int lhs = ins->a, rhs = ins->b;
+                bool comm = (ins->op == IR_OP_ADD || ins->op == IR_OP_MUL);
+                if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
+                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local);
+                emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local);
                 if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
                 else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
                 else fprintf(out, "    imulq %%rcx, %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local);
                 break;
+            }
             case IR_OP_DIV:
             case IR_OP_MOD:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local);
@@ -153,14 +161,17 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_AND:
             case IR_OP_OR:
-            case IR_OP_XOR:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local);
-                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local);
+            case IR_OP_XOR: {
+                int lhs = ins->a, rhs = ins->b;
+                if (rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
+                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local);
+                emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local);
                 if (ins->op == IR_OP_AND) fprintf(out, "    andq %%rcx, %%rax\n");
                 else if (ins->op == IR_OP_OR) fprintf(out, "    orq %%rcx, %%rax\n");
                 else fprintf(out, "    xorq %%rcx, %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local);
                 break;
+            }
             case IR_OP_SHL:
             case IR_OP_SHR:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local);
@@ -170,8 +181,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local);
                 break;
             case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE: {
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local);
-                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local);
+                int lhs = ins->a, rhs = ins->b;
+                bool comm = (ins->op == IR_OP_EQ || ins->op == IR_OP_NE);
+                if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
+                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local);
+                emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local);
                 fprintf(out, "    cmpq %%rcx, %%rax\n");
                 const char *set = "sete";
                 switch (ins->op) {
