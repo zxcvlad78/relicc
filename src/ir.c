@@ -3252,6 +3252,42 @@ static void ir_dce_dead_stores_global(IRFunc *f) {
     free(drop); free(has_addr); free(has_load);
 }
 
+static void ir_hoist_common_diamond_store(IRFunc *f) {
+    if (f->code.count < 5) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    bool changed=false;
+    for (size_t i = 0; i + 4 < f->code.count; i++) {
+        IRInst *br = &f->code.items[i];
+        if (br->op != IR_OP_BRZ && br->op != IR_OP_BRNZ) continue;
+        IRInst *s1 = &f->code.items[i+1];
+        IRInst *jm = &f->code.items[i+2];
+        IRInst *lel = &f->code.items[i+3];
+        IRInst *s2 = &f->code.items[i+4];
+        if (s1->op != IR_OP_STORE_LOCAL || s2->op != IR_OP_STORE_LOCAL) continue;
+        if (jm->op != IR_OP_JMP) continue;
+        if (lel->op != IR_OP_LABEL) continue;
+        if (!br->label || !lel->label || strcmp(br->label, lel->label) != 0) continue;
+        if (s1->a != s2->a || s1->b != s2->b) continue; /* same local, same temp */
+        /* ensure else label only referenced by this branch */
+        int refs=0; for(size_t k=0;k<f->code.count;k++){ IRInst *x=&f->code.items[k]; if((x->op==IR_OP_JMP||x->op==IR_OP_BRZ||x->op==IR_OP_BRNZ)&&x->label&&strcmp(x->label,lel->label)==0) refs++; }
+        if (refs != 1) continue;
+        /* hoist: keep s1, keep jmp, drop branch, drop lel, drop s2 */
+        /* but s1 must execute unconditionally; branch was only selecting which path to store */
+        /* replace br with NOP(drop), keep s1 at i+1, keep jmp at i+2, drop lel, drop s2 */
+        drop[i] = 1; /* drop branch */
+        drop[i+3] = 1; /* drop else label */
+        drop[i+4] = 1; /* drop duplicate store */
+        changed=true;
+        i += 4;
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+    }
+    free(drop);
+}
+
 static void ir_fold_redundant_zero_return(IRFunc *f) {
     if (f->code.count < 4) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -4587,6 +4623,13 @@ bool irgen_build(IRGen *g) {
         ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
+        ir_hoist_common_diamond_store(&g->ir.funcs.items[i]);
+        ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
+        ir_dce_redundant_store_local(&g->ir.funcs.items[i]);
+        ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
+        ir_drop_unused_labels(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
