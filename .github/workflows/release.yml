@@ -120,7 +120,7 @@ jobs:
           chmod +x "$MS"
           umask 077
           printf '%s\n' "$RELIC_MINISIGN_KEY" > /tmp/minisign.key
-          "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key -W
+          "$MS" -Sm dist/SHA256SUMS -s /tmp/minisign.key -W -x dist/SHA256SUMS.minisig
           rm -f /tmp/minisign.key
 
       - name: Create GitHub Release
