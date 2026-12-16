@@ -3406,6 +3406,65 @@ static void ir_const_fold_simple(IRFunc *f) {
     free(ival); free(is_i); free(fval); free(is_f);
 }
 
+static void ir_fold_cmp_zero_branches(IRFunc *f) {
+    if (f->code.count < 2 || f->temp_count <= 0) return;
+    /* build use counts and const-zero set */
+    int *use = (int*)calloc((size_t)f->temp_count, sizeof(int));
+    unsigned char *is_zero = (unsigned char*)calloc((size_t)f->temp_count, 1);
+    if (!use || !is_zero) { free(use); free(is_zero); return; }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_IMM && ins->dst >= 0 && ins->dst < f->temp_count && ins->imm == 0) is_zero[ins->dst]=1;
+        #define U(T) do{ if((T)>=0 && (T)<f->temp_count) use[T]++; }while(0)
+        switch(ins->op){
+            case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+            case IR_OP_LOAD_PTR:
+                U(ins->a); break;
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+            case IR_OP_STORE_PTR:
+                U(ins->a); U(ins->b); break;
+            case IR_OP_BRZ: case IR_OP_BRNZ: U(ins->a); break;
+            case IR_OP_CALL:
+                for(size_t k=0;k<ins->arg_count;k++) U(ins->args[k]);
+                break;
+            case IR_OP_RET: U(ins->a); break;
+            case IR_OP_STORE_LOCAL: U(ins->b); break;
+            default: break;
+        }
+        #undef U
+    }
+    for (size_t i=0;i+1<f->code.count;i++) {
+        IRInst *cmp=&f->code.items[i];
+        IRInst *br=&f->code.items[i+1];
+        if (!(br->op == IR_OP_BRZ || br->op == IR_OP_BRNZ)) continue;
+        if (cmp->dst < 0 || cmp->dst >= f->temp_count) continue;
+        if (br->a != cmp->dst) continue;
+        if (use[cmp->dst] != 1) continue;
+        int other = -1;
+        if (cmp->op == IR_OP_EQ || cmp->op == IR_OP_NE) {
+            if (cmp->b >= 0 && cmp->b < f->temp_count && is_zero[cmp->b]) other = cmp->a;
+            else if (cmp->a >= 0 && cmp->a < f->temp_count && is_zero[cmp->a]) other = cmp->b;
+        } else continue;
+        if (other < 0) continue;
+        /* eq(x,0) means (x==0). brz(eq) => jump when x!=0 => brnz x. brnz(eq)=> brz x.
+           ne(x,0) means (x!=0). brz(ne) => jump when x==0 => brz x. brnz(ne)=> brnz x. */
+        bool is_eq = (cmp->op == IR_OP_EQ);
+        bool brz = (br->op == IR_OP_BRZ);
+        IROp newop = IR_OP_BRZ;
+        if (is_eq) newop = brz ? IR_OP_BRNZ : IR_OP_BRZ;
+        else       newop = brz ? IR_OP_BRZ  : IR_OP_BRNZ;
+        br->op = newop;
+        br->a = other;
+        /* leave cmp/imm dead for DCE */
+    }
+    free(use); free(is_zero);
+}
+
 static void ir_fold_const_branches(IRFunc *f) {
     if (f->temp_count <= 0 || f->code.count == 0) return;
     long long *ival = (long long*)malloc(sizeof(long long) * (size_t)f->temp_count);
@@ -3802,6 +3861,7 @@ bool irgen_build(IRGen *g) {
     for (size_t i = 0; i < g->ir.funcs.count; i++) {
         ir_peephole_func(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
+        ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
         ir_fold_const_branches(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
         ir_thread_jumps(&g->ir.funcs.items[i]);
