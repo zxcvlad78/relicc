@@ -532,6 +532,49 @@ RC_BADSEM3=$?
 set -e
 [ "$RC_BADSEM3" != "0" ]
 
+# valid zip package should be accepted
+mkdir -p "$TMP/pkgzip"
+printf 'schema = "1"\n' > "$TMP/pkgzip/package.toml"
+printf 'pub i32 zadd(i32 a, i32 b){ return a + b; }\n' > "$TMP/pkgzip/zmath.rl"
+python3 - "$TMP/pkgzip" "$TMP/zmath.zip" <<'PYY'
+import zipfile, sys, os
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+    for name in ['package.toml','zmath.rl']:
+        z.write(os.path.join(src,name), name)
+PYY
+SHA_Z=$(sha256sum "$TMP/zmath.zip" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/zmath/1.0.0"
+cat > "$TMP/index/v1/packages/zmath/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/zmath/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"zmath", "version":"1.0.0", "url":"file://$TMP/zmath.zip", "sha256":"$SHA_Z" }
+JSON
+mkdir -p "$TMP/projzip/src"
+cat > "$TMP/projzip/relic.toml" << TOML
+[package]
+name = "projzip"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+zmath = "1.0.0"
+TOML
+cat > "$TMP/projzip/src/main.rl" << 'RL'
+import zmath;
+i32 main() { return zmath::zadd(40, 2); }
+RL
+(cd "$TMP/projzip" && HOME="$TMP/homezip" "$RELICC" lock >"$TMP/ziplock.out" 2>&1)
+grep -q 'name = "zmath"' "$TMP/projzip/relic.lock"
+set +e
+(cd "$TMP/projzip" && HOME="$TMP/homezip" "$RELICC" run --locked --offline >"$TMP/ziprun.out" 2>&1)
+RC_ZIPRUN=$?
+set -e
+[ "$RC_ZIPRUN" = "42" ]
+
 
 # archive safety regressions (tar traversal/symlink rejected)
 mkdir -p "$TMP/badpkg" "$TMP/projbad/src"

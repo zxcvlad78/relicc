@@ -252,6 +252,10 @@ static bool zip_extra_fields_safe(FILE*f, uint16_t exlen){
     return true;
 }
 
+typedef struct { char *name; uint32_t crc; uint32_t csize; uint32_t usize; uint32_t local_off; uint16_t flags; uint16_t method; } ZipEnt;
+
+static void zip_ents_free(ZipEnt *ents, size_t n){ if(!ents) return; for(size_t i=0;i<n;i++) free(ents[i].name); free(ents); }
+
 static bool zip_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
     if(fseek(f,0,SEEK_END)!=0){ fclose(f); return false; }
@@ -260,79 +264,92 @@ static bool zip_archive_is_safe(const char*archive){
     uint64_t fsz = (uint64_t)fszl;
     if(fseek(f,0,SEEK_SET)!=0){ fclose(f); return false; }
     unsigned char sig[4];
-    bool saw_entry=false;
     bool saw_central=false;
     uint64_t total_uncompressed=0;
-    uint32_t local_count=0;
-    uint32_t central_count=0;
+    size_t local_count=0, central_count=0;
+    size_t cap=0;
+    ZipEnt *locals=NULL;
+    long first_cd_pos = -1;
     const uint64_t max_total_uncompressed = 256ULL * 1024ULL * 1024ULL;
     for(;;){
         size_t n=fread(sig,1,4,f);
         if(n==0) break;
-        if(n!=4){ fclose(f); return false; }
-        uint32_t s = rd_u32_le(sig);
-        if(s==0x04034b50u){ /* local file header */
+        if(n!=4){ zip_ents_free(locals, local_count); fclose(f); return false; }
+        uint32_t sgn = rd_u32_le(sig);
+        if(sgn==0x04034b50u){ /* local file header */
+            long local_off = ftell(f);
+            if(local_off < 4){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            local_off -= 4;
             unsigned char h[26];
-            if(fread(h,1,26,f)!=26){ fclose(f); return false; }
+            if(fread(h,1,26,f)!=26){ zip_ents_free(locals, local_count); fclose(f); return false; }
             uint16_t flags = rd_u16_le(h+2);
             uint16_t method = rd_u16_le(h+4);
+            uint32_t crc = rd_u32_le(h+10);
             uint32_t csize = rd_u32_le(h+14);
             uint32_t usize = rd_u32_le(h+18);
             uint16_t fnlen = rd_u16_le(h+22);
             uint16_t exlen = rd_u16_le(h+24);
-            if(fnlen==0 || fnlen>4096){ fclose(f); return false; }
-            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ fclose(f); return false; } name[fnlen]=0;
-            if(!archive_path_is_safe(name)){ fclose(f); return false; }
-            /* reject encrypted entries */
-            if(flags & 0x1){ fclose(f); return false; }
+            if(fnlen==0 || fnlen>4096){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ zip_ents_free(locals, local_count); fclose(f); return false; } name[fnlen]=0;
+            if(!archive_path_is_safe(name)){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(flags & 0x1){ zip_ents_free(locals, local_count); fclose(f); return false; }
             (void)method;
-            if(!zip_extra_fields_safe(f, exlen)){ fclose(f); return false; }
-            /* skip data: only when sizes are known and no data descriptor */
+            if(!zip_extra_fields_safe(f, exlen)){ zip_ents_free(locals, local_count); fclose(f); return false; }
             bool has_dd = (flags & 0x8) != 0;
-            if(has_dd || csize==0xFFFFFFFFu || usize==0xFFFFFFFFu){ fclose(f); return false; /* unsupported for safety */ }
-            if((uint64_t)usize > max_total_uncompressed - total_uncompressed){ fclose(f); return false; }
+            if(has_dd || csize==0xFFFFFFFFu || usize==0xFFFFFFFFu){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if((uint64_t)usize > max_total_uncompressed - total_uncompressed){ zip_ents_free(locals, local_count); fclose(f); return false; }
             total_uncompressed += (uint64_t)usize;
-            if((uint64_t)csize > fsz){ fclose(f); return false; }
-            if(fseek(f,(long)csize,SEEK_CUR)!=0){ fclose(f); return false; }
-            saw_entry=true;
+            if((uint64_t)csize > fsz){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(fseek(f,(long)csize,SEEK_CUR)!=0){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(local_count >= 100000u){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(local_count+1 > cap){ size_t nc=cap?cap*2:16; ZipEnt*ne=(ZipEnt*)realloc(locals,nc*sizeof(ZipEnt)); if(!ne){ zip_ents_free(locals, local_count); fclose(f); return false; } locals=ne; cap=nc; }
+            locals[local_count].name=strdup(name);
+            locals[local_count].crc=crc; locals[local_count].csize=csize; locals[local_count].usize=usize;
+            locals[local_count].local_off=(uint32_t)local_off; locals[local_count].flags=flags; locals[local_count].method=method;
+            if(!locals[local_count].name){ zip_ents_free(locals, local_count); fclose(f); return false; }
             local_count++;
-            if(local_count > 100000u){ fclose(f); return false; }
-        } else if(s==0x02014b50u){
-            /* central directory - validate names and file type */
+        } else if(sgn==0x02014b50u){
+            if(first_cd_pos < 0){ first_cd_pos = ftell(f); if(first_cd_pos>=4) first_cd_pos -= 4; }
             unsigned char h[42];
-            if(fread(h,1,42,f)!=42){ fclose(f); return false; }
+            if(fread(h,1,42,f)!=42){ zip_ents_free(locals, local_count); fclose(f); return false; }
             uint16_t ver_made = rd_u16_le(h+0);
             /* uint16_t ver_need = rd_u16_le(h+2); */
             uint16_t flags = rd_u16_le(h+4);
-            uint32_t ext_attrs = rd_u32_le(h+34);
+            uint16_t method = rd_u16_le(h+6);
+            uint32_t crc = rd_u32_le(h+12);
+            uint32_t csize = rd_u32_le(h+16);
+            uint32_t usize = rd_u32_le(h+20);
             uint16_t fnlen = rd_u16_le(h+24);
             uint16_t exlen = rd_u16_le(h+26);
             uint16_t cmlen = rd_u16_le(h+28);
-            if(fnlen==0 || fnlen>4096){ fclose(f); return false; }
-            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ fclose(f); return false; } name[fnlen]=0;
-            if(!archive_path_is_safe(name)){ fclose(f); return false; }
-            if(flags & 0x1){ fclose(f); return false; } /* encrypted */
+            /* uint16_t disk_start = rd_u16_le(h+30); */
+            /* uint16_t int_attrs = rd_u16_le(h+32); */
+            uint32_t ext_attrs = rd_u32_le(h+34);
+            uint32_t local_off = rd_u32_le(h+38);
+            if(fnlen==0 || fnlen>4096){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ zip_ents_free(locals, local_count); fclose(f); return false; } name[fnlen]=0;
+            if(!archive_path_is_safe(name)){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(flags & 0x1){ zip_ents_free(locals, local_count); fclose(f); return false; }
             uint8_t made_os = (uint8_t)((ver_made >> 8) & 0xff);
             uint32_t mode = (ext_attrs >> 16) & 0xffffu;
             if(made_os == 3 /*unix*/ || made_os == 7 /*mac*/ || mode != 0){
-                /* if unix mode present, allow only regular file or directory */
                 uint32_t ftype = mode & 0170000u; /* S_IFMT */
-                if(ftype == 0120000u /*symlink*/ || ftype == 0010000u /*fifo*/ || ftype == 0060000u /*blk*/ || ftype == 0020000u /*chr*/ || ftype == 0140000u /*socket*/) { fclose(f); return false; }
-                if(mode != 0 && ftype != 0100000u /*regular*/ && ftype != 0040000u /*dir*/ && ftype != 0) { fclose(f); return false; }
-                /* if mode says dir, name should end with / (best effort) */
-            } else {
-                /* DOS attrs: reject symlink-like impossible here; still reject weird attrs? */
-                (void)ext_attrs;
-            }
-            if(!zip_extra_fields_safe(f, exlen)){ fclose(f); return false; }
-            if(fseek(f,(long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
-            saw_entry=true;
-            saw_central=true;
+                if(ftype == 0120000u /*symlink*/ || ftype == 0010000u /*fifo*/ || ftype == 0060000u /*blk*/ || ftype == 0020000u /*chr*/ || ftype == 0140000u /*socket*/) { zip_ents_free(locals, local_count); fclose(f); return false; }
+                if(mode != 0 && ftype != 0100000u /*regular*/ && ftype != 0040000u /*dir*/ && ftype != 0) { zip_ents_free(locals, local_count); fclose(f); return false; }
+            } else { (void)ext_attrs; }
+            if(!zip_extra_fields_safe(f, exlen)){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(fseek(f,(long)cmlen,SEEK_CUR)!=0){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            /* consistency with local header */
+            if(central_count >= local_count){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            ZipEnt *le = &locals[central_count];
+            if(strcmp(le->name,name)!=0) { zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(le->crc!=crc || le->csize!=csize || le->usize!=usize || le->flags!=flags || le->method!=method || le->local_off!=local_off){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(rd_u16_le(h+30) != 0){ zip_ents_free(locals, local_count); fclose(f); return false; } /* disk_start */
             central_count++;
-        } else if(s==0x06054b50u){
-            /* end of central directory */
+            saw_central=true;
+        } else if(sgn==0x06054b50u){
             unsigned char e[18];
-            if(fread(e,1,18,f)!=18){ fclose(f); return false; }
+            if(fread(e,1,18,f)!=18){ zip_ents_free(locals, local_count); fclose(f); return false; }
             uint16_t disk_no = rd_u16_le(e+0);
             uint16_t cd_disk = rd_u16_le(e+2);
             uint16_t ents_disk = rd_u16_le(e+4);
@@ -340,27 +357,26 @@ static bool zip_archive_is_safe(const char*archive){
             uint32_t cd_size = rd_u32_le(e+8);
             uint32_t cd_offset = rd_u32_le(e+12);
             uint16_t comment_len = rd_u16_le(e+16);
-            (void)disk_no; (void)cd_disk;
-            if(ents_disk != ents_total){ fclose(f); return false; }
-            if((uint32_t)central_count != ents_total){ fclose(f); return false; }
-            if((uint64_t)cd_offset + (uint64_t)cd_size > fsz){ fclose(f); return false; }
-            /* comment_len should fit; we don't read comment but ensure no trailing junk beyond it */
+            if(disk_no != 0 || cd_disk != 0){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(ents_disk != ents_total){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if((uint32_t)central_count != ents_total || (uint32_t)local_count != ents_total){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if(first_cd_pos < 0 || (uint64_t)first_cd_pos != (uint64_t)cd_offset){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if((uint64_t)cd_offset + (uint64_t)cd_size > fsz){ zip_ents_free(locals, local_count); fclose(f); return false; }
             long pos = ftell(f);
-            if(pos < 0){ fclose(f); return false; }
-            if((uint64_t)pos + (uint64_t)comment_len != fsz){ /* allow? fail closed */ fclose(f); return false; }
-            break;
-        } else if(s==0x08074b50u || s==0x02014b50u){
-            /* data descriptor or other; shouldn't appear as next sig in our no-dd mode */
-            fclose(f); return false;
+            if(pos < 0){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            if((uint64_t)pos + (uint64_t)comment_len != fsz){ zip_ents_free(locals, local_count); fclose(f); return false; }
+            zip_ents_free(locals, local_count); fclose(f);
+            return saw_central && local_count == central_count && local_count > 0;
+        } else if(sgn==0x08074b50u){
+            zip_ents_free(locals, local_count); fclose(f); return false;
         } else {
             /* unknown signature - fail closed */
-            fclose(f); return false;
+            zip_ents_free(locals, local_count); fclose(f); return false;
         }
     }
-    fclose(f);
-    return saw_entry && saw_central && (local_count == central_count);
+    zip_ents_free(locals, local_count); fclose(f);
+    return false; /* missing EOCD */
 }
-
 static bool extract_archive(const char*archive,const char*out_dir){
     if(has_unsafe_chars(archive) || has_unsafe_chars(out_dir)) return false;
     if(plat_mkdir_p(out_dir) != 0) return false;
