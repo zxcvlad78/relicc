@@ -285,6 +285,35 @@ static void emit_func(FILE *out, IRFunc *f) {
     bool has_call = false;
     for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_CALL) { has_call = true; break; } }
     bool leaf_align = (frame == 0 && has_call);
+
+    /* precompute param class indices */
+    int param_gp[64]; int param_fp[64]; int gp=0, fp=0;
+    size_t pc = f->decl ? f->decl->params.count : 0;
+    if (pc > 64) pc = 64;
+    for (size_t i=0;i<pc;i++) {
+        TypeKind k = param_kind(f, i);
+        if (is_float_kind(k)) { param_gp[i] = -1; param_fp[i] = fp++; }
+        else { param_gp[i] = gp++; param_fp[i] = -1; }
+    }
+    int save_gp = 0, save_fp = 0;
+    if (has_param) {
+        if (f->decl && f->decl->is_variadic) { save_gp = 6; save_fp = 8; }
+        else {
+            for (size_t pi=0; pi<f->code.count; pi++) {
+                if (f->code.items[pi].op != IR_OP_PARAM) continue;
+                long long idx = f->code.items[pi].imm;
+                if (idx >= 0 && (size_t)idx < pc && param_fp[(size_t)idx] >= 0) {
+                    int fpidx = param_fp[(size_t)idx]; if (fpidx < 8 && fpidx + 1 > save_fp) save_fp = fpidx + 1;
+                } else if (idx >= 0 && (size_t)idx < pc && param_gp[(size_t)idx] >= 0) {
+                    int gpidx = param_gp[(size_t)idx]; if (gpidx < 6 && gpidx + 1 > save_gp) save_gp = gpidx + 1;
+                } else if (idx >= 0 && idx < 6) {
+                    int gpidx = (int)idx; if (gpidx + 1 > save_gp) save_gp = gpidx + 1; /* fallback/sret */
+                }
+            }
+            if (pc == 0 && save_gp == 0 && save_fp == 0) { save_gp = 6; save_fp = 8; } /* conservative */
+        }
+    }
+
     fprintf(out, ".globl %s\n", f->name);
     fprintf(out, ".type %s, @function\n", f->name);
     fprintf(out, "%s:\n", f->name);
@@ -295,25 +324,15 @@ static void emit_func(FILE *out, IRFunc *f) {
     } else if (leaf_align) {
         fprintf(out, "    subq $8, %%rsp\n");
     }
-    /* save arg regs */
+    /* save arg regs (only those actually used by params) */
     if (has_param) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < save_gp; i++) {
             emit_store_slot(out, arg_regs[i], gpr_base + i);
         }
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < save_fp; i++) {
             /* store xmmN to slot */
             fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", i, slot_offset(xmm_base + i, 0));
         }
-    }
-
-    /* precompute param class indices */
-    int param_gp[64]; int param_fp[64]; int gp=0, fp=0;
-    size_t pc = f->decl ? f->decl->params.count : 0;
-    if (pc > 64) pc = 64;
-    for (size_t i=0;i<pc;i++) {
-        TypeKind k = param_kind(f, i);
-        if (is_float_kind(k)) { param_gp[i] = -1; param_fp[i] = fp++; }
-        else { param_gp[i] = gp++; param_fp[i] = -1; }
     }
 
     int rax_temp = -1;
