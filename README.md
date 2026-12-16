@@ -1,81 +1,63 @@
 # Relic <img src="docs/icon-256.png" alt="Relic" height="32">
 
-A small C-like systems language/compiler focused on zero-overhead output, direct C FFI, and dual backends.
+Small C-like systems language/compiler focused on zero-overhead output, direct C FFI, and dual backends.
 
-## Quick Start
+## Install (release binary)
+
+Download a release asset from GitHub Releases and verify checksums/signature:
 
 ```bash
-make                # build the compiler
-./relicc check examples/hello.rl     # check syntax
-./relicc build examples/hello.rl -o myapp  # build native executable
-./myapp                     # run it
-./relicc run examples/fib.rl        # run directly
-./relicc emit-asm examples/hello.rl -o s.asm  # emit assembly
-./relicc emit-c examples/struct_point.rl -o p.c  # emit C code
-./relicc bind /usr/include/stdio.h -o bind.rl   # bind C headers
+# verify (minisign2)
+minisign -Vm SHA256SUMS -p keys/relic-release.pub -x SHA256SUMS.minisig
+sha256sum -c SHA256SUMS --ignore-missing
 
-# project mode (relic.toml)
-./relicc init myapp
-./relicc add raylib          # one command (pkg-config + auto-bind)
-./relicc build
-./relicc run
+chmod +x ./relicc-linux-x86_64
+./relicc-linux-x86_64 version
 ```
 
-## CLI Commands
+Release: https://github.com/zxcvlad78/relicc/releases
+
+## Build from source
+
+```bash
+make
+./relicc version
+bash tests/smoke_full.sh
+```
+
+## Quick start
+
+```bash
+./relicc init myapp
+cd myapp
+../relicc build
+../relicc run
+
+# or single-file
+./relicc check examples/hello.rl
+./relicc build examples/hello.rl -o hello
+./relicc run examples/fib.rl
+```
+
+## CLI
 
 | Command | Description |
-|---------|-------------|
+|---|---|
 | `init [name]` | Create `relic.toml` + `src/main.rl` |
-| `check [file]` | Check syntax and semantics (project-aware) |
-| `build [file] -o <output>` | Compile to native executable (project-aware) |
-| `build [file] -o <output> --target c` | Compile to portable C code |
-| `run [file]` | Compile and run (project-aware) |
-| `emit-asm <file> -o <output>` | Emit x86_64 assembly |
-| `emit-c <file> -o <output>` | Emit C code |
-| `bind <header> -o <output> [-I dir]` | Bind C header to Relic declarations |
-| `add c <name> ...` | Add C dependency to `relic.toml` (one-line dep) |
-| `--version` | Print version |
+| `check [file]` | Type/check (project-aware) |
+| `build [file] -o <out> [--target native|c]` | Build executable (native or C backend) |
+| `run [file] [--target native|c]` | Build and run |
+| `emit-ir <file>` | Emit IR |
+| `emit-asm <file> [-o out.s]` | Emit x86_64 assembly |
+| `emit-c <file> [-o out.c]` | Emit C |
+| `bind <header.h> -o out.rl [-I dir]` | Generate Relic C bindings |
+| `add <name> [--header ...] [--pkg-config ...] [--link ...] [-I/-L ...]` | Add C dependency to `relic.toml` |
+| `lock [--locked] [--update] [--offline]` | Resolve deps and write `relic.lock` |
+| `fetch [--locked] [--update] [--offline]` | Fetch resolved deps into cache |
+| `tree` | Show dependency tree |
+| `doctor` | Check environment/toolchain/deps |
 
-## Language Highlights
-
-- **Structs** with field access and mutation
-- **Enums** with `match` and exhaustiveness checking
-- **Modules** via `import` with `pub` exports
-- **C FFI** via `extern "C"`
-- **Pointers** (`*mut T`, `&`, deref)
-- **Dual backends**: `--target native` (x86_64) and `--target c`
-
-## Examples
-
-See the `examples/` directory:
-- `hello_world.rl` - basic program
-- `struct_point.rl` - struct usage
-- `enum_struct_payload.rl` - enums with struct payload
-- `fib.rl` - recursive functions
-- `modules/` - modular programming
-- `ffi_*.rl` - C FFI examples
-- `enum_match.rl` - pattern matching
-- `ptr_basic.rl` - pointer operations
-
-## Project manifest + C deps (no-overhead)
-
-`relic.toml` is supported by `relicc build/run/check`.
-
-### Dependency sources (C packages)
-
-```toml
-[dependencies]
-raylib = "5.5"                              # auto: system -> official repo
-glfw   = { version = "3.4", source = "system" }
-imgui  = { version = "1.0", source = "official" }
-
-[registry]
-url = "https://packages.relic-lang.org"    # dynamic index (or env RELIC_REGISTRY)
-```
-
-Official package resolve (dynamic index): `GET /v1/packages/{name}/{version}/resolve?target=...` returns JSON with `url` and `sha256`.
-Downloaded packages are cached in `~/.cache/relicc/packages/` (or `.relicc/packages/`). `relic.lock` is generated.
-
+## Project manifest (`relic.toml`)
 
 ```toml
 [package]
@@ -84,23 +66,61 @@ version = "0.1.0"
 
 [build]
 entry = "src/main.rl"
-target = "native"
-
-[dependencies.c]
-# 1-line C dependency (compile-time bind + direct link, no runtime overhead)
-mymath = { header = "c/mymath.h", include_dirs = ["c"], lib_dirs = ["c"], link = ["mymath"] }
-# or pkg-config based:
-# raylib = "raylib"
+target = "native" # or "c"
 ```
 
-`relicc add raylib` adds a C dependency (defaults: pkg-config + `<name>.h` bind). You can override with `--header/--pkg-config/--link/-I/-L`.
+### C dependencies (no runtime overhead)
+
+```toml
+[dependencies.c]
+mymath = { header = "c/mymath.h", include_dirs = ["c"], lib_dirs = ["c"], link = ["mymath"] }
+# raylib = "raylib" # pkg-config form
+```
+
+`relicc add ...` updates `relic.toml` (compile-time bind + direct link, no runtime marshaling).
+
+## Package registry (index-git, v1)
+
+Official registry index: https://github.com/zxcvlad78/relic-registry
+
+`relic.toml`:
+
+```toml
+[registries.official]
+kind = "index-git"
+url = "https://github.com/zxcvlad78/relic-registry.git"
+default = true
+
+[dependencies]
+math = "0.1.0"
+```
+
+Then:
+
+```bash
+relicc lock
+relicc build --locked
+```
+
+Notes:
+- Registry backends: `index-git`/`git`, `index-file`/`file`, `index-http`/`api` (and local path/git/registry sources in manifest).
+- Resolve metadata is schema v1 (`version`, `url`/`artifact_url`, `sha256`); artifacts are verified by sha256.
+- `relic.lock` pins resolved versions/URLs/sha256/paths and dependency graph edges (`requires`).
+- Semver ranges supported (exact, `*`, `^`, `~`, `>=`, `x.y.*`); `--locked/--offline/--update` control resolution.
+
+## Backends / platform notes
+
+- `--target native`: x86_64 native codegen (currently ELF-oriented).
+- `--target c`: portable C backend (use for macOS/Windows/ARM portability).
 
 ## Status
 
-Verified subset is production-ready. Run `bash tests/smoke_full.sh` for the enforced gate. See `docs/STATUS.md` for detailed verification findings.
+The v0.1.0 release ships cross-platform binaries and a signed checksum manifest. The language/tooling is actively evolving; see:
 
-## Learning Resources
+- `docs/STATUS.md` (verification status)
+- `docs/PACKAGE_SPEC.md` (package/lock/resolve draft spec)
+- `docs/RELEASE.md` (release process)
 
-- `docs/USER_GUIDE.md` - comprehensive user guide
-- `docs/RELICC_DOCUMENTATION_BOOK.md` - full documentation book (300+ pages)
-- `docs/STATUS.md` - developer-focused verification status
+## License
+
+TBD.
