@@ -270,8 +270,21 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE: {
                 int lhs = ins->a, rhs = ins->b;
-                bool comm = (ins->op == IR_OP_EQ || ins->op == IR_OP_NE);
-                if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
+                IROp cmp_op = ins->op;
+                if (rax_temp == rhs && rax_temp != lhs) {
+                    bool can_swap = true;
+                    IROp swapped = cmp_op;
+                    switch (cmp_op) {
+                        case IR_OP_EQ: swapped = IR_OP_EQ; break;
+                        case IR_OP_NE: swapped = IR_OP_NE; break;
+                        case IR_OP_LT: swapped = IR_OP_GT; break;
+                        case IR_OP_GT: swapped = IR_OP_LT; break;
+                        case IR_OP_LE: swapped = IR_OP_GE; break;
+                        case IR_OP_GE: swapped = IR_OP_LE; break;
+                        default: can_swap = false; break;
+                    }
+                    if (can_swap) { lhs = ins->b; rhs = ins->a; cmp_op = swapped; }
+                }
                 /* peephole: compare immediately followed by BRZ/BRNZ on same temp */
                 if (i + 1 < f->code.count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
                     IRInst *next = &f->code.items[i + 1];
@@ -281,7 +294,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         fprintf(out, "    cmpq %%rcx, %%rax\n");
                         const char *jcc = "je";
                         bool brz = (next->op == IR_OP_BRZ);
-                        switch (ins->op) {
+                        switch (cmp_op) {
                             case IR_OP_EQ: jcc = brz ? "jne" : "je"; break;
                             case IR_OP_NE: jcc = brz ? "je"  : "jne"; break;
                             case IR_OP_LT: jcc = brz ? "jge" : "jl"; break;
@@ -300,7 +313,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i);
                 fprintf(out, "    cmpq %%rcx, %%rax\n");
                 const char *set = "sete";
-                switch (ins->op) {
+                switch (cmp_op) {
                     case IR_OP_EQ: set = "sete"; break;
                     case IR_OP_NE: set = "setne"; break;
                     case IR_OP_LT: set = "setl"; break;
