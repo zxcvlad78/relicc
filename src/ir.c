@@ -3098,6 +3098,20 @@ static void ir_peephole_func(IRFunc *f) {
                     if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=~ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
                     continue;
                 }
+                /* same-temp identities (integer) */
+                if (dst>=0 && dst<n && ins->a>=0 && ins->a==ins->b) {
+                    switch(ins->op){
+                        case IR_OP_SUB: case IR_OP_XOR:
+                            ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue;
+                        case IR_OP_AND: case IR_OP_OR:
+                            ins->op=IR_OP_MOV; ins->b=0; continue;
+                        case IR_OP_EQ: case IR_OP_LE: case IR_OP_GE:
+                            ins->op=IR_OP_IMM; ins->imm=1; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=1; continue;
+                        case IR_OP_NE: case IR_OP_LT: case IR_OP_GT:
+                            ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue;
+                        default: break;
+                    }
+                }
                 /* algebraic simplifications with known-const operands */
                 if (dst>=0 && dst<n) {
                     bool a_const = (ins->a>=0 && ins->a<n && is_const[ins->a]);
