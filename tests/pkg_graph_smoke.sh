@@ -325,6 +325,115 @@ set -e
 [ "$RC_IMMUTFIELD" != "0" ]
 grep -q "immutable" "$TMP/immutfield.out"
 
+# semver trailing garbage must be rejected
+mkdir -p "$TMP/projbadsem/src"
+cat > "$TMP/projbadsem/relic.toml" << TOML
+[package]
+name = "projbadsem"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+mymath = "^1.2.3garbage"
+TOML
+cat > "$TMP/projbadsem/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadsem" && HOME="$TMP/homebadsem" "$RELICC" lock >"$TMP/badsem.out" 2>&1)
+RC_BADSEM=$?
+set -e
+[ "$RC_BADSEM" != "0" ]
+
+# tar bad checksum must be rejected
+python3 - "$TMP" <<'PYY'
+import tarfile, io, os, sys
+p=sys.argv[1]+'/badck.tar'
+with tarfile.open(p,'w') as tf:
+    info=tarfile.TarInfo(name='ok.txt')
+    data=b'hello'
+    info.size=len(data)
+    tf.addfile(info, io.BytesIO(data))
+b=bytearray(open(p,'rb').read())
+# corrupt checksum field
+b[148] = (b[148] ^ 0xff) & 0xff
+open(p,'wb').write(b)
+PYY
+SHA_BADCK=$(sha256sum "$TMP/badck.tar" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/badck/1.0.0"
+cat > "$TMP/index/v1/packages/badck/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/badck/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"badck", "version":"1.0.0", "url":"file://$TMP/badck.tar", "sha256":"$SHA_BADCK" }
+JSON
+mkdir -p "$TMP/projbadck/src"
+cat > "$TMP/projbadck/relic.toml" << TOML
+[package]
+name = "projbadck"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+badck = "1.0.0"
+TOML
+cat > "$TMP/projbadck/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadck" && HOME="$TMP/homebadck" "$RELICC" lock >"$TMP/badck.out" 2>&1)
+RC_BADCK=$?
+set -e
+[ "$RC_BADCK" != "0" ]
+
+# zip symlink must be rejected
+python3 - "$TMP" <<'PYY'
+import zipfile, struct, sys
+p=sys.argv[1]+'/badsym.zip'
+with zipfile.ZipFile(p,'w') as z:
+    z.writestr('link.txt','target')
+b=bytearray(open(p,'rb').read())
+idx=b.find(b'PK\x01\x02')
+assert idx!=-1
+b[idx+4]=20
+b[idx+5]=3  # unix
+mode = 0o120777
+b[idx+38:idx+42] = struct.pack('<I', mode << 16)
+open(p,'wb').write(b)
+PYY
+SHA_BADZSYM=$(sha256sum "$TMP/badsym.zip" | awk '{print $1}')
+mkdir -p "$TMP/index/v1/packages/badzsym/1.0.0"
+cat > "$TMP/index/v1/packages/badzsym/versions.json" << JSON
+{ "versions": ["1.0.0"] }
+JSON
+cat > "$TMP/index/v1/packages/badzsym/1.0.0/resolve.json" << JSON
+{ "schema":"1", "name":"badzsym", "version":"1.0.0", "url":"file://$TMP/badsym.zip", "sha256":"$SHA_BADZSYM" }
+JSON
+mkdir -p "$TMP/projbadz/src"
+cat > "$TMP/projbadz/relic.toml" << TOML
+[package]
+name = "projbadz"
+version = "0.1.0"
+[registries.local]
+kind = "index-file"
+path = "$TMP/index"
+default = true
+[dependencies]
+badzsym = "1.0.0"
+TOML
+cat > "$TMP/projbadz/src/main.rl" << 'RL'
+i32 main() { return 0; }
+RL
+set +e
+(cd "$TMP/projbadz" && HOME="$TMP/homebadz" "$RELICC" lock >"$TMP/badz.out" 2>&1)
+RC_BADZ=$?
+set -e
+[ "$RC_BADZ" != "0" ]
+
 
 # archive safety regressions (tar traversal/symlink rejected)
 mkdir -p "$TMP/badpkg" "$TMP/projbad/src"

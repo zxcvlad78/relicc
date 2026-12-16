@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdint.h>
+#include <limits.h>
 
 static bool g_offline=false,g_locked=false,g_update=false;
 void pkg_set_mode_flags(bool offline,bool locked,bool update){ g_offline=offline; g_locked=locked; g_update=update; }
@@ -143,6 +144,52 @@ static bool archive_path_is_safe(const char*full){
     return true;
 }
 
+static bool tar_parse_octal_size(const unsigned char field[12], unsigned long *out){
+    /* reject base-256 (high bit set) */
+    if(field[0] & 0x80) return false;
+    size_t i=0;
+    while(i<12 && (field[i]==' ' || field[i]=='\0')) i++;
+    if(i==12){ *out=0; return true; }
+    unsigned long v=0;
+    size_t digits=0;
+    for(; i<12; i++){
+        unsigned char c=field[i];
+        if(c==' ' || c=='\0') break;
+        if(c<'0' || c>'7') return false;
+        if(v > (ULONG_MAX - (unsigned long)(c-'0'))/8) return false;
+        v = v*8 + (unsigned long)(c-'0');
+        digits++;
+    }
+    if(digits==0) return false;
+    for(; i<12; i++){ if(field[i]!=' ' && field[i]!='\0') return false; }
+    *out=v;
+    return true;
+}
+
+static bool tar_header_checksum_ok(const unsigned char buf[512]){
+    unsigned long sum=0;
+    for(int i=0;i<512;i++){
+        if(i>=148 && i<156) sum += 32; /* chksum field treated as spaces */
+        else sum += buf[i];
+    }
+    /* parse checksum field (octal) */
+    unsigned long chk=0;
+    size_t i=148;
+    while(i<156 && (buf[i]==' ' || buf[i]=='\0')) i++;
+    if(i==156) return false;
+    size_t digits=0;
+    for(; i<156; i++){
+        unsigned char c=buf[i];
+        if(c==' ' || c=='\0') break;
+        if(c<'0' || c>'7') return false;
+        chk = chk*8 + (unsigned long)(c-'0');
+        digits++;
+    }
+    if(digits==0) return false;
+    for(; i<156; i++){ if(buf[i]!=' ' && buf[i]!='\0') return false; }
+    return sum == chk;
+}
+
 static bool tar_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
     unsigned char buf[512];
@@ -154,6 +201,7 @@ static bool tar_archive_is_safe(const char*archive){
         bool allzero=true; for(int i=0;i<512;i++){ if(buf[i]!=0){ allzero=false; break; } }
         if(allzero){ zero_blocks++; if(zero_blocks>=2) break; continue; }
         zero_blocks=0;
+        if(!tar_header_checksum_ok(buf)){ fclose(f); return false; }
         char name[101]; memset(name,0,sizeof(name)); memcpy(name,buf,100);
         char prefix[156]; memset(prefix,0,sizeof(prefix)); memcpy(prefix,buf+345,155); /* ustar prefix at 345 */
         char full[512]; full[0]=0;
@@ -164,10 +212,15 @@ static bool tar_archive_is_safe(const char*archive){
         /* allow regular files ('0' or NUL) and directories ('5') only */
         if(!(typeflag==0 || typeflag=='0' || typeflag=='5')){ fclose(f); return false; }
         /* reject pax/gnu longname/longlink/symlink/hardlink/device/etc by typeflag above */
-        char sizeoct[13]; memcpy(sizeoct,buf+124,12); sizeoct[12]=0;
-        char *endp=NULL; unsigned long sz=strtoul(sizeoct,&endp,8); (void)endp;
+        unsigned long sz=0;
+        if(!tar_parse_octal_size(buf+124, &sz)){ fclose(f); return false; }
+        /* directories should not carry payload */
+        if((typeflag=='5') && sz!=0){ fclose(f); return false; }
         unsigned long blocks=(sz+511UL)/512UL;
-        if(fseek(f,(long)(blocks*512UL),SEEK_CUR)!=0){ fclose(f); return false; }
+        if(blocks > (ULONG_MAX/512UL)) { fclose(f); return false; }
+        long offset = (long)(blocks*512UL);
+        if(offset < 0){ fclose(f); return false; }
+        if(fseek(f,offset,SEEK_CUR)!=0){ fclose(f); return false; }
     }
     fclose(f); return true;
 }
@@ -179,6 +232,7 @@ static bool zip_archive_is_safe(const char*archive){
     FILE*f=fopen(archive,"rb"); if(!f) return false;
     unsigned char sig[4];
     bool saw_entry=false;
+    bool saw_central=false;
     for(;;){
         size_t n=fread(sig,1,4,f);
         if(n==0) break;
@@ -206,17 +260,35 @@ static bool zip_archive_is_safe(const char*archive){
             if(fseek(f,(long)csize,SEEK_CUR)!=0){ fclose(f); return false; }
             saw_entry=true;
         } else if(s==0x02014b50u){
-            /* central directory - validate names too */
+            /* central directory - validate names and file type */
             unsigned char h[42];
             if(fread(h,1,42,f)!=42){ fclose(f); return false; }
+            uint16_t ver_made = rd_u16_le(h+0);
+            /* uint16_t ver_need = rd_u16_le(h+2); */
+            uint16_t flags = rd_u16_le(h+4);
+            uint32_t ext_attrs = rd_u32_le(h+34);
             uint16_t fnlen = rd_u16_le(h+24);
             uint16_t exlen = rd_u16_le(h+26);
             uint16_t cmlen = rd_u16_le(h+28);
             if(fnlen==0 || fnlen>4096){ fclose(f); return false; }
             char name[4097]; if(fread(name,1,fnlen,f)!=fnlen){ fclose(f); return false; } name[fnlen]=0;
             if(!archive_path_is_safe(name)){ fclose(f); return false; }
+            if(flags & 0x1){ fclose(f); return false; } /* encrypted */
+            uint8_t made_os = (uint8_t)((ver_made >> 8) & 0xff);
+            uint32_t mode = (ext_attrs >> 16) & 0xffffu;
+            if(made_os == 3 /*unix*/ || made_os == 7 /*mac*/ || mode != 0){
+                /* if unix mode present, allow only regular file or directory */
+                uint32_t ftype = mode & 0170000u; /* S_IFMT */
+                if(ftype == 0120000u /*symlink*/ || ftype == 0010000u /*fifo*/ || ftype == 0060000u /*blk*/ || ftype == 0020000u /*chr*/ || ftype == 0140000u /*socket*/) { fclose(f); return false; }
+                if(mode != 0 && ftype != 0100000u /*regular*/ && ftype != 0040000u /*dir*/ && ftype != 0) { fclose(f); return false; }
+                /* if mode says dir, name should end with / (best effort) */
+            } else {
+                /* DOS attrs: reject symlink-like impossible here; still reject weird attrs? */
+                (void)ext_attrs;
+            }
             if(fseek(f,(long)exlen + (long)cmlen, SEEK_CUR)!=0){ fclose(f); return false; }
             saw_entry=true;
+            saw_central=true;
         } else if(s==0x06054b50u){
             /* end of central directory */
             break;
@@ -229,7 +301,7 @@ static bool zip_archive_is_safe(const char*archive){
         }
     }
     fclose(f);
-    return saw_entry;
+    return saw_entry && saw_central;
 }
 
 static bool extract_archive(const char*archive,const char*out_dir){
@@ -263,7 +335,22 @@ typedef struct { int major,minor,patch; bool ok; } SemVer;
 typedef struct { SemVer min; SemVer max; bool has_min; bool has_max; bool max_inclusive; bool exact; bool any; bool ok; } SemRange;
 
 static SemVer semver_make(int major,int minor,int patch){ SemVer v; v.major=major; v.minor=minor; v.patch=patch; v.ok=true; return v; }
-static SemVer semver_parse(const char*s){ SemVer v={0,0,0,false}; if(!s||!*s) return v; if(s[0]=='v') s++; char*e=NULL; long a=strtol(s,&e,10); if(e==s) return v; v.major=(int)a; if(*e=='.'){ s=e+1; long b=strtol(s,&e,10); v.minor=(int)b; if(*e=='.'){ s=e+1; long c=strtol(s,&e,10); v.patch=(int)c; } } v.ok=true; return v; }
+static SemVer semver_parse(const char*s){
+    SemVer v={0,0,0,false}; if(!s||!*s) return v;
+    if(s[0]=='v') s++;
+    char*e=NULL; long a=strtol(s,&e,10); if(e==s||a<0) return v;
+    v.major=(int)a; v.minor=0; v.patch=0;
+    if(*e=='.'){
+        s=e+1; long b=strtol(s,&e,10); if(e==s||b<0) return v; v.minor=(int)b;
+        if(*e=='.'){
+            s=e+1; long c=strtol(s,&e,10); if(e==s||c<0) return v; v.patch=(int)c; e=(char*)e; /* advance */
+        }
+    }
+    /* reject trailing garbage (allow only end) */
+    if(*e!='\0') return v;
+    v.ok=true;
+    return v;
+}
 static int semver_cmp(SemVer a,SemVer b){ if(a.major!=b.major) return a.major-b.major; if(a.minor!=b.minor) return a.minor-b.minor; return a.patch-b.patch; }
 
 static SemRange semrange_any(void){ SemRange r; memset(&r,0,sizeof(r)); r.any=true; r.ok=true; return r; }

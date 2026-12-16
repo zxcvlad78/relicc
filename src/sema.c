@@ -211,6 +211,12 @@ FuncInstance *sema_find_instance(Sema *s, const char *name, size_t name_len, Typ
 static Type check_expr(Ctx *c, Expr *e);
 static void check_stmt(Ctx *c, Stmt *s);
 
+static bool expr_type_is_mut_ptr(Ctx *c, Expr *e) {
+    if (!e) return false;
+    Type t = check_expr(c, e);
+    return t.kind == TY_PTR && t.ptr_mut;
+}
+
 static bool is_mutable_lvalue(Ctx *c, Expr *e) {
     if (!e) return false;
     switch (e->kind) {
@@ -220,24 +226,12 @@ static bool is_mutable_lvalue(Ctx *c, Expr *e) {
         }
         case EXPR_FIELD:
             return is_mutable_lvalue(c, e->as.field.base);
-        case EXPR_DEREF: {
-            /* mutability depends on pointer type; check without emitting duplicate diags by inspecting ident */
-            Expr *p = e->as.deref;
-            if (p->kind == EXPR_IDENT) {
-                VarSym *v = scope_find(c->scope, p->as.ident.name, p->as.ident.len);
-                if (v) return v->type.kind == TY_PTR && v->type.ptr_mut;
-            }
-            /* conservative: allow (type-checked elsewhere) */
-            return true;
-        }
-        case EXPR_INDEX: {
-            Expr *b = e->as.index.base;
-            if (b->kind == EXPR_IDENT) {
-                VarSym *v = scope_find(c->scope, b->as.ident.name, b->as.ident.len);
-                if (v) return v->type.kind == TY_PTR && v->type.ptr_mut;
-            }
-            return true;
-        }
+        case EXPR_DEREF:
+            /* lvalue *p is mutable only when p is *mut T */
+            return expr_type_is_mut_ptr(c, e->as.deref);
+        case EXPR_INDEX:
+            /* lvalue p[i] is mutable only when p is *mut T */
+            return expr_type_is_mut_ptr(c, e->as.index.base);
         default:
             return false;
     }
