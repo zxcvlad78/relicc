@@ -2941,6 +2941,91 @@ void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema) {
     memset(g,0,sizeof(*g)); g->arena=arena; g->diag=diag; g->prog=prog; g->sema=sema;
 }
 
+static void ir_const_fold_simple(IRFunc *f) {
+    if (f->temp_count <= 0) return;
+    long long *ival=(long long*)malloc(sizeof(long long)*(size_t)f->temp_count);
+    unsigned char *is_i=(unsigned char*)calloc((size_t)f->temp_count,1);
+    long long *fval=(long long*)malloc(sizeof(long long)*(size_t)f->temp_count);
+    unsigned char *is_f=(unsigned char*)calloc((size_t)f->temp_count,1);
+    if(!ival||!is_i||!fval||!is_f){ free(ival); free(is_i); free(fval); free(is_f); return; }
+    /* collect const defs */
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op==IR_OP_IMM && ins->dst>=0 && ins->dst<f->temp_count) { is_i[ins->dst]=1; ival[ins->dst]=ins->imm; }
+        if (ins->op==IR_OP_FIMM && ins->dst>=0 && ins->dst<f->temp_count) { is_f[ins->dst]=1; fval[ins->dst]=ins->imm; }
+    }
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        int dst=ins->dst; if(dst<0||dst>=f->temp_count) continue;
+        /* int fold */
+        if (ins->a>=0&&ins->a<f->temp_count&&ins->b>=0&&ins->b<f->temp_count&&is_i[ins->a]&&is_i[ins->b]) {
+            long long a=ival[ins->a], b=ival[ins->b], r=0; bool ok=true, cmp=false; long long cr=0;
+            switch(ins->op){
+                case IR_OP_ADD:r=a+b;break; case IR_OP_SUB:r=a-b;break; case IR_OP_MUL:r=a*b;break;
+                case IR_OP_DIV: if(b==0) ok=false; else r=a/b; break;
+                case IR_OP_MOD: if(b==0) ok=false; else r=a%b; break;
+                case IR_OP_AND:r=a&b;break; case IR_OP_OR:r=a|b;break; case IR_OP_XOR:r=a^b;break;
+                case IR_OP_SHL: ok=(b>=0&&b<64); if(ok) r=a<<b; break;
+                case IR_OP_SHR: ok=(b>=0&&b<64); if(ok) r=a>>b; break;
+                case IR_OP_EQ: cmp=true;cr=(a==b);break; case IR_OP_NE:cmp=true;cr=(a!=b);break;
+                case IR_OP_LT: cmp=true;cr=(a<b);break; case IR_OP_GT:cmp=true;cr=(a>b);break;
+                case IR_OP_LE: cmp=true;cr=(a<=b);break; case IR_OP_GE:cmp=true;cr=(a>=b);break;
+                default: ok=false; break;
+            }
+            if(ok){ ins->op=IR_OP_IMM; ins->imm=cmp?cr:r; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+        }
+        /* float fold */
+        if (ins->a>=0&&ins->a<f->temp_count&&ins->b>=0&&ins->b<f->temp_count&&is_f[ins->a]&&is_f[ins->b]) {
+            double da,db,dr=0.0; memcpy(&da,&fval[ins->a],sizeof(double)); memcpy(&db,&fval[ins->b],sizeof(double));
+            bool ok=true, cmp=false; long long cr=0;
+            switch(ins->op){
+                case IR_OP_FADD:dr=da+db;break; case IR_OP_FSUB:dr=da-db;break; case IR_OP_FMUL:dr=da*db;break; case IR_OP_FDIV:dr=da/db;break;
+                case IR_OP_FEQ:cmp=true;cr=(da==db);break; case IR_OP_FNE:cmp=true;cr=(da!=db);break;
+                case IR_OP_FLT:cmp=true;cr=(da<db);break; case IR_OP_FGT:cmp=true;cr=(da>db);break;
+                case IR_OP_FLE:cmp=true;cr=(da<=db);break; case IR_OP_FGE:cmp=true;cr=(da>=db);break;
+                default: ok=false; break;
+            }
+            if(ok && cmp){ ins->op=IR_OP_IMM; ins->imm=cr; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=cr; continue; }
+            if(ok){ long long bits=0; memcpy(&bits,&dr,sizeof(double)); ins->op=IR_OP_FIMM; ins->imm=bits; ins->a=0; ins->b=0; is_f[dst]=1; fval[dst]=bits; continue; }
+        }
+        /* unary int */
+        if (ins->a>=0&&ins->a<f->temp_count&&is_i[ins->a]) {
+            if(ins->op==IR_OP_NEG){ ins->op=IR_OP_IMM; ins->imm=-ival[ins->a]; ins->a=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+            if(ins->op==IR_OP_NOT){ ins->op=IR_OP_IMM; ins->imm=~ival[ins->a]; ins->a=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+        }
+    }
+    free(ival); free(is_i); free(fval); free(is_f);
+}
+
+static void ir_fold_const_branches(IRFunc *f) {
+    if (f->temp_count <= 0 || f->code.count == 0) return;
+    long long *ival = (long long*)malloc(sizeof(long long) * (size_t)f->temp_count);
+    unsigned char *is_const = (unsigned char*)calloc((size_t)f->temp_count, 1);
+    unsigned char *drop = (unsigned char*)calloc((size_t)(f->code.count > 0 ? f->code.count : 1), 1);
+    if (!ival || !is_const || !drop) { free(ival); free(is_const); free(drop); return; }
+    /* collect IMM const defs (assume single-def temps) */
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op == IR_OP_IMM && ins->dst >= 0 && ins->dst < f->temp_count) { is_const[ins->dst]=1; ival[ins->dst]=ins->imm; }
+    }
+    bool changed = false;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if ((ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ) && ins->a >= 0 && ins->a < f->temp_count && is_const[ins->a]) {
+            long long v = ival[ins->a];
+            bool take = (ins->op == IR_OP_BRZ) ? (v == 0) : (v != 0);
+            if (take) { ins->op = IR_OP_JMP; ins->a = -1; ins->b = -1; }
+            else { drop[i] = 1; }
+            changed = true;
+        }
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count = w;
+    }
+    free(ival); free(is_const); free(drop);
+}
+
 static void ir_peephole_func(IRFunc *f) {
     if (f->temp_count <= 0 || f->code.count == 0) return;
     /* only straight-line */
@@ -3299,6 +3384,8 @@ bool irgen_build(IRGen *g) {
     }
     for (size_t i = 0; i < g->ir.funcs.count; i++) {
         ir_peephole_func(&g->ir.funcs.items[i]);
+        ir_const_fold_simple(&g->ir.funcs.items[i]);
+        ir_fold_const_branches(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
         ir_verify(&g->ir, g->diag);
