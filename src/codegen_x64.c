@@ -542,6 +542,31 @@ static void emit_func(FILE *out, IRFunc *f) {
                     rax_local = -1;
                     pending_imm_temp = -1;
                 }
+                /* fuse add/sub + store_local back to same local as memory op */
+                if ((ins->op == IR_OP_ADD || ins->op == IR_OP_SUB) && temp_alias_local &&
+                    i + 1 < f->code.count && temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
+                    IRInst *sn = &f->code.items[i+1];
+                    if (sn->op == IR_OP_STORE_LOCAL) {
+                        int loc = sn->a;
+                        int cand_lhs = lhs, cand_rhs = rhs;
+                        bool ok = false;
+                        /* try lhs == local, rhs == other */
+                        if (cand_lhs >= 0 && cand_lhs < f->temp_count && temp_alias_local[cand_lhs] == loc) ok = true;
+                        /* try commuted add */
+                        if (!ok && ins->op == IR_OP_ADD && cand_rhs >= 0 && cand_rhs < f->temp_count && temp_alias_local[cand_rhs] == loc) {
+                            int t=cand_lhs; cand_lhs=cand_rhs; cand_rhs=t; ok = true;
+                        }
+                        if (ok && sn->b == ins->dst) {
+                            emit_load_temp(out, f, cand_rhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                            if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %d(%%rbp)\n", slot_offset(loc,0));
+                            else fprintf(out, "    subq %%rax, %d(%%rbp)\n", slot_offset(loc,0));
+                            for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == loc) temp_alias_local[_t] = -1; }
+                            rax_temp = -1; rax_local = -1;
+                            i++; /* skip STORE_LOCAL */
+                            break;
+                        }
+                    }
+                }
                 if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
                 emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                 emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
@@ -1071,6 +1096,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                             if ((n->op == IR_OP_ADD || n->op == IR_OP_MUL || n->op == IR_OP_AND || n->op == IR_OP_OR || n->op == IR_OP_XOR) &&
                                 ((n->a == ins->dst && n->b == rax_temp) || (n->b == ins->dst && n->a == rax_temp)) &&
                                 n->a != n->b) {
+                                /* memory-dest fusion: local = local +/- rax_temp (rax holds rax_temp) */
+                                bool mem_fused = false;
+                                if ((n->op == IR_OP_ADD || n->op == IR_OP_SUB) && i + 2 < f->code.count && temp_use_count[n->dst] == 1) {
+                                    IRInst *sn = &f->code.items[i+2];
+                                    bool local_is_lhs = (n->a == ins->dst && n->b == rax_temp);
+                                    bool local_is_rhs = (n->b == ins->dst && n->a == rax_temp);
+                                    bool shape_ok = local_is_lhs || (n->op == IR_OP_ADD && local_is_rhs);
+                                    if (shape_ok && sn->op == IR_OP_STORE_LOCAL && sn->a == ins->a && sn->b == n->dst) {
+                                        if (n->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %d(%%rbp)\n", slot_offset(ins->a,0));
+                                        else fprintf(out, "    subq %%rax, %d(%%rbp)\n", slot_offset(ins->a,0));
+                                        for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == ins->a) temp_alias_local[_t] = -1; }
+                                        /* rax still holds rax_temp */
+                                        i += 2; /* skip ALU + STORE_LOCAL */
+                                        fused = true;
+                                        mem_fused = true;
+                                    }
+                                }
+                                if (!mem_fused) {
                                 /* load local into rcx (dst temp), keep rax_temp in rax */
                                 emit_load_slot(out, ins->a, "%rcx");
                                 /* emit alu: rax has rax_temp, rcx has dst */
@@ -1091,6 +1134,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 }
                                 i++; /* skip ALU */
                                 fused = true;
+                                }
                             }
                         }
                         if (!fused) {
