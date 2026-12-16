@@ -243,6 +243,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_IMM:
                 if (ins->imm == 0) fprintf(out, "    xorl %%eax, %%eax\n");
+                else if (ins->imm > 0 && ins->imm <= 0x7fffffff) fprintf(out, "    movl $%lld, %%eax\n", ins->imm);
                 else fprintf(out, "    movq $%lld, %%rax\n", ins->imm);
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
