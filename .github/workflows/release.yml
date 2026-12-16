@@ -27,7 +27,7 @@ jobs:
             target: macos-x86_64
             shell: bash
             full_smoke: false
-          - os: macos-14
+          - os: macos-latest
             target: macos-aarch64
             shell: bash
             full_smoke: false
