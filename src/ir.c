@@ -2941,9 +2941,106 @@ void irgen_init(IRGen *g, Arena *arena, Diag *diag, Program *prog, Sema *sema) {
     memset(g,0,sizeof(*g)); g->arena=arena; g->diag=diag; g->prog=prog; g->sema=sema;
 }
 
+static void ir_peephole_func(IRFunc *f) {
+    if (f->temp_count <= 0 || f->code.count == 0) return;
+    /* only straight-line */
+    for (size_t i=0;i<f->code.count;i++) {
+        IROp op=f->code.items[i].op;
+        if (op==IR_OP_JMP||op==IR_OP_BRZ||op==IR_OP_BRNZ||op==IR_OP_LABEL) return;
+    }
+    int n=f->temp_count;
+    int *def_count=(int*)calloc((size_t)n,sizeof(int));
+    int *use_count=(int*)calloc((size_t)n,sizeof(int));
+    int *def_idx=(int*)malloc(sizeof(int)*(size_t)n);
+    int *mov_src=(int*)malloc(sizeof(int)*(size_t)n);
+    if(!def_count||!use_count||!def_idx||!mov_src){ free(def_count); free(use_count); free(def_idx); free(mov_src); return; }
+    for(int t=0;t<n;t++){ def_idx[t]=-1; mov_src[t]=-1; }
+    #define DEF(T) do{ if((T)>=0 && (T)<n){ def_count[T]++; def_idx[T]=(int)i; } }while(0)
+    #define USE(T) do{ if((T)>=0 && (T)<n){ use_count[T]++; } }while(0)
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        switch(ins->op){
+            case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+                DEF(ins->dst); break;
+            case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+            case IR_OP_LOAD_PTR:
+                DEF(ins->dst); USE(ins->a); if(ins->op==IR_OP_MOV) mov_src[ins->dst]=ins->a; break;
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                DEF(ins->dst); USE(ins->a); USE(ins->b); break;
+            case IR_OP_STORE_PTR: USE(ins->a); USE(ins->b); break;
+            case IR_OP_BRZ: case IR_OP_BRNZ: USE(ins->a); break;
+            case IR_OP_CALL:
+                if(ins->dst>=0) DEF(ins->dst);
+                if(ins->call_ret_agg2>1 && ins->b>=0) DEF(ins->b);
+                for(size_t k=0;k<ins->arg_count;k++) USE(ins->args[k]);
+                break;
+            case IR_OP_RET: USE(ins->a); break;
+            case IR_OP_STORE_LOCAL: USE(ins->b); break;
+            default: break;
+        }
+    }
+    #undef DEF
+    #undef USE
+    /* propagate single-use MOV temps: replace uses of dst with src */
+    /* build replacement map */
+    int *rep=(int*)malloc(sizeof(int)*(size_t)n);
+    if(!rep){ free(def_count); free(use_count); free(def_idx); free(mov_src); free(rep); return; }
+    for(int t=0;t<n;t++) rep[t]=t;
+    for(int t=0;t<n;t++){
+        if(def_count[t]==1 && mov_src[t]>=0 && mov_src[t]<n && def_count[mov_src[t]]==1) {
+            /* only propagate if src is not redefined after its def (single-def guarantees) */
+            rep[t]=mov_src[t];
+        }
+    }
+    /* flatten */
+    for(int t=0;t<n;t++){
+        int r=rep[t]; int guard=0;
+        while(r>=0 && r<n && rep[r]!=r && guard++<16){ r=rep[r]; }
+        rep[t]=r;
+    }
+    /* apply replacements to uses */
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        #define R(x) do{ if((x)>=0 && (x)<n && rep[x]>=0 && rep[x]!= (x)) (x)=rep[x]; }while(0)
+        switch(ins->op){
+            case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+            case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+            case IR_OP_LOAD_PTR:
+                R(ins->a); break;
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+            case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+            case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+            case IR_OP_STORE_PTR:
+                R(ins->a); R(ins->b); break;
+            case IR_OP_BRZ: case IR_OP_BRNZ: R(ins->a); break;
+            case IR_OP_CALL:
+                for(size_t k=0;k<ins->arg_count;k++){ if(ins->args[k]>=0 && ins->args[k]<n && rep[ins->args[k]]>=0) ins->args[k]=rep[ins->args[k]]; }
+                break;
+            case IR_OP_RET: R(ins->a); break;
+            case IR_OP_STORE_LOCAL: R(ins->b); break;
+            default: break;
+        }
+        #undef R
+    }
+    /* dead MOV elimination: if MOV dst,src and dst now unused, drop by converting to MOV dst=src? no-op marker via dst==-1 hack not safe.
+       Instead keep as MOV but codegen already skips dead stores; also mark by making it MOV src,src? */
+    (void)def_idx;
+    free(def_count); free(use_count); free(def_idx); free(mov_src); free(rep);
+}
+
 bool irgen_build(IRGen *g) {
     for (size_t i = 0; i < g->sema->instances.count; i++) {
         gen_func(g, &g->sema->instances.items[i]);
+    }
+    for (size_t i = 0; i < g->ir.funcs.count; i++) {
+        ir_peephole_func(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
         ir_verify(&g->ir, g->diag);

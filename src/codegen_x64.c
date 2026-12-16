@@ -180,7 +180,12 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             case IR_OP_MOV:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_used, temp_slot_map);
-                emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_used, temp_slot_map);
+                if (temp_used && ins->dst >= 0 && ins->dst < f->temp_count && !temp_used[ins->dst]) {
+                    /* dead copy: keep source in rax cache */
+                    rax_temp = ins->a;
+                } else {
+                    emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_used, temp_slot_map);
+                }
                 break;
             case IR_OP_NEG:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_used, temp_slot_map);
