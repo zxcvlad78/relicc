@@ -341,6 +341,34 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, f->local_count, ins->dst), 0));
                 break;
             case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE: {
+                /* peephole: float compare immediately followed by BRZ/BRNZ on same single-use temp */
+                if (i + 1 < f->code.count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
+                    IRInst *next = &f->code.items[i + 1];
+                    if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == ins->dst) {
+                        bool brz = (next->op == IR_OP_BRZ);
+                        fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, f->local_count, ins->a), 0));
+                        fprintf(out, "    movsd %d(%%rbp), %%xmm1\n", slot_offset(temp_slot_mapped(temp_slot_map, f->local_count, ins->b), 0));
+                        fprintf(out, "    ucomisd %%xmm1, %%xmm0\n");
+                        switch (ins->op) {
+                            case IR_OP_FLT: fprintf(out, "    %s %s\n", brz ? "jae" : "jb", next->label); break;
+                            case IR_OP_FLE: fprintf(out, "    %s %s\n", brz ? "ja" : "jbe", next->label); break;
+                            case IR_OP_FGT: fprintf(out, "    %s %s\n", brz ? "jbe" : "ja", next->label); break;
+                            case IR_OP_FGE: fprintf(out, "    %s %s\n", brz ? "jb" : "jae", next->label); break;
+                            case IR_OP_FEQ:
+                                if (brz) { fprintf(out, "    jne %s\n", next->label); fprintf(out, "    jp %s\n", next->label); }
+                                else { char skip[64]; snprintf(skip,sizeof(skip),".Lfcmp_skip_%zu",i); fprintf(out,"    jne %s\n",skip); fprintf(out,"    jp %s\n",skip); fprintf(out,"    jmp %s\n",next->label); fprintf(out,"%s:\n",skip); }
+                                break;
+                            case IR_OP_FNE:
+                                if (!brz) { fprintf(out, "    jne %s\n", next->label); fprintf(out, "    jp %s\n", next->label); }
+                                else { char skip[64]; snprintf(skip,sizeof(skip),".Lfcmp_skip_%zu",i); fprintf(out,"    jne %s\n",skip); fprintf(out,"    jp %s\n",skip); fprintf(out,"    jmp %s\n",next->label); fprintf(out,"%s:\n",skip); }
+                                break;
+                            default: break;
+                        }
+                        rax_temp = -1; rax_local = -1;
+                        i++; /* skip BRZ/BRNZ */
+                        break;
+                    }
+                }
                 fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, f->local_count, ins->a), 0));
                 fprintf(out, "    movsd %d(%%rbp), %%xmm1\n", slot_offset(temp_slot_mapped(temp_slot_map, f->local_count, ins->b), 0));
                 fprintf(out, "    ucomisd %%xmm1, %%xmm0\n");
