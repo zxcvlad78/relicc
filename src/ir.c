@@ -3710,7 +3710,7 @@ static void ir_fold_bool_ne_zero(IRFunc *f) {
         int other = -1; long long cv = 0; bool hasc = false;
         if (ins->b >= 0 && ins->b < n && is_const[ins->b]) { other = ins->a; cv = ival[ins->b]; hasc = true; }
         else if (ins->a >= 0 && ins->a < n && is_const[ins->a]) { other = ins->b; cv = ival[ins->a]; hasc = true; }
-        if (!hasc || cv != 0 || other < 0 || other >= n) continue;
+        if (!hasc || (cv != 0 && cv != 1) || other < 0 || other >= n) continue;
         int di = def_idx[other];
         if (di < 0) continue;
         IROp dop = f->code.items[(size_t)di].op;
@@ -3718,11 +3718,12 @@ static void ir_fold_bool_ne_zero(IRFunc *f) {
                               dop==IR_OP_FEQ||dop==IR_OP_FNE||dop==IR_OP_FLT||dop==IR_OP_FLE||dop==IR_OP_FGT||dop==IR_OP_FGE||
                               dop==IR_OP_NOT);
         if (!bool_producer) continue;
-        if (ins->op == IR_OP_NE) {
-            /* bool != 0 => bool */
+        bool want_true = ((ins->op == IR_OP_NE && cv == 0) || (ins->op == IR_OP_EQ && cv == 1));
+        if (want_true) {
+            /* bool != 0 / bool == 1 => bool */
             ins->op = IR_OP_MOV; ins->a = other; ins->b = 0;
         } else {
-            /* bool == 0 => !bool */
+            /* bool == 0 / bool != 1 => !bool */
             ins->op = IR_OP_NOT; ins->a = other; ins->b = 0;
         }
     }
