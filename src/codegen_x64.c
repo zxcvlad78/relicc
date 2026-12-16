@@ -64,9 +64,35 @@ static bool imm_is_deferred(const IRFunc *f, size_t i, const int *temp_use_count
 
 static bool is_float_kind(TypeKind k) { return k == TY_F32 || k == TY_F64; }
 
+static int ir_inst_temp_refs(const IRInst *ins, int temp) {
+    int refs = 0;
+    if (!ins) return 0;
+    switch (ins->op) {
+        case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+        case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+        case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+        case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+        case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+        case IR_OP_STORE_PTR:
+            if (ins->a == temp) refs++; if (ins->b == temp) refs++; return refs;
+        case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+        case IR_OP_F64_TO_F32: case IR_OP_F32_TO_F64: case IR_OP_F64_TO_F32BITS: case IR_OP_F32BITS_TO_F64:
+        case IR_OP_LOAD_PTR:
+        case IR_OP_BRZ: case IR_OP_BRNZ: case IR_OP_RET:
+            if (ins->a == temp) refs++; return refs;
+        case IR_OP_STORE_LOCAL:
+            if (ins->b == temp) refs++; return refs;
+        case IR_OP_CALL:
+            for (size_t k=0;k<ins->arg_count;k++) if (ins->args[k]==temp) refs++;
+            return refs;
+        default:
+            return 0;
+    }
+}
+
 static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *temp_use_count) {
     if (!temp_use_count || temp < 0 || temp >= f->temp_count) return false;
-    if (temp_use_count[temp] != 1) return false;
+    if (temp_use_count[temp] < 1) return false;
     if (i + 1 >= f->code.count) return false;
     size_t ni = i + 1;
     /* look through a deferred IMM (IMM won't clobber rax) */
@@ -75,6 +101,9 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
         if (ni >= f->code.count) return false;
     }
     IRInst *next = &f->code.items[ni];
+    int refs = ir_inst_temp_refs(next, temp);
+    if (refs <= 0) return false;
+    if (refs != temp_use_count[temp]) return false; /* all remaining uses must be in this instruction */
     if (next->op == IR_OP_RET && next->a == temp) return true;
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
     if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
