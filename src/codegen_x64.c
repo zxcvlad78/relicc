@@ -229,6 +229,9 @@ static void emit_func(FILE *out, IRFunc *f) {
     int pending_imm_temp = -1;
     long long pending_imm_val = 0;
     bool dead_after_term = false;
+    const char *seed_label = NULL;
+    int seed_rax_temp = -1;
+    int seed_rax_local = -1;
     for (size_t i = 0; i < f->code.count; i++) {
         IRInst *ins = &f->code.items[i];
         if (dead_after_term) {
@@ -254,10 +257,24 @@ static void emit_func(FILE *out, IRFunc *f) {
             if (!consumes) pending_imm_temp = -1;
         }
         switch (ins->op) {
-            case IR_OP_LABEL:
+            case IR_OP_LABEL: {
                 fprintf(out, "%s:\n", ins->label);
-                rax_temp = -1; rax_local = -1;
+                /* seed rax cache if this label has a single predecessor branch */
+                bool seeded = false;
+                if (seed_label && ins->label && strcmp(seed_label, ins->label) == 0) {
+                    /* verify single incoming edge and no fallthrough */
+                    int edge_count = 0; bool has_fall = false;
+                    for (size_t k=0;k<f->code.count;k++) {
+                        IROp kop=f->code.items[k].op;
+                        if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && strcmp(f->code.items[k].label, ins->label)==0) edge_count++;
+                    }
+                    if (i > 0) { IROp pk=f->code.items[i-1].op; if (!(pk==IR_OP_JMP||pk==IR_OP_RET)) has_fall = true; }
+                    if (edge_count == 1 && !has_fall) { rax_temp = seed_rax_temp; rax_local = seed_rax_local; seeded = true; }
+                }
+                if (!seeded) { rax_temp = -1; rax_local = -1; }
+                seed_label = NULL; seed_rax_temp = -1; seed_rax_local = -1;
                 break;
+            }
             case IR_OP_IMM: {
                 /* peephole: fuse imm -> store_local as direct memory store */
                 if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1 && i + 1 < f->code.count) {
@@ -507,6 +524,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                         /* cmpq does not clobber rax; keep rax_temp=lhs for fallthrough, clear local */
                         rax_local = -1;
                         rax_temp = lhs;
+                        /* seed target label if single-predecessor */
+                        { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && next->label && strcmp(f->code.items[k].label,next->label)==0) ec++; }
+                          if (ec==1) { seed_label = next->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                         i++; /* skip BRZ/BRNZ */
                         break;
                     }
@@ -637,6 +657,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    je %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
                 rax_local = -1;
+                { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && ins->label && strcmp(f->code.items[k].label,ins->label)==0) ec++; }
+                  if (ec==1) { seed_label = ins->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                 break;
             case IR_OP_BRNZ:
                 emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
@@ -644,6 +666,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    jne %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
                 rax_local = -1;
+                { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && ins->label && strcmp(f->code.items[k].label,ins->label)==0) ec++; }
+                  if (ec==1) { seed_label = ins->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                 break;
             case IR_OP_PARAM: {
                 long long idx = ins->imm;
