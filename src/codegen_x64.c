@@ -347,7 +347,17 @@ static void emit_func(FILE *out, IRFunc *f) {
                             if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
                             else if (pending_imm_val == -1) fprintf(out, "    decq %%rax\n");
                             else fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val);
-                        } else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
+                        } else {
+                            long long mv = pending_imm_val;
+                            int sh = -1;
+                            if (mv > 0 && (mv & (mv - 1)) == 0) {
+                                int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k;
+                            }
+                            if (sh > 0) fprintf(out, "    shlq $%d, %%rax\n", sh);
+                            else if (mv == 1) { /* identity, no-op */ }
+                            else if (mv == -1) fprintf(out, "    negq %%rax\n");
+                            else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
+                        }
                             pending_imm_temp = -1;
                             emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                             break;
