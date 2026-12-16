@@ -62,6 +62,8 @@ static bool imm_is_deferred(const IRFunc *f, size_t i, const int *temp_use_count
     return can_imm;
 }
 
+static bool is_float_kind(TypeKind k) { return k == TY_F32 || k == TY_F64; }
+
 static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *temp_use_count) {
     if (!temp_use_count || temp < 0 || temp >= f->temp_count) return false;
     if (temp_use_count[temp] != 1) return false;
@@ -97,6 +99,32 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
             /* addr (a) is loaded into rax first */
             if (next->a == temp && next->b != temp) return true;
             return false;
+        case IR_OP_CALL: {
+            /* safe when temp is the first GP reg arg and no stack args are pushed before reg loads */
+            size_t n = next->arg_count;
+            int stack_count = 0;
+            int gp_c=0, fp_c=0;
+            for (size_t k=0;k<n;k++){
+                int ms = (next->arg_mem_slots ? next->arg_mem_slots[k] : 0);
+                if (ms > 0) { stack_count++; continue; }
+                bool isf = next->arg_type_kinds && is_float_kind(next->arg_type_kinds[k]);
+                if (isf) { if (fp_c >= 8) stack_count++; fp_c++; }
+                else { if (gp_c >= 6) stack_count++; gp_c++; }
+            }
+            if (stack_count != 0) return false;
+            int gp_n2 = 0;
+            for (size_t k=0;k<n;k++){
+                int ms = (next->arg_mem_slots ? next->arg_mem_slots[k] : 0);
+                if (ms > 0) continue;
+                bool isf = next->arg_type_kinds && is_float_kind(next->arg_type_kinds[k]);
+                if (isf) continue;
+                if (gp_n2 == 0) {
+                    return next->args[k] == temp;
+                }
+                gp_n2++;
+            }
+            return false;
+        }
         default:
             return false;
     }
@@ -134,7 +162,6 @@ static void emit_asm_string(FILE *out, const char *s) {
     fputc('"', out);
 }
 
-static bool is_float_kind(TypeKind k) { return k == TY_F32 || k == TY_F64; }
 static TypeKind param_kind(IRFunc *f, size_t i) {
     if (!f->decl || i >= f->decl->params.count) return TY_UNKNOWN;
     TypeRef tr = f->decl->params.items[i].type;
