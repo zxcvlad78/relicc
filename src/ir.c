@@ -4625,6 +4625,9 @@ bool irgen_build(IRGen *g) {
         ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_hoist_common_diamond_store(&g->ir.funcs.items[i]);
+        ir_forward_local_loads_blocks(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_dead_stores_global(&g->ir.funcs.items[i]);
         ir_dce_dead_store_local_block(&g->ir.funcs.items[i]);
         ir_dce_redundant_store_local(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
