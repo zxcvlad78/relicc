@@ -3256,9 +3256,68 @@ static void ir_fold_redundant_zero_return(IRFunc *f) {
     if (f->code.count < 4) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
     if (!drop) return;
+    int ntemps = f->temp_count;
+    int *def_idx = (int*)malloc(sizeof(int) * (size_t)(ntemps > 0 ? ntemps : 1));
+    unsigned char *is_const = (unsigned char*)malloc((size_t)(ntemps > 0 ? ntemps : 1));
+    long long *ival = (long long*)malloc(sizeof(long long) * (size_t)(ntemps > 0 ? ntemps : 1));
+    if (def_idx && is_const && ival) {
+        for (int t=0;t<ntemps;t++){ def_idx[t]=-1; is_const[t]=0; ival[t]=0; }
+        for (size_t k=0;k<f->code.count;k++) {
+            IRInst *ins=&f->code.items[k]; int dst=-1;
+            switch(ins->op){
+                case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+                case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+                case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+                case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+                case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+                case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+                case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+                case IR_OP_CALL: dst=ins->dst; break; default: dst=-1; break;
+            }
+            if (dst>=0 && dst<ntemps) { def_idx[dst]=(int)k; if(ins->op==IR_OP_IMM){is_const[dst]=1; ival[dst]=ins->imm;} else {is_const[dst]=0;} }
+        }
+    }
     bool changed=false;
     for (size_t i = 0; i + 4 < f->code.count; i++) {
         IRInst *b = &f->code.items[i];
+        if (b->op == IR_OP_BRZ && def_idx && b->a >= 0 && b->a < ntemps && def_idx[b->a] >= 0) {
+            IRInst *cmp = &f->code.items[(size_t)def_idx[b->a]];
+            if (cmp->op == IR_OP_EQ) {
+                /* brz eq(x,K), L; imm K; ret Ktmp; L; ret x */
+                IRInst *imm = &f->code.items[i+1];
+                IRInst *ret1 = &f->code.items[i+2];
+                IRInst *lab = &f->code.items[i+3];
+                IRInst *ret2 = &f->code.items[i+4];
+                if (imm->op == IR_OP_IMM && ret1->op == IR_OP_RET && ret1->a == imm->dst &&
+                    lab->op == IR_OP_LABEL && lab->label && b->label && strcmp(lab->label, b->label) == 0 &&
+                    ret2->op == IR_OP_RET) {
+                    int x = -1; bool ok=false;
+                    if (cmp->b >=0 && cmp->b < ntemps && is_const[cmp->b] && ival[cmp->b]==imm->imm && ret2->a==cmp->a) { x=cmp->a; ok=true; }
+                    else if (cmp->a >=0 && cmp->a < ntemps && is_const[cmp->a] && ival[cmp->a]==imm->imm && ret2->a==cmp->b) { x=cmp->b; ok=true; }
+                    if (ok) {
+                        int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
+                        if (refs==1) { IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=x; *b=reti; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; drop[i+4]=1; changed=true; i+=4; continue; }
+                    }
+                }
+            }
+            if (cmp->op == IR_OP_NE) {
+                /* brz ne(x,K), L; ret x; L; imm K; ret Ktmp */
+                IRInst *ret1 = &f->code.items[i+1];
+                IRInst *lab = &f->code.items[i+2];
+                IRInst *imm = &f->code.items[i+3];
+                IRInst *ret2 = &f->code.items[i+4];
+                if (ret1->op == IR_OP_RET && lab->op == IR_OP_LABEL && lab->label && b->label && strcmp(lab->label,b->label)==0 &&
+                    imm->op == IR_OP_IMM && ret2->op == IR_OP_RET && ret2->a == imm->dst) {
+                    int x=-1; bool ok=false;
+                    if (cmp->b >=0 && cmp->b < ntemps && is_const[cmp->b] && ival[cmp->b]==imm->imm && ret1->a==cmp->a) { x=cmp->a; ok=true; }
+                    else if (cmp->a >=0 && cmp->a < ntemps && is_const[cmp->a] && ival[cmp->a]==imm->imm && ret1->a==cmp->b) { x=cmp->b; ok=true; }
+                    if (ok) {
+                        int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
+                        if (refs==1) { IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=x; *b=reti; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; drop[i+4]=1; changed=true; i+=4; continue; }
+                    }
+                }
+            }
+        }
         /* Pattern A: brnz cond,L; imm 0; ret imm; L; ret cond */
         if (b->op == IR_OP_BRNZ) {
             IRInst *imm = &f->code.items[i+1];
@@ -3308,6 +3367,7 @@ static void ir_fold_redundant_zero_return(IRFunc *f) {
         size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
         f->code.count=w;
     }
+    free(def_idx); free(is_const); free(ival);
     free(drop);
 }
 
