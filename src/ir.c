@@ -2948,6 +2948,7 @@ static void ir_peephole_func(IRFunc *f) {
         IROp op=f->code.items[i].op;
         if (op==IR_OP_JMP||op==IR_OP_BRZ||op==IR_OP_BRNZ||op==IR_OP_LABEL) return;
     }
+    for (int pass=0; pass<2; pass++) {
     /* forward local loads after stores (straight-line, conservative around memory ops) */
     {
         int *slot_temp = (int*)malloc(sizeof(int) * (size_t)(f->local_count > 0 ? f->local_count : 1));
@@ -3097,6 +3098,26 @@ static void ir_peephole_func(IRFunc *f) {
                     if (dst>=0 && dst<n) { is_const[dst]=1; ival[dst]=~ival[ins->a]; ins->op=IR_OP_IMM; ins->imm=ival[dst]; ins->a=0; }
                     continue;
                 }
+                /* algebraic simplifications with known-const operands */
+                if (dst>=0 && dst<n) {
+                    bool a_const = (ins->a>=0 && ins->a<n && is_const[ins->a]);
+                    bool b_const = (ins->b>=0 && ins->b<n && is_const[ins->b]);
+                    long long av = a_const ? ival[ins->a] : 0;
+                    long long bv = b_const ? ival[ins->b] : 0;
+                    if (ins->op == IR_OP_ADD && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_ADD && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_SUB && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && ((a_const && av == 0) || (b_const && bv == 0))) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_MUL && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_MUL && a_const && av == 1) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_AND && ((a_const && av == 0) || (b_const && bv == 0))) { ins->op=IR_OP_IMM; ins->imm=0; ins->a=0; ins->b=0; is_const[dst]=1; ival[dst]=0; continue; }
+                    if (ins->op == IR_OP_OR && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_OR && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if (ins->op == IR_OP_XOR && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_XOR && a_const && av == 0) { ins->op=IR_OP_MOV; ins->a=ins->b; ins->b=0; continue; }
+                    if ((ins->op == IR_OP_SHL || ins->op == IR_OP_SHR) && b_const && bv == 0) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                    if (ins->op == IR_OP_DIV && b_const && bv == 1) { ins->op=IR_OP_MOV; ins->b=0; continue; }
+                }
                 /* binary int ops */
                 if (ins->a>=0 && ins->a<n && ins->b>=0 && ins->b<n && is_const[ins->a] && is_const[ins->b] && dst>=0 && dst<n) {
                     long long a=ival[ins->a], b=ival[ins->b], r=0; bool ok=true;
@@ -3225,6 +3246,7 @@ static void ir_peephole_func(IRFunc *f) {
             free(use2); free(drop);
         }
     }
+    } /* pass */
 }
 
 bool irgen_build(IRGen *g) {
