@@ -282,6 +282,9 @@ static void emit_func(FILE *out, IRFunc *f) {
     int frame = frame_slots * 8;
     // align to 16
     if (frame % 16 != 0) frame += 16 - (frame % 16);
+    bool has_call = false;
+    for (size_t i=0;i<f->code.count;i++) { if (f->code.items[i].op == IR_OP_CALL) { has_call = true; break; } }
+    bool leaf_align = (frame == 0 && has_call);
     fprintf(out, ".globl %s\n", f->name);
     fprintf(out, ".type %s, @function\n", f->name);
     fprintf(out, "%s:\n", f->name);
@@ -289,6 +292,8 @@ static void emit_func(FILE *out, IRFunc *f) {
         fprintf(out, "    pushq %%rbp\n");
         fprintf(out, "    movq %%rsp, %%rbp\n");
         fprintf(out, "    subq $%d, %%rsp\n", frame);
+    } else if (leaf_align) {
+        fprintf(out, "    subq $8, %%rsp\n");
     }
     /* save arg regs */
     if (has_param) {
@@ -950,6 +955,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (frame > 0) {
                     fprintf(out, "    movq %%rbp, %%rsp\n");
                     fprintf(out, "    popq %%rbp\n");
+                } else if (leaf_align) {
+                    fprintf(out, "    addq $8, %%rsp\n");
                 }
                 fprintf(out, "    ret\n");
                 dead_after_term = true;
@@ -1082,6 +1089,8 @@ static void emit_func(FILE *out, IRFunc *f) {
         if (frame > 0) {
             fprintf(out, "    movq %%rbp, %%rsp\n");
             fprintf(out, "    popq %%rbp\n");
+        } else if (leaf_align) {
+            fprintf(out, "    addq $8, %%rsp\n");
         }
         fprintf(out, "    ret\n");
     }
