@@ -2982,6 +2982,37 @@ static void ir_peephole_func(IRFunc *f) {
             free(slot_temp);
         }
     }
+    /* dead store-local elimination for non-addressed locals (straight-line) */
+    {
+        bool has_addr_local_any = false;
+        for (size_t i=0;i<f->code.count;i++) if (f->code.items[i].op == IR_OP_ADDR_LOCAL) { has_addr_local_any = true; break; }
+        if (!has_addr_local_any) {
+            unsigned char *drop = (unsigned char*)calloc((size_t)(f->code.count > 0 ? f->code.count : 1), 1);
+            if (drop) {
+                for (size_t i=0;i<f->code.count;i++) {
+                    IRInst *ins = &f->code.items[i];
+                    if (ins->op != IR_OP_STORE_LOCAL) continue;
+                    int slot = ins->a;
+                    if (slot < 0 || slot >= f->local_count) continue;
+                    bool used = false;
+                    for (size_t j=i+1;j<f->code.count;j++) {
+                        IRInst *n2 = &f->code.items[j];
+                        if (n2->op == IR_OP_LOAD_LOCAL && n2->a == slot) { used = true; break; }
+                        if (n2->op == IR_OP_STORE_LOCAL && n2->a == slot) { break; /* overwritten before use */ }
+                    }
+                    if (!used) drop[i] = 1;
+                }
+                size_t w = 0;
+                for (size_t i=0;i<f->code.count;i++) {
+                    if (drop[i]) continue;
+                    if (w != i) f->code.items[w] = f->code.items[i];
+                    w++;
+                }
+                f->code.count = w;
+                free(drop);
+            }
+        }
+    }
     int n=f->temp_count;
     int *def_count=(int*)calloc((size_t)n,sizeof(int));
     int *use_count=(int*)calloc((size_t)n,sizeof(int));
