@@ -2950,6 +2950,20 @@ static bool ir_label_refd(IRFunc *f, const char *name) {
     return false;
 }
 
+static void ir_drop_unused_labels(IRFunc *f) {
+    if (f->code.count == 0) return;
+    unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
+    if (!drop) return;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op != IR_OP_LABEL || !ins->label) continue;
+        if (!ir_label_refd(f, ins->label)) drop[i] = 1;
+    }
+    size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+    f->code.count = w;
+    free(drop);
+}
+
 static void ir_fold_trivial_jumps(IRFunc *f) {
     if (f->code.count == 0) return;
     unsigned char *drop = (unsigned char*)calloc((size_t)f->code.count, 1);
@@ -3501,6 +3515,7 @@ bool irgen_build(IRGen *g) {
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_drop_unreachable(&g->ir.funcs.items[i]);
         ir_fold_trivial_jumps(&g->ir.funcs.items[i]);
+        ir_drop_unused_labels(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
     }
     if (!diag_has_errors(g->diag)) {
