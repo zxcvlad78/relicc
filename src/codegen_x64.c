@@ -332,7 +332,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (pending_imm_temp >= 0) {
                     if (ins->op == IR_OP_SUB && rhs == pending_imm_temp && lhs != pending_imm_temp) {
                         emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                        fprintf(out, "    subq $%lld, %%rax\n", pending_imm_val);
+                        if (pending_imm_val == 1) fprintf(out, "    decq %%rax\n");
+                        else if (pending_imm_val == -1) fprintf(out, "    incq %%rax\n");
+                        else fprintf(out, "    subq $%lld, %%rax\n", pending_imm_val);
                         pending_imm_temp = -1;
                         emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                         break;
@@ -341,8 +343,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                         int other = (rhs == pending_imm_temp) ? lhs : rhs;
                         if (other != pending_imm_temp) {
                             emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                            if (ins->op == IR_OP_ADD) fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val);
-                            else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
+                            if (ins->op == IR_OP_ADD) {
+                            if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
+                            else if (pending_imm_val == -1) fprintf(out, "    decq %%rax\n");
+                            else fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val);
+                        } else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
                             pending_imm_temp = -1;
                             emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                             break;
