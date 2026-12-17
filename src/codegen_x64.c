@@ -637,10 +637,20 @@ static void emit_func(FILE *out, IRFunc *f) {
                     emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                     if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                         int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
-                        int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
-                        if (ins->op == IR_OP_ADD) fprintf(out, "    addq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
-                        else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
-                        else fprintf(out, "    imulq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        int preg = -1;
+                        if (rhs_alias < 0) {
+                            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                        }
+                        if (preg >= 0) {
+                            if (ins->op == IR_OP_ADD) fprintf(out, "    addq %s, %%rax\n", arg_regs[preg]);
+                            else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %s, %%rax\n", arg_regs[preg]);
+                            else fprintf(out, "    imulq %s, %%rax\n", arg_regs[preg]);
+                        } else {
+                            int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                            if (ins->op == IR_OP_ADD) fprintf(out, "    addq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                            else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                            else fprintf(out, "    imulq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        }
                     } else {
                         emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                         if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
