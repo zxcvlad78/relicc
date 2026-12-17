@@ -308,6 +308,45 @@ static void emit_func(FILE *out, IRFunc *f) {
     for (int t=0;t<f->temp_count;t++) {
         if (temp_use_count[t] == 0) { temp_slot_map[t] = 0; continue; }
         if (temp_rax_only(f, t, temp_use_count)) { temp_slot_map[t] = 0; continue; }
+        /* reg-only GP param temp: no slot needed if all uses are reg-direct and reg stays live */
+        {
+            bool reg_only_param = false;
+            int pidx = -1; int gpidx = -1;
+            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==t) { pidx = (int)p->imm; break; } }
+            if (pidx >= 0) {
+                size_t pc2 = f->decl ? f->decl->params.count : 0;
+                if ((size_t)pidx < pc2) {
+                    TypeKind k = param_kind(f, (size_t)pidx);
+                    if (!is_float_kind(k)) {
+                        /* compute gp index */
+                        int gpcount=0; for (size_t qi=0; qi<(size_t)pidx && qi<pc2; qi++){ TypeKind k2=param_kind(f,qi); if(!is_float_kind(k2)) gpcount++; }
+                        gpidx = gpcount;
+                    }
+                }
+            }
+            if (gpidx >= 0 && gpidx < 6) {
+                reg_only_param = (temp_use_count[t] > 0);
+                bool live = true;
+                for (size_t j=0;j<f->code.count;j++) {
+                    IRInst *x=&f->code.items[j];
+                    if (x->op==IR_OP_CALL) live = false;
+                    if ((x->op==IR_OP_DIV||x->op==IR_OP_MOD) && (gpidx==2||gpidx==3)) live = false;
+                    if ((x->op==IR_OP_SHL||x->op==IR_OP_SHR) && gpidx==3) live = false;
+                    if (x->op==IR_OP_PARAM && x->dst==t) { if (!live) { reg_only_param=false; break; } continue; } /* def */
+                    int refs = ir_inst_temp_refs(x, t);
+                    if (refs==0) continue;
+                    if (!live) { reg_only_param=false; break; }
+                    bool ok=false;
+                    if ((x->op==IR_OP_ADD||x->op==IR_OP_SUB||x->op==IR_OP_MUL||x->op==IR_OP_DIV||x->op==IR_OP_MOD||
+                         x->op==IR_OP_AND||x->op==IR_OP_OR||x->op==IR_OP_XOR||
+                         x->op==IR_OP_EQ||x->op==IR_OP_NE||x->op==IR_OP_LT||x->op==IR_OP_GT||x->op==IR_OP_LE||x->op==IR_OP_GE) &&
+                        (x->a==t || x->b==t)) ok=true;
+                    if (!ok) { reg_only_param=false; break; }
+                }
+                if (!reg_only_param) { /* keep slot */ }
+                else { temp_slot_map[t] = 0; continue; }
+            }
+        }
         temp_slot_map[t] = slot_count++;
     }
     int effective_temp_slots = slot_count;
