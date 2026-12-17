@@ -1259,6 +1259,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             }
             case IR_OP_CALL: {
+                bool gp_live_before_call[6]; for(int _ci=0;_ci<6;_ci++) gp_live_before_call[_ci]=gp_live[_ci];
                 for (int _ci=0; _ci<6; _ci++) gp_live[_ci]=false;
                 for (int _ci=0; _ci<8; _ci++) fp_live[_ci]=false;
                 size_t n = ins->arg_count;
@@ -1343,10 +1344,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                         fp_n++;
                     } else {
                         if (gp_n < 6) {
-                            if (rax_temp == ins->args[k]) {
+                            int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
+                            int same_param_reg = 0;
+                            if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->args[k]) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi==gp_n && gp_live_before_call[gpi]) same_param_reg = 1; break; } }
+                            }
+                            if (same_param_reg) {
+                                /* arg already in correct GP register */
+                            } else if (rax_temp == ins->args[k]) {
                                 fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
                             } else {
-                                int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
                                 long long immv = 0; bool imm_ok = false;
                                 if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
                                     for (size_t di=0; di<f->code.count; di++) { IRInst *d=&f->code.items[di]; if (d->op==IR_OP_IMM && d->dst==ins->args[k]) { immv=d->imm; imm_ok=true; break; } }
