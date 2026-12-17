@@ -1190,18 +1190,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                             bool call_same_reg = false;
                             if (gp_live[gpidx] && ninst && ninst->op == IR_OP_CALL) {
                                 int gp_c2=0; size_t n2=ninst->arg_count;
-                                int refs_ok = 0; int refs_bad = 0;
+                                int refs_bad = 0;
                                 for (size_t k2=0;k2<n2;k2++){
                                     int ms2 = (ninst->arg_mem_slots ? ninst->arg_mem_slots[k2] : 0);
                                     bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]);
                                     if (ms2>0) { if (ninst->args[k2]==tdst) refs_bad++; continue; }
                                     if (isf2) { continue; }
-                                    if (gp_c2 < 6) { if (ninst->args[k2] == tdst) { if (gp_c2 == gpidx) refs_ok++; else refs_bad++; } gp_c2++; }
+                                    if (gp_c2 < 6) { if (ninst->args[k2] == tdst) { if (gpidx < gp_c2) refs_bad++; } gp_c2++; }
                                     else { if (ninst->args[k2]==tdst) refs_bad++; }
                                 }
-                                (void)refs_ok;
                                 if (refs_bad == 0) {
-                                    /* all refs in this call (if any) are same-reg; safe to leave in reg */
                                     int total_refs = ir_inst_temp_refs(ninst, tdst);
                                     if (total_refs > 0) call_same_reg = true;
                                 }
@@ -1385,11 +1383,14 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (gp_n < 6) {
                             int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
                             int same_param_reg = 0;
+                            int param_reg_src = -1;
                             if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
-                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->args[k]) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi==gp_n && gp_live_before_call[gpi]) same_param_reg = 1; break; } }
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->args[k]) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live_before_call[gpi]) { if (gpi==gp_n) same_param_reg = 1; else param_reg_src = gpi; } break; } }
                             }
                             if (same_param_reg) {
                                 /* arg already in correct GP register */
+                            } else if (param_reg_src >= 0 && param_reg_src > gp_n) {
+                                fprintf(out, "    movq %s, %s\n", arg_regs[param_reg_src], arg_regs[gp_n]);
                             } else if (rax_temp == ins->args[k]) {
                                 fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
                             } else {
