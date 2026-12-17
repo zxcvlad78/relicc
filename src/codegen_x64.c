@@ -1058,24 +1058,44 @@ static void emit_func(FILE *out, IRFunc *f) {
                 rax_temp = -1; rax_local = -1;
                 dead_after_term = true;
                 break;
-            case IR_OP_BRZ:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                fprintf(out, "    testq %%rax, %%rax\n");
+            case IR_OP_BRZ: {
+                const char *r = "%rax";
+                if (rax_temp != ins->a) {
+                    int a_alias = (temp_alias_local && ins->a >= 0 && ins->a < f->temp_count) ? temp_alias_local[ins->a] : -1;
+                    if (a_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->a) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) r = arg_regs[gpi]; break; } }
+                    }
+                }
+                if (r[1] == 'r' && r[2] == 'a' && r[3] == 'x' && r[4] == 0) {
+                    emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                }
+                fprintf(out, "    testq %s, %s\n", r, r);
                 fprintf(out, "    je %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
                 rax_local = -1;
                 { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && ins->label && strcmp(f->code.items[k].label,ins->label)==0) ec++; }
                   if (ec==1) { seed_label = ins->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                 break;
-            case IR_OP_BRNZ:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                fprintf(out, "    testq %%rax, %%rax\n");
+            }
+            case IR_OP_BRNZ: {
+                const char *r = "%rax";
+                if (rax_temp != ins->a) {
+                    int a_alias = (temp_alias_local && ins->a >= 0 && ins->a < f->temp_count) ? temp_alias_local[ins->a] : -1;
+                    if (a_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->a) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) r = arg_regs[gpi]; break; } }
+                    }
+                }
+                if (r[1] == 'r' && r[2] == 'a' && r[3] == 'x' && r[4] == 0) {
+                    emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                }
+                fprintf(out, "    testq %s, %s\n", r, r);
                 fprintf(out, "    jne %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
                 rax_local = -1;
                 { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && ins->label && strcmp(f->code.items[k].label,ins->label)==0) ec++; }
                   if (ec==1) { seed_label = ins->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                 break;
+            }
             case IR_OP_PARAM: {
                 long long idx = ins->imm;
                 if (idx >= 0 && (size_t)idx < pc && param_fp[idx] >= 0) {
