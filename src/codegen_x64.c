@@ -1059,9 +1059,32 @@ static void emit_func(FILE *out, IRFunc *f) {
                             else emit_load_slot(out, gpr_base + gpidx, "%rax");
                             emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                         } else if (gp_live[gpidx]) {
-                            int slot = temp_slot_mapped(temp_slot_map, effective_local_count, tdst);
-                            fprintf(out, "    movq %s, %d(%%rbp)\n", arg_regs[gpidx], slot_offset(slot, 0));
-                            /* rax_temp/rax_local unchanged (rax not clobbered) */
+                            /* skip dead-slot store if all uses can be served directly from live arg reg */
+                            bool reg_only = (temp_use_count && tdst>=0 && tdst<f->temp_count && temp_use_count[tdst] > 0);
+                            if (reg_only) {
+                                bool live = true;
+                                for (size_t j=i+1;j<f->code.count;j++) {
+                                    IRInst *x=&f->code.items[j];
+                                    if (x->op==IR_OP_CALL) live = false;
+                                    if ((x->op==IR_OP_DIV||x->op==IR_OP_MOD) && (gpidx==2||gpidx==3)) live = false;
+                                    if ((x->op==IR_OP_SHL||x->op==IR_OP_SHR) && gpidx==3) live = false;
+                                    int refs = ir_inst_temp_refs(x, tdst);
+                                    if (refs==0) continue;
+                                    if (!live) { reg_only=false; break; }
+                                    bool ok=false;
+                                    if ((x->op==IR_OP_ADD||x->op==IR_OP_SUB||x->op==IR_OP_MUL||x->op==IR_OP_DIV||x->op==IR_OP_MOD||
+                                         x->op==IR_OP_AND||x->op==IR_OP_OR||x->op==IR_OP_XOR||
+                                         x->op==IR_OP_EQ||x->op==IR_OP_NE||x->op==IR_OP_LT||x->op==IR_OP_GT||x->op==IR_OP_LE||x->op==IR_OP_GE) &&
+                                        (x->a==tdst || x->b==tdst)) ok=true;
+                                    if (!ok) { reg_only=false; break; }
+                                }
+                            }
+                            if (!reg_only) {
+                                int slot = temp_slot_mapped(temp_slot_map, effective_local_count, tdst);
+                                fprintf(out, "    movq %s, %d(%%rbp)\n", arg_regs[gpidx], slot_offset(slot, 0));
+                                /* rax_temp/rax_local unchanged (rax not clobbered) */
+                            }
+                            /* if reg_only: no slot store, no rax clobber */
                         } else {
                             emit_load_slot(out, gpr_base + gpidx, "%rax");
                             emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
