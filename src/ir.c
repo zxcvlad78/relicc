@@ -3797,6 +3797,19 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
                 }
             }
         }
+        /* neg(a-b) => b-a */
+        if (ins->op == IR_OP_NEG && ins->a >= 0 && ins->a < n) {
+            int di = def_idx[ins->a];
+            if (di >= 0) {
+                IRInst *def = &f->code.items[(size_t)di];
+                if (def->op == IR_OP_SUB) {
+                    ins->op = IR_OP_SUB;
+                    ins->a = def->b;
+                    ins->b = def->a;
+                    continue;
+                }
+            }
+        }
         /* (x - y) + y => x, y + (x - y) => x */
         if (ins->op == IR_OP_ADD) {
             if (ins->a >= 0 && ins->a < n) {
