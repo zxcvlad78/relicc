@@ -23,7 +23,8 @@ static void emit_store_slot(FILE *out, const char *reg, int slot_index) {
     fprintf(out, "    movq %s, %d(%%rbp)\n", reg, slot_offset(slot_index, 0));
 }
 
-static void emit_load_temp(FILE *out, IRFunc *f, int temp, const char *reg, int *rax_temp, int *rax_local, const int *temp_use_count, const int *temp_slot_map, size_t cur_i, int effective_local_count, const int *temp_alias_local) {
+static void emit_load_temp(FILE *out, IRFunc *f, int temp, const char *reg, int *rax_temp, int *rax_local, const int *temp_use_count, const int *temp_slot_map, size_t cur_i, int effective_local_count, const int *temp_alias_local,
+    const bool *gp_live, const int *param_gp, size_t pc) {
     (void)f;
     (void)cur_i;
     (void)temp_use_count;
@@ -37,8 +38,19 @@ static void emit_load_temp(FILE *out, IRFunc *f, int temp, const char *reg, int 
         emit_load_slot(out, alias_local, reg);
         if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = alias_local; }
     } else {
-        emit_load_slot(out, temp_slot_mapped(temp_slot_map, effective_local_count, temp), reg);
-        if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = -1; }
+        int preg = -1;
+        if (gp_live && param_gp) {
+            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==temp) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+        }
+        if (preg >= 0 && (strcmp(reg, "%rax")==0 || strcmp(reg, "%rcx")==0)) {
+            const char *r = arg_regs[preg];
+            if (strcmp(reg, "%rax")==0) fprintf(out, "    movq %s, %%rax\n", r);
+            else fprintf(out, "    movq %s, %%rcx\n", r);
+            if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = -1; }
+        } else {
+            emit_load_slot(out, temp_slot_mapped(temp_slot_map, effective_local_count, temp), reg);
+            if (rax_temp && strcmp(reg, "%rax") == 0) { *rax_temp = temp; if (rax_local) *rax_local = -1; }
+        }
     }
 }
 
@@ -337,10 +349,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (refs==0) continue;
                     if (!live) { reg_only_param=false; break; }
                     bool ok=false;
-                    if ((x->op==IR_OP_ADD||x->op==IR_OP_SUB||x->op==IR_OP_MUL||x->op==IR_OP_DIV||x->op==IR_OP_MOD||
-                         x->op==IR_OP_AND||x->op==IR_OP_OR||x->op==IR_OP_XOR||
-                         x->op==IR_OP_EQ||x->op==IR_OP_NE||x->op==IR_OP_LT||x->op==IR_OP_GT||x->op==IR_OP_LE||x->op==IR_OP_GE) &&
-                        (x->a==t || x->b==t)) ok=true;
+                    if (x->op==IR_OP_CALL) { ok=false; }
+                    else if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
+                             x->op==IR_OP_FEQ||x->op==IR_OP_FNE||x->op==IR_OP_FLT||x->op==IR_OP_FLE||x->op==IR_OP_FGT||x->op==IR_OP_FGE||x->op==IR_OP_F2I) { ok=false; }
+                    else if (refs>0) { ok=true; }
                     if (!ok) { reg_only_param=false; break; }
                 }
                 if (!reg_only_param) { /* keep slot */ }
@@ -553,7 +565,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_MOV:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
                     /* dead copy: keep source in rax cache */
                     rax_temp = ins->a;
@@ -562,12 +574,12 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 break;
             case IR_OP_NEG:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    negq %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_NOT:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    sete %%al\n");
                 fprintf(out, "    movzbq %%al, %%rax\n");
@@ -581,7 +593,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 /* immediate operand peephole (deferred imm in rax not emitted) */
                 if (pending_imm_temp >= 0) {
                     if (ins->op == IR_OP_SUB && rhs == pending_imm_temp && lhs != pending_imm_temp) {
-                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                         if (pending_imm_val == 1) fprintf(out, "    decq %%rax\n");
                         else if (pending_imm_val == -1) fprintf(out, "    incq %%rax\n");
                         else fprintf(out, "    subq $%lld, %%rax\n", pending_imm_val);
@@ -607,7 +619,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     break;
                                 }
                             }
-                            emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                            emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                             if (ins->op == IR_OP_ADD) {
                             if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
                             else if (pending_imm_val == -1) fprintf(out, "    decq %%rax\n");
@@ -656,7 +668,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                             int t=cand_lhs; cand_lhs=cand_rhs; cand_rhs=t; ok = true;
                         }
                         if (ok && sn->b == ins->dst) {
-                            emit_load_temp(out, f, cand_rhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                            emit_load_temp(out, f, cand_rhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                             if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %d(%%rbp)\n", slot_offset(loc,0));
                             else fprintf(out, "    subq %%rax, %d(%%rbp)\n", slot_offset(loc,0));
                             for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == loc) temp_alias_local[_t] = -1; }
@@ -668,7 +680,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
                 if (lhs == rhs && (ins->op == IR_OP_ADD || ins->op == IR_OP_MUL)) {
-                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                     if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %%rax\n");
                     else fprintf(out, "    imulq %%rax, %%rax\n");
                     emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
@@ -684,7 +696,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 if (preg >= 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[preg]); rax_temp = lhs; rax_local = -1; lhs_loaded = true; }
                             }
                         }
-                        if (!lhs_loaded) emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        if (!lhs_loaded) emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                     }
                     if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                         int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
@@ -703,7 +715,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                             else fprintf(out, "    imulq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
                         }
                     } else {
-                        emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                         if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
                         else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
                         else fprintf(out, "    imulq %%rcx, %%rax\n");
@@ -724,7 +736,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (preg >= 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[preg]); rax_temp = ins->a; rax_local = -1; lhs_loaded = true; }
                     }
                 }
-                if (!lhs_loaded) emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                if (!lhs_loaded) emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    cqto\n");
                 if (rax_temp != ins->b && !temp_rax_only(f, ins->b, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && ins->b >= 0 && ins->b < f->temp_count) ? temp_alias_local[ins->b] : -1;
@@ -739,7 +751,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         fprintf(out, "    idivq %d(%%rbp)\n", slot_offset(rhs_slot, 0));
                     }
                 } else {
-                    emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                     fprintf(out, "    idivq %%rcx\n");
                 }
                 if (ins->op == IR_OP_DIV) {
@@ -764,7 +776,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (pending_imm_temp >= 0 && (rhs == pending_imm_temp || lhs == pending_imm_temp)) {
                     int other = (rhs == pending_imm_temp) ? lhs : rhs;
                     if (other != pending_imm_temp) {
-                        emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                         if (ins->op == IR_OP_AND) fprintf(out, "    andq $%lld, %%rax\n", pending_imm_val);
                         else if (ins->op == IR_OP_OR) fprintf(out, "    orq $%lld, %%rax\n", pending_imm_val);
                         else fprintf(out, "    xorq $%lld, %%rax\n", pending_imm_val);
@@ -783,7 +795,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                     pending_imm_temp = -1;
                 }
                 if (rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
-                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
                     int preg = -1;
@@ -801,7 +813,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         else fprintf(out, "    xorq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
                     }
                 } else {
-                    emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                    emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                     if (ins->op == IR_OP_AND) fprintf(out, "    andq %%rcx, %%rax\n");
                     else if (ins->op == IR_OP_OR) fprintf(out, "    orq %%rcx, %%rax\n");
                     else fprintf(out, "    xorq %%rcx, %%rax\n");
@@ -811,8 +823,8 @@ static void emit_func(FILE *out, IRFunc *f) {
             }
             case IR_OP_SHL:
             case IR_OP_SHR:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 if (ins->op == IR_OP_SHL) fprintf(out, "    shlq %%cl, %%rax\n");
                 else fprintf(out, "    sarq %%cl, %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
@@ -867,7 +879,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (i + 1 < f->code.count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
                     IRInst *next = &f->code.items[i + 1];
                     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == ins->dst) {
-                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                         if (use_imm) {
                             if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
                             else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
@@ -885,7 +897,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
                             }
                         }
-                        else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
+                        else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                         const char *jcc = "je";
                         bool brz = (next->op == IR_OP_BRZ);
                         switch (cmp_op) {
@@ -908,7 +920,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         break;
                     }
                 }
-                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 if (use_imm) {
                     if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
                     else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
@@ -926,7 +938,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
                     }
                 }
-                else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
+                else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                 const char *set = "sete";
                 switch (cmp_op) {
                     case IR_OP_EQ: set = "sete"; break;
@@ -953,7 +965,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             }
             case IR_OP_I2F:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    cvtsi2sdq %%rax, %%xmm0\n");
                 fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                 break;
@@ -980,7 +992,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_F32BITS_TO_F64:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    movd %%eax, %%xmm0\n");
                 fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
                 fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
@@ -1042,7 +1054,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 dead_after_term = true;
                 break;
             case IR_OP_BRZ:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    je %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
@@ -1051,7 +1063,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                   if (ec==1) { seed_label = ins->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
                 break;
             case IR_OP_BRNZ:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    testq %%rax, %%rax\n");
                 fprintf(out, "    jne %s\n", ins->label);
                 /* testq preserves rax; keep rax_temp for fallthrough */
@@ -1111,10 +1123,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     if (refs==0) continue;
                                     if (!live) { reg_only=false; break; }
                                     bool ok=false;
-                                    if ((x->op==IR_OP_ADD||x->op==IR_OP_SUB||x->op==IR_OP_MUL||x->op==IR_OP_DIV||x->op==IR_OP_MOD||
-                                         x->op==IR_OP_AND||x->op==IR_OP_OR||x->op==IR_OP_XOR||
-                                         x->op==IR_OP_EQ||x->op==IR_OP_NE||x->op==IR_OP_LT||x->op==IR_OP_GT||x->op==IR_OP_LE||x->op==IR_OP_GE) &&
-                                        (x->a==tdst || x->b==tdst)) ok=true;
+                                    if (x->op==IR_OP_CALL) { ok=false; }
+                                    else if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
+                                             x->op==IR_OP_FEQ||x->op==IR_OP_FNE||x->op==IR_OP_FLT||x->op==IR_OP_FLE||x->op==IR_OP_FGT||x->op==IR_OP_FGE||x->op==IR_OP_F2I) { ok=false; }
+                                    else if (refs>0) { ok=true; }
                                     if (!ok) { reg_only=false; break; }
                                 }
                             }
@@ -1202,7 +1214,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (stack_mem[si] > 0) {
                         /* MEMORY-class aggregate: copy N 8-byte slots to stack (field0 at lowest addr) */
                         int ms = stack_mem[si];
-                        emit_load_temp(out, f, ins->args[k], "%r10", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); /* base addr = field0 (lowest) */
+                        emit_load_temp(out, f, ins->args[k], "%r10", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); /* base addr = field0 (lowest) */
                         for (int mi = ms - 1; mi >= 0; mi--) {
                             fprintf(out, "    movq %d(%%r10), %%rax\n", mi * 8);
                             fprintf(out, "    pushq %%rax\n");
@@ -1296,7 +1308,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                             fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->a), 0));
                         }
                     } else {
-                        emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                     }
                 } else {
                     fprintf(out, "    xorl %%eax, %%eax\n");
@@ -1317,7 +1329,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 dead_after_term = true;
                 break;
             case IR_OP_STORE_LOCAL:
-                emit_load_temp(out, f, ins->b, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->b, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 if (rax_local != ins->a) {
                     emit_store_slot(out, "%rax", ins->a);
                     rax_local = ins->a;
@@ -1441,13 +1453,13 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_LOAD_PTR:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    movq (%%rax), %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_STORE_PTR:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                 fprintf(out, "    movq %%rcx, (%%rax)\n");
                 break;
             case IR_OP_STR:
