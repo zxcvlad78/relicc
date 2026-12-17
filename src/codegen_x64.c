@@ -1106,6 +1106,14 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (dead) {
                             /* skip dead param temp */
                         } else if (keep_rax) {
+                            IRInst *ninst = (i + 1 < f->code.count) ? &f->code.items[i + 1] : NULL;
+                            if (gp_live[gpidx] && ninst && ninst->op == IR_OP_STORE_LOCAL && ninst->b == tdst) {
+                                fprintf(out, "    movq %s, %d(%%rbp)\n", arg_regs[gpidx], slot_offset(ninst->a, 0));
+                                if (rax_local == ninst->a) rax_local = -1;
+                                for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == ninst->a) temp_alias_local[_t] = -1; }
+                                i++; /* consume STORE_LOCAL */
+                                break;
+                            }
                             if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
                             else emit_load_slot(out, gpr_base + gpidx, "%rax");
                             emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
@@ -1328,14 +1336,27 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 dead_after_term = true;
                 break;
-            case IR_OP_STORE_LOCAL:
-                emit_load_temp(out, f, ins->b, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                if (rax_local != ins->a) {
-                    emit_store_slot(out, "%rax", ins->a);
-                    rax_local = ins->a;
+            case IR_OP_STORE_LOCAL: {
+                int preg = -1;
+                if (rax_temp != ins->b) {
+                    int a_alias = (temp_alias_local && ins->b >= 0 && ins->b < f->temp_count) ? temp_alias_local[ins->b] : -1;
+                    if (a_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->b) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                    }
+                }
+                if (preg >= 0) {
+                    fprintf(out, "    movq %s, %d(%%rbp)\n", arg_regs[preg], slot_offset(ins->a, 0));
+                    if (rax_local == ins->a) rax_local = -1;
+                } else {
+                    emit_load_temp(out, f, ins->b, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                    if (rax_local != ins->a) {
+                        emit_store_slot(out, "%rax", ins->a);
+                        rax_local = ins->a;
+                    }
                 }
                 for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == ins->a) temp_alias_local[_t] = -1; }
                 break;
+            }
             case IR_OP_LOAD_LOCAL:
                 {
                     if (rax_local == ins->a) {
