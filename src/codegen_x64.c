@@ -1449,6 +1449,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 /* register args */
                 gp_n = 0; fp_n = 0;
+                bool gp_clobbered[6] = {false,false,false,false,false,false};
                 for (size_t k = 0; k < n; k++) {
                     int ms = (ins->arg_mem_slots ? ins->arg_mem_slots[k] : 0);
                     if (ms > 0) continue; /* MEMORY: no registers */
@@ -1506,10 +1507,12 @@ static void emit_func(FILE *out, IRFunc *f) {
                             }
                             if (same_param_reg) {
                                 /* arg already in correct GP register */
-                            } else if (param_reg_src >= 0 && param_reg_src > gp_n) {
+                            } else if (param_reg_src >= 0 && !gp_clobbered[param_reg_src]) {
                                 fprintf(out, "    movq %s, %s\n", arg_regs[param_reg_src], arg_regs[gp_n]);
+                                gp_clobbered[gp_n] = true;
                             } else if (rax_temp == ins->args[k]) {
                                 fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
+                                gp_clobbered[gp_n] = true;
                             } else {
                                 long long immv = 0; bool imm_ok = false;
                                 if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
@@ -1520,6 +1523,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     else fprintf(out, "    movq $%lld, %s\n", immv, arg_regs[gp_n]);
                                 } else if (alias_local >= 0) emit_load_slot(out, alias_local, arg_regs[gp_n]);
                                 else emit_load_slot(out, temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), arg_regs[gp_n]);
+                                gp_clobbered[gp_n] = true;
                             }
                         }
                         gp_n++;
