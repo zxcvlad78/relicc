@@ -1480,9 +1480,27 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     bool needed_later = false;
                                     for (size_t k2=k+1;k2<n;k2++) { if (ins->args[k2]==preg_temp) { needed_later=true; break; } }
                                     if (needed_later) {
-                                        fprintf(out, "    movq %s, %%rax\n", arg_regs[gp_n]);
-                                        rax_temp = preg_temp;
-                                        rax_local = -1;
+                                        /* only when exactly one clobbered-before-use param exists in whole call */
+                                        int global_saves = 0;
+                                        int gp_c3=0;
+                                        for (size_t k3=0;k3<n;k3++){
+                                            int ms3 = (ins->arg_mem_slots ? ins->arg_mem_slots[k3] : 0);
+                                            bool isf3 = ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k3]);
+                                            if (ms3>0) continue;
+                                            if (isf3) continue;
+                                            if (gp_c3 < 6) {
+                                                int at = ins->args[k3];
+                                                if (at >= 0 && at < f->temp_count) {
+                                                    for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==at) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gpi < gp_c3) { global_saves++; } break; } }
+                                                }
+                                                gp_c3++;
+                                            }
+                                        }
+                                        if (global_saves <= 1) {
+                                            fprintf(out, "    movq %s, %%rax\n", arg_regs[gp_n]);
+                                            rax_temp = preg_temp;
+                                            rax_local = -1;
+                                        }
                                     }
                                 }
                             }
