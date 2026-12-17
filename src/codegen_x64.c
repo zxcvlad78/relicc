@@ -1437,29 +1437,31 @@ static void emit_func(FILE *out, IRFunc *f) {
                             }
                         }
                         if (!fused) {
-                            emit_load_slot(out, ins->a, "%rax");
-                            rax_local = ins->a;
-                            if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
-                                rax_temp = ins->dst; /* dead temp */
-                            } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
-                                rax_temp = ins->dst;
-                            } else {
-                                bool can_alias = false;
-                                if (ins->a >= 0 && ins->dst >= 0 && ins->dst < f->temp_count && last_use[ins->dst] > (int)i) {
-                                    bool has_addr = false;
-                                    for (size_t qi=0; qi<f->code.count; qi++) { if (f->code.items[qi].op == IR_OP_ADDR_LOCAL) { has_addr = true; break; } }
-                                    if (!has_addr) {
-                                        can_alias = true;
-                                        for (int j = (int)i + 1; j <= last_use[ins->dst] && j < (int)f->code.count; j++) {
-                                            IRInst *jj = &f->code.items[j];
-                                            if (jj->op == IR_OP_LABEL || jj->op == IR_OP_JMP) { can_alias = false; break; }
-                                            if (jj->op == IR_OP_STORE_LOCAL && jj->a == ins->a) { can_alias = false; break; }
-                                        }
+                            bool dead = (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0);
+                            bool next_rax = (!dead && next_consumes_temp_rax(f, i, ins->dst, temp_use_count));
+                            bool can_alias = false;
+                            if (!dead && !next_rax && ins->a >= 0 && ins->dst >= 0 && ins->dst < f->temp_count && last_use[ins->dst] > (int)i) {
+                                bool has_addr = false;
+                                for (size_t qi=0; qi<f->code.count; qi++) { if (f->code.items[qi].op == IR_OP_ADDR_LOCAL) { has_addr = true; break; } }
+                                if (!has_addr) {
+                                    can_alias = true;
+                                    for (int j = (int)i + 1; j <= last_use[ins->dst] && j < (int)f->code.count; j++) {
+                                        IRInst *jj = &f->code.items[j];
+                                        if (jj->op == IR_OP_LABEL || jj->op == IR_OP_JMP) { can_alias = false; break; }
+                                        if (jj->op == IR_OP_STORE_LOCAL && jj->a == ins->a) { can_alias = false; break; }
                                     }
                                 }
-                                if (can_alias) {
-                                    temp_alias_local[ins->dst] = ins->a;
-                                    rax_temp = ins->dst; /* rax_local stays */
+                            }
+                            if (can_alias) {
+                                temp_alias_local[ins->dst] = ins->a;
+                                /* no load needed; rax_temp/rax_local unchanged */
+                            } else {
+                                emit_load_slot(out, ins->a, "%rax");
+                                rax_local = ins->a;
+                                if (dead) {
+                                    rax_temp = ins->dst; /* dead temp */
+                                } else if (next_rax) {
+                                    rax_temp = ins->dst;
                                 } else {
                                     emit_store_slot(out, "%rax", temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst));
                                     rax_temp = ins->dst;
