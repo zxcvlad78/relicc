@@ -224,6 +224,20 @@ static bool temp_rax_only(IRFunc *f, int t, const int *temp_use_count) {
         if (dst == t) { def_i = (int)i; defs++; if (defs>1) return false; }
     }
     if (defs!=1 || def_i<0) return false;
+    /* IMM that is fused into next STORE_LOCAL / deferred into next ALU/CMP needs no slot */
+    if (f->code.items[def_i].op == IR_OP_IMM && temp_use_count[t] == 1 && (size_t)def_i + 1 < f->code.count) {
+        IRInst *def = &f->code.items[def_i];
+        IRInst *n = &f->code.items[def_i + 1];
+        if (n->op == IR_OP_STORE_LOCAL && n->b == t && def->imm >= (long long)-2147483648LL && def->imm <= 2147483647LL) return true;
+        bool can_imm = false;
+        if (n->op == IR_OP_ADD || n->op == IR_OP_MUL || n->op == IR_OP_AND || n->op == IR_OP_OR || n->op == IR_OP_XOR ||
+            n->op == IR_OP_EQ || n->op == IR_OP_NE || n->op == IR_OP_LT || n->op == IR_OP_GT || n->op == IR_OP_LE || n->op == IR_OP_GE) {
+            if (n->a == t || n->b == t) can_imm = true;
+        } else if (n->op == IR_OP_SUB) {
+            if (n->b == t) can_imm = true;
+        }
+        if (can_imm && def->imm >= (long long)-2147483648LL && def->imm <= 2147483647LL) return true;
+    }
     return next_consumes_temp_rax(f, (size_t)def_i, t, temp_use_count);
 }
 
