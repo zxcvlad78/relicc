@@ -238,6 +238,22 @@ static bool temp_rax_only(IRFunc *f, int t, const int *temp_use_count) {
         }
         if (can_imm && def->imm >= (long long)-2147483648LL && def->imm <= 2147483647LL) return true;
     }
+    /* single-use IMM passed directly as CALL arg (materialized at call site) */
+    if (f->code.items[def_i].op == IR_OP_IMM && temp_use_count[t] == 1) {
+        IRInst *def = &f->code.items[def_i];
+        if (def->imm >= (long long)-2147483648LL && def->imm <= 2147483647LL) {
+            bool only_call_arg = false;
+            for (size_t ci=(size_t)def_i+1; ci<f->code.count; ci++) {
+                IRInst *c=&f->code.items[ci];
+                if (c->op == IR_OP_CALL) {
+                    for (size_t ak=0; ak<c->arg_count; ak++) { if (c->args[ak] == t) { only_call_arg = true; break; } }
+                }
+                int refs = ir_inst_temp_refs(c, t);
+                if (refs > 0) { if (!only_call_arg) only_call_arg = false; break; }
+            }
+            if (only_call_arg) return true;
+        }
+    }
     return next_consumes_temp_rax(f, (size_t)def_i, t, temp_use_count);
 }
 
@@ -567,6 +583,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                         pending_imm_temp = ins->dst;
                         pending_imm_val = ins->imm;
                         /* don't touch rax/rax_local; rax still holds previous value */
+                        deferred = true;
+                    }
+                }
+                /* peephole: single-use IMM used only as CALL arg -> materialize at call site */
+                if (!deferred && temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1 &&
+                    ins->imm >= (long long)-2147483648LL && ins->imm <= 2147483647LL) {
+                    bool only_call_arg = false;
+                    for (size_t ci=i+1; ci<f->code.count; ci++) {
+                        IRInst *c=&f->code.items[ci];
+                        if (c->op == IR_OP_CALL) {
+                            for (size_t ak=0; ak<c->arg_count; ak++) { if (c->args[ak] == ins->dst) { only_call_arg = true; break; } }
+                        }
+                        /* any other ref? */
+                        int refs = ir_inst_temp_refs(c, ins->dst);
+                        if (refs > 0) { if (!only_call_arg) only_call_arg = false; break; }
+                    }
+                    if (only_call_arg) {
+                        /* skip emit; CALL arg loader will use IMM def */
                         deferred = true;
                     }
                 }
@@ -1277,8 +1311,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                             fprintf(out, "    pushq %%rax\n");
                         } else {
                             int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
-                            int slot = (alias_local >= 0) ? alias_local : temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]);
-                            fprintf(out, "    pushq %d(%%rbp)\n", slot_offset(slot, 0));
+                            long long immv = 0; bool imm_ok = false;
+                            if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
+                                for (size_t di=0; di<f->code.count; di++) { IRInst *d=&f->code.items[di]; if (d->op==IR_OP_IMM && d->dst==ins->args[k]) { immv=d->imm; imm_ok=true; break; } }
+                            }
+                            if (imm_ok && immv >= (long long)-2147483648LL && immv <= 2147483647LL) {
+                                fprintf(out, "    pushq $%lld\n", immv);
+                            } else {
+                                int slot = (alias_local >= 0) ? alias_local : temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]);
+                                fprintf(out, "    pushq %d(%%rbp)\n", slot_offset(slot, 0));
+                            }
                         }
                     }
                 }
@@ -1305,7 +1347,14 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
                             } else {
                                 int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
-                                if (alias_local >= 0) emit_load_slot(out, alias_local, arg_regs[gp_n]);
+                                long long immv = 0; bool imm_ok = false;
+                                if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
+                                    for (size_t di=0; di<f->code.count; di++) { IRInst *d=&f->code.items[di]; if (d->op==IR_OP_IMM && d->dst==ins->args[k]) { immv=d->imm; imm_ok=true; break; } }
+                                }
+                                if (imm_ok && immv >= (long long)-2147483648LL && immv <= 2147483647LL) {
+                                    if (immv == 0) fprintf(out, "    movl $0, %s\n", (gp_n==0?"%edi":gp_n==1?"%esi":gp_n==2?"%edx":gp_n==3?"%ecx":gp_n==4?"%r8d":"%r9d"));
+                                    else fprintf(out, "    movq $%lld, %s\n", immv, arg_regs[gp_n]);
+                                } else if (alias_local >= 0) emit_load_slot(out, alias_local, arg_regs[gp_n]);
                                 else emit_load_slot(out, temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), arg_regs[gp_n]);
                             }
                         }
