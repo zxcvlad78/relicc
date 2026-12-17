@@ -749,6 +749,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                             if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
                             else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
                         }
+                        else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
+                            int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
+                            int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                            fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        }
                         else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                         const char *jcc = "je";
                         bool brz = (next->op == IR_OP_BRZ);
@@ -776,6 +781,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (use_imm) {
                     if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
                     else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                }
+                else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
+                    int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
+                    int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                    fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
                 }
                 else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                 const char *set = "sete";
