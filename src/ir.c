@@ -3532,11 +3532,45 @@ static void ir_fold_same_return_branch(IRFunc *f) {
         IRInst *r1 = &f->code.items[i+1];
         IRInst *lab = &f->code.items[i+2];
         IRInst *r2 = &f->code.items[i+3];
-        if (r1->op == IR_OP_RET && lab->op == IR_OP_LABEL && r2->op == IR_OP_RET &&
-            lab->label && b->label && strcmp(lab->label, b->label) == 0 && r1->a == r2->a) {
-            int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
-            if (refs==1) { IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=r1->a; *b=reti; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; changed=true; i+=3; continue; }
+        if (!(r1->op == IR_OP_RET && lab->op == IR_OP_LABEL && r2->op == IR_OP_RET &&
+              lab->label && b->label && strcmp(lab->label, b->label) == 0)) continue;
+        int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
+        if (refs!=1) continue;
+        if (r1->a == r2->a) {
+            IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=r1->a; *b=reti; drop[i+1]=1; drop[i+2]=1; drop[i+3]=1; changed=true; i+=3; continue;
         }
+    }
+    if (changed) {
+        size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
+        f->code.count=w;
+        memset(drop, 0, (size_t)f->code.count); /* reused below */
+        changed=false;
+    }
+    /* brz/brnz cond,L; imm t1,c; ret t1; L: imm t2,c; ret t2  => imm t1,c; ret t1 */
+    for (size_t i = 0; i + 5 < f->code.count; i++) {
+        IRInst *b = &f->code.items[i];
+        if (b->op != IR_OP_BRZ && b->op != IR_OP_BRNZ) continue;
+        IRInst *i1 = &f->code.items[i+1];
+        IRInst *r1 = &f->code.items[i+2];
+        IRInst *lab = &f->code.items[i+3];
+        IRInst *i2 = &f->code.items[i+4];
+        IRInst *r2 = &f->code.items[i+5];
+        if (i1->op!=IR_OP_IMM || r1->op!=IR_OP_RET || lab->op!=IR_OP_LABEL || i2->op!=IR_OP_IMM || r2->op!=IR_OP_RET) continue;
+        if (!lab->label || !b->label || strcmp(lab->label,b->label)!=0) continue;
+        if (r1->a != i1->dst || r2->a != i2->dst) continue;
+        if (i1->imm != i2->imm) continue;
+        int refs=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x2=&f->code.items[kk]; if((x2->op==IR_OP_JMP||x2->op==IR_OP_BRZ||x2->op==IR_OP_BRNZ)&&x2->label&&strcmp(x2->label,lab->label)==0) refs++; }
+        if (refs!=1) continue;
+        /* ensure the second imm temp is only used by its return */
+        int uses2=0; for(size_t kk=0;kk<f->code.count;kk++){ IRInst *x=&f->code.items[kk]; if(x->a==i2->dst) uses2++; if(x->b==i2->dst) uses2++; if(x->op==IR_OP_CALL && x->args){ for(size_t ai=0;ai<x->arg_count;ai++) if(x->args[ai]==i2->dst) uses2++; } }
+        if (uses2!=1) continue;
+        /* replace branch with imm t1,c; keep ret t1; drop label, imm t2, ret t2 */
+        IRInst imm; memset(&imm,0,sizeof(imm)); imm.op=IR_OP_IMM; imm.dst=i1->dst; imm.imm=i1->imm;
+        *b = imm;
+        IRInst reti; memset(&reti,0,sizeof(reti)); reti.op=IR_OP_RET; reti.a=i1->dst;
+        f->code.items[i+1] = reti;
+        drop[i+2]=1; drop[i+3]=1; drop[i+4]=1; drop[i+5]=1;
+        changed=true; i+=5; continue;
     }
     if (changed) {
         size_t w=0; for(size_t i=0;i<f->code.count;i++){ if(drop[i]) continue; if(w!=i) f->code.items[w]=f->code.items[i]; w++; }
