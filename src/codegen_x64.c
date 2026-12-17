@@ -667,8 +667,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    cqto\n");
                 if (rax_temp != ins->b && !temp_rax_only(f, ins->b, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && ins->b >= 0 && ins->b < f->temp_count) ? temp_alias_local[ins->b] : -1;
-                    int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, ins->b);
-                    fprintf(out, "    idivq %d(%%rbp)\n", slot_offset(rhs_slot, 0));
+                    int preg = -1;
+                    if (rhs_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->b) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                    }
+                    if (preg >= 0) {
+                        fprintf(out, "    idivq %s\n", arg_regs[preg]);
+                    } else {
+                        int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, ins->b);
+                        fprintf(out, "    idivq %d(%%rbp)\n", slot_offset(rhs_slot, 0));
+                    }
                 } else {
                     emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                     fprintf(out, "    idivq %%rcx\n");
@@ -705,10 +713,20 @@ static void emit_func(FILE *out, IRFunc *f) {
                 emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                 if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
-                    int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
-                    if (ins->op == IR_OP_AND) fprintf(out, "    andq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
-                    else if (ins->op == IR_OP_OR) fprintf(out, "    orq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
-                    else fprintf(out, "    xorq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                    int preg = -1;
+                    if (rhs_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                    }
+                    if (preg >= 0) {
+                        if (ins->op == IR_OP_AND) fprintf(out, "    andq %s, %%rax\n", arg_regs[preg]);
+                        else if (ins->op == IR_OP_OR) fprintf(out, "    orq %s, %%rax\n", arg_regs[preg]);
+                        else fprintf(out, "    xorq %s, %%rax\n", arg_regs[preg]);
+                    } else {
+                        int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                        if (ins->op == IR_OP_AND) fprintf(out, "    andq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        else if (ins->op == IR_OP_OR) fprintf(out, "    orq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        else fprintf(out, "    xorq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                    }
                 } else {
                     emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                     if (ins->op == IR_OP_AND) fprintf(out, "    andq %%rcx, %%rax\n");
@@ -783,8 +801,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                         }
                         else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                             int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
-                            int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
-                            fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                            int preg = -1;
+                            if (rhs_alias < 0) {
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                            }
+                            if (preg >= 0) {
+                                fprintf(out, "    cmpq %s, %%rax\n", arg_regs[preg]);
+                            } else {
+                                int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                                fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                            }
                         }
                         else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                         const char *jcc = "je";
@@ -816,8 +842,16 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
-                    int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
-                    fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                    int preg = -1;
+                    if (rhs_alias < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
+                    }
+                    if (preg >= 0) {
+                        fprintf(out, "    cmpq %s, %%rax\n", arg_regs[preg]);
+                    } else {
+                        int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                        fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                    }
                 }
                 else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
                 const char *set = "sete";
