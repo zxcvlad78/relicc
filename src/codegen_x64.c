@@ -1054,8 +1054,13 @@ static void emit_func(FILE *out, IRFunc *f) {
                         fp_n++;
                     } else {
                         if (gp_n < 6) {
-                            emit_load_temp(out, f, ins->args[k], "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                            fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
+                            if (rax_temp == ins->args[k]) {
+                                fprintf(out, "    movq %%rax, %s\n", arg_regs[gp_n]);
+                            } else {
+                                int alias_local = (temp_alias_local && ins->args[k] >= 0 && ins->args[k] < f->temp_count) ? temp_alias_local[ins->args[k]] : -1;
+                                if (alias_local >= 0) emit_load_slot(out, alias_local, arg_regs[gp_n]);
+                                else emit_load_slot(out, temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), arg_regs[gp_n]);
+                            }
                         }
                         gp_n++;
                     }
