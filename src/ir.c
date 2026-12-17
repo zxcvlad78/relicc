@@ -3963,6 +3963,34 @@ static void ir_fold_bool_ne_zero(IRFunc *f) {
     free(def_idx); free(is_const); free(ival);
 }
 
+static void ir_fold_not_branch(IRFunc *f) {
+    if (f->code.count < 2 || f->temp_count <= 0) return;
+    int n=f->temp_count;
+    int *def_idx=(int*)malloc(sizeof(int)*(size_t)n);
+    if(!def_idx) return;
+    for(int i=0;i<n;i++) def_idx[i]=-1;
+    for(size_t i=0;i<f->code.count;i++){ IRInst *ins=&f->code.items[i]; int dst=-1; switch(ins->op){
+        case IR_OP_IMM: case IR_OP_STR: case IR_OP_FIMM: case IR_OP_PARAM: case IR_OP_LOAD_LOCAL: case IR_OP_ADDR_LOCAL:
+        case IR_OP_LOAD_PTR: case IR_OP_MOV: case IR_OP_NEG: case IR_OP_NOT: case IR_OP_I2F: case IR_OP_F2I:
+        case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL: case IR_OP_DIV: case IR_OP_MOD:
+        case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+        case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_LE: case IR_OP_GT: case IR_OP_GE:
+        case IR_OP_FADD: case IR_OP_FSUB: case IR_OP_FMUL: case IR_OP_FDIV:
+        case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FLE: case IR_OP_FGT: case IR_OP_FGE:
+        case IR_OP_CALL: dst=ins->dst; break; default: dst=-1; break; } if(dst>=0&&dst<n) def_idx[dst]=(int)i; }
+    for(size_t i=0;i<f->code.count;i++){
+        IRInst *ins=&f->code.items[i];
+        if(ins->op!=IR_OP_BRZ && ins->op!=IR_OP_BRNZ) continue;
+        if(ins->a<0||ins->a>=n) continue;
+        int di=def_idx[ins->a]; if(di<0) continue;
+        IRInst *def=&f->code.items[(size_t)di];
+        if(def->op!=IR_OP_NOT) continue;
+        ins->op = (ins->op==IR_OP_BRZ)?IR_OP_BRNZ:IR_OP_BRZ;
+        ins->a = def->a;
+    }
+    free(def_idx);
+}
+
 static void ir_fold_not_cmp(IRFunc *f) {
     if (f->code.count == 0 || f->temp_count <= 0) return;
     int n = f->temp_count;
@@ -4869,6 +4897,7 @@ bool irgen_build(IRGen *g) {
         ir_fold_bool_return_branch(&g->ir.funcs.items[i]);
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
+        ir_fold_not_branch(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_cmp_zero_branches(&g->ir.funcs.items[i]);
@@ -4900,6 +4929,7 @@ bool irgen_build(IRGen *g) {
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
+        ir_fold_not_branch(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
