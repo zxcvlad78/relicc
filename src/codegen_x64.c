@@ -376,7 +376,47 @@ static void emit_func(FILE *out, IRFunc *f) {
                 bool live = true;
                 for (size_t j=0;j<f->code.count;j++) {
                     IRInst *x=&f->code.items[j];
-                    if (x->op==IR_OP_CALL) live = false;
+                    if (x->op==IR_OP_CALL) {
+                        int refs = ir_inst_temp_refs(x, t);
+                        if (refs>0) {
+                            if (!live) { reg_only_param=false; break; }
+                            bool call_ok = true;
+                            int gp_c2=0; size_t n2=x->arg_count;
+                            int refs_bad = 0;
+                            int needs_save = 0;
+                            for (size_t k2=0;k2<n2;k2++){
+                                int ms2 = (x->arg_mem_slots ? x->arg_mem_slots[k2] : 0);
+                                bool isf2 = x->arg_type_kinds && is_float_kind(x->arg_type_kinds[k2]);
+                                if (ms2>0) { if (x->args[k2]==t) refs_bad++; continue; }
+                                if (isf2) { continue; }
+                                if (gp_c2 < 6) { if (x->args[k2] == t) { if (gpidx < gp_c2) needs_save++; } gp_c2++; }
+                                else { if (x->args[k2]==t) refs_bad++; }
+                            }
+                            if (needs_save > 1) refs_bad++;
+                            if (needs_save > 0) {
+                                int global_saves = 0;
+                                int gp_c3=0;
+                                for (size_t k3=0;k3<n2;k3++){
+                                    int ms3 = (x->arg_mem_slots ? x->arg_mem_slots[k3] : 0);
+                                    bool isf3 = x->arg_type_kinds && is_float_kind(x->arg_type_kinds[k3]);
+                                    if (ms3>0) continue;
+                                    if (isf3) continue;
+                                    if (gp_c3 < 6) {
+                                        int at = x->args[k3];
+                                        if (at >= 0 && at < f->temp_count) {
+                                            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==at) { int gpi2=-1; size_t pcx = f->decl ? f->decl->params.count : 0; if (p->imm>=0 && (size_t)p->imm<pcx) { int gpc=0; for(size_t qi=0; qi<(size_t)p->imm && qi<pcx; qi++){ TypeKind k2=param_kind(f,qi); if(!is_float_kind(k2)) gpc++; } TypeKind k2=param_kind(f,(size_t)p->imm); if(!is_float_kind(k2)) gpi2=gpc; } if (gpi2>=0 && gpi2<6 && gpidx!=gpi2 && gpi2 < gp_c3) { global_saves++; } break; } }
+                                        }
+                                        gp_c3++;
+                                    }
+                                }
+                                if (global_saves > 0) refs_bad++;
+                            }
+                            if (refs_bad != 0) call_ok = false;
+                            if (!call_ok) { reg_only_param=false; break; }
+                        }
+                        live = false;
+                        continue;
+                    }
                     if ((x->op==IR_OP_DIV||x->op==IR_OP_MOD) && (gpidx==2||gpidx==3)) live = false;
                     if ((x->op==IR_OP_SHL||x->op==IR_OP_SHR) && gpidx==3) live = false;
                     if (x->op==IR_OP_PARAM && x->dst==t) { if (!live) { reg_only_param=false; break; } continue; } /* def */
@@ -384,8 +424,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (refs==0) continue;
                     if (!live) { reg_only_param=false; break; }
                     bool ok=false;
-                    if (x->op==IR_OP_CALL) { ok=false; }
-                    else if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
+                    if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
                              x->op==IR_OP_FEQ||x->op==IR_OP_FNE||x->op==IR_OP_FLT||x->op==IR_OP_FLE||x->op==IR_OP_FGT||x->op==IR_OP_FGE||x->op==IR_OP_F2I) { ok=false; }
                     else if (refs>0) { ok=true; }
                     if (!ok) { reg_only_param=false; break; }
@@ -1191,13 +1230,36 @@ static void emit_func(FILE *out, IRFunc *f) {
                             if (gp_live[gpidx] && ninst && ninst->op == IR_OP_CALL) {
                                 int gp_c2=0; size_t n2=ninst->arg_count;
                                 int refs_bad = 0;
+                                int needs_save = 0;
                                 for (size_t k2=0;k2<n2;k2++){
                                     int ms2 = (ninst->arg_mem_slots ? ninst->arg_mem_slots[k2] : 0);
                                     bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]);
                                     if (ms2>0) { if (ninst->args[k2]==tdst) refs_bad++; continue; }
                                     if (isf2) { continue; }
-                                    if (gp_c2 < 6) { if (ninst->args[k2] == tdst) { if (gpidx < gp_c2) refs_bad++; } gp_c2++; }
+                                    if (gp_c2 < 6) { if (ninst->args[k2] == tdst) { if (gpidx < gp_c2) needs_save++; } gp_c2++; }
                                     else { if (ninst->args[k2]==tdst) refs_bad++; }
+                                }
+                                /* allow rax-save for at most 1 clobbered-before-use param in this call */
+                                if (needs_save > 1) refs_bad++;
+                                /* global: only one clobbered param reg may need rax-save in whole call */
+                                if (needs_save > 0) {
+                                    int global_saves = 0;
+                                    int gp_c3=0;
+                                    for (size_t k3=0;k3<n2;k3++){
+                                        int ms3 = (ninst->arg_mem_slots ? ninst->arg_mem_slots[k3] : 0);
+                                        bool isf3 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k3]);
+                                        if (ms3>0) continue;
+                                        if (isf3) continue;
+                                        if (gp_c3 < 6) {
+                                            int at = ninst->args[k3];
+                                            if (at >= 0 && at < f->temp_count) {
+                                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==at) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gpidx!=gpi && gpi < gp_c3) { /* other param also needs save - but only count distinct regs */ global_saves++; } break; } }
+                                            }
+                                            gp_c3++;
+                                        }
+                                    }
+                                    /* conservative: allow only if this is the only one */
+                                    if (global_saves > 0) refs_bad++;
                                 }
                                 if (refs_bad == 0) {
                                     int total_refs = ir_inst_temp_refs(ninst, tdst);
@@ -1223,14 +1285,37 @@ static void emit_func(FILE *out, IRFunc *f) {
                                         if (refs>0) {
                                             if (!live) { reg_only=false; break; }
                                             bool call_ok = true;
-                                            int gp_c2=0, fp_c2=0; size_t n2=x->arg_count;
+                                            int gp_c2=0; size_t n2=x->arg_count;
+                                            int refs_bad = 0;
+                                            int needs_save = 0;
                                             for (size_t k2=0;k2<n2;k2++){
                                                 int ms2 = (x->arg_mem_slots ? x->arg_mem_slots[k2] : 0);
                                                 bool isf2 = x->arg_type_kinds && is_float_kind(x->arg_type_kinds[k2]);
-                                                if (ms2>0) { if (x->args[k2]==tdst) call_ok=false; continue; }
-                                                if (isf2) { if (fp_c2 >= 8) { if (x->args[k2]==tdst) call_ok=false; } fp_c2++; }
-                                                else { if (gp_c2 < 6) { if (x->args[k2]==tdst && gp_c2!=gpidx) call_ok=false; } else { if (x->args[k2]==tdst) call_ok=false; } gp_c2++; }
+                                                if (ms2>0) { if (x->args[k2]==tdst) refs_bad++; continue; }
+                                                if (isf2) { continue; }
+                                                if (gp_c2 < 6) { if (x->args[k2] == tdst) { if (gpidx < gp_c2) needs_save++; } gp_c2++; }
+                                                else { if (x->args[k2]==tdst) refs_bad++; }
                                             }
+                                            if (needs_save > 1) refs_bad++;
+                                            if (needs_save > 0) {
+                                                int global_saves = 0;
+                                                int gp_c3=0;
+                                                for (size_t k3=0;k3<n2;k3++){
+                                                    int ms3 = (x->arg_mem_slots ? x->arg_mem_slots[k3] : 0);
+                                                    bool isf3 = x->arg_type_kinds && is_float_kind(x->arg_type_kinds[k3]);
+                                                    if (ms3>0) continue;
+                                                    if (isf3) continue;
+                                                    if (gp_c3 < 6) {
+                                                        int at = x->args[k3];
+                                                        if (at >= 0 && at < f->temp_count) {
+                                                            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==at) { int gpi2=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi2>=0 && gpi2<6 && gpidx!=gpi2 && gpi2 < gp_c3) { global_saves++; } break; } }
+                                                        }
+                                                        gp_c3++;
+                                                    }
+                                                }
+                                                if (global_saves > 0) refs_bad++;
+                                            }
+                                            if (refs_bad != 0) call_ok = false;
                                             if (!call_ok) { reg_only=false; break; }
                                         }
                                         live = false;
@@ -1386,6 +1471,20 @@ static void emit_func(FILE *out, IRFunc *f) {
                             int param_reg_src = -1;
                             if (alias_local < 0 && ins->args[k] >= 0 && ins->args[k] < f->temp_count) {
                                 for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->args[k]) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live_before_call[gpi]) { if (gpi==gp_n) same_param_reg = 1; else param_reg_src = gpi; } break; } }
+                            }
+                            /* save clobbered live param reg to rax if a later arg needs it */
+                            if (!same_param_reg && rax_temp < 0 && gp_live_before_call[gp_n]) {
+                                int preg_temp = -1;
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi==gp_n) { preg_temp=p->dst; break; } } }
+                                if (preg_temp >= 0 && preg_temp != ins->args[k]) {
+                                    bool needed_later = false;
+                                    for (size_t k2=k+1;k2<n;k2++) { if (ins->args[k2]==preg_temp) { needed_later=true; break; } }
+                                    if (needed_later) {
+                                        fprintf(out, "    movq %s, %%rax\n", arg_regs[gp_n]);
+                                        rax_temp = preg_temp;
+                                        rax_local = -1;
+                                    }
+                                }
                             }
                             if (same_param_reg) {
                                 /* arg already in correct GP register */
