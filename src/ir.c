@@ -3774,7 +3774,7 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
     #undef UC
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins = &f->code.items[i];
-        /* (x + y) - y => x, (y + x) - y => x */
+        /* (x + y) - y => x, (y + x) - y => x  |  x - (x - y) => y */
         if (ins->op == IR_OP_SUB && ins->b >= 0 && ins->b < n && !is_const[ins->b]) {
             int di = (ins->a >= 0 && ins->a < n) ? def_idx[ins->a] : -1;
             if (di >= 0) {
@@ -3782,6 +3782,14 @@ static void ir_fold_addsub_cancel(IRFunc *f) {
                 if (def->op == IR_OP_ADD) {
                     if (def->b == ins->b) { ins->op = IR_OP_MOV; ins->a = def->a; ins->b = 0; continue; }
                     if (def->a == ins->b) { ins->op = IR_OP_MOV; ins->a = def->b; ins->b = 0; continue; }
+                }
+            }
+            int di2 = def_idx[ins->b];
+            if (di2 >= 0) {
+                IRInst *def2 = &f->code.items[(size_t)di2];
+                if (def2->op == IR_OP_SUB && def2->a == ins->a) {
+                    /* a - (a - b) => b */
+                    ins->op = IR_OP_MOV; ins->a = def2->b; ins->b = 0; continue;
                 }
             }
         }
