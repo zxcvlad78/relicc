@@ -4235,6 +4235,11 @@ static void ir_const_fold_simple(IRFunc *f) {
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
         int dst=ins->dst; if(dst<0||dst>=f->temp_count) continue;
+        /* unary int fold */
+        if (ins->a>=0&&ins->a<f->temp_count&&is_i[ins->a]) {
+            if (ins->op==IR_OP_NOT) { ins->op=IR_OP_IMM; ins->imm=(ival[ins->a]==0)?1:0; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+            if (ins->op==IR_OP_NEG) { ins->op=IR_OP_IMM; ins->imm=-ival[ins->a]; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+        }
         /* int fold */
         if (ins->a>=0&&ins->a<f->temp_count&&ins->b>=0&&ins->b<f->temp_count&&is_i[ins->a]&&is_i[ins->b]) {
             long long a=ival[ins->a], b=ival[ins->b], r=0; bool ok=true, cmp=false; long long cr=0;
@@ -4930,6 +4935,7 @@ bool irgen_build(IRGen *g) {
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
         ir_fold_not_branch(&g->ir.funcs.items[i]);
+        ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
