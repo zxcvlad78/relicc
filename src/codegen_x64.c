@@ -115,6 +115,11 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
     IRInst *next = &f->code.items[ni];
     int refs = ir_inst_temp_refs(next, temp);
     if (refs <= 0) return false;
+    /* STORE_LOCAL then RET of same temp: keep in rax through both */
+    if (next->op == IR_OP_STORE_LOCAL && next->b == temp && refs == 1 && temp_use_count[temp] == 2 && ni + 1 < f->code.count) {
+        IRInst *n2 = &f->code.items[ni + 1];
+        if (n2->op == IR_OP_RET && n2->a == temp) return true;
+    }
     if (refs != temp_use_count[temp]) {
         /* special: cmp fused with brz/brnz keeps lhs in rax and seeds target; allow if only other use is RET temp at target */
         bool is_cmp = (next->op == IR_OP_EQ || next->op == IR_OP_NE || next->op == IR_OP_LT || next->op == IR_OP_GT || next->op == IR_OP_LE || next->op == IR_OP_GE);
