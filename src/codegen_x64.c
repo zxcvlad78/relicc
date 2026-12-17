@@ -681,8 +681,19 @@ static void emit_func(FILE *out, IRFunc *f) {
                     emit_load_temp(out, f, ins->b, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
                     fprintf(out, "    idivq %%rcx\n");
                 }
-                if (ins->op == IR_OP_DIV) emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
-                else { emit_store_temp(out, f, "%rdx", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count); rax_temp = -1; }
+                if (ins->op == IR_OP_DIV) {
+                    emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                } else {
+                    if (temp_use_count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 0) {
+                        rax_temp = -1;
+                    } else if (next_consumes_temp_rax(f, i, ins->dst, temp_use_count)) {
+                        fprintf(out, "    movq %%rdx, %%rax\n");
+                        rax_temp = ins->dst; rax_local = -1;
+                    } else {
+                        emit_store_temp(out, f, "%rdx", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        rax_temp = -1;
+                    }
+                }
                 break;
             case IR_OP_AND:
             case IR_OP_OR:
