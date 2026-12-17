@@ -1187,9 +1187,32 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 i++; /* consume STORE_LOCAL */
                                 break;
                             }
-                            if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
-                            else emit_load_slot(out, gpr_base + gpidx, "%rax");
-                            emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                            bool call_same_reg = false;
+                            if (gp_live[gpidx] && ninst && ninst->op == IR_OP_CALL) {
+                                int gp_c2=0; size_t n2=ninst->arg_count;
+                                int refs_ok = 0; int refs_bad = 0;
+                                for (size_t k2=0;k2<n2;k2++){
+                                    int ms2 = (ninst->arg_mem_slots ? ninst->arg_mem_slots[k2] : 0);
+                                    bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]);
+                                    if (ms2>0) { if (ninst->args[k2]==tdst) refs_bad++; continue; }
+                                    if (isf2) { continue; }
+                                    if (gp_c2 < 6) { if (ninst->args[k2] == tdst) { if (gp_c2 == gpidx) refs_ok++; else refs_bad++; } gp_c2++; }
+                                    else { if (ninst->args[k2]==tdst) refs_bad++; }
+                                }
+                                (void)refs_ok;
+                                if (refs_bad == 0) {
+                                    /* all refs in this call (if any) are same-reg; safe to leave in reg */
+                                    int total_refs = ir_inst_temp_refs(ninst, tdst);
+                                    if (total_refs > 0) call_same_reg = true;
+                                }
+                            }
+                            if (call_same_reg) {
+                                /* param already in correct reg for call arg; leave it there */
+                            } else {
+                                if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
+                                else emit_load_slot(out, gpr_base + gpidx, "%rax");
+                                emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                            }
                         } else if (gp_live[gpidx]) {
                             /* skip dead-slot store if all uses can be served directly from live arg reg */
                             bool reg_only = (temp_use_count && tdst>=0 && tdst<f->temp_count && temp_use_count[tdst] > 0);
@@ -1197,15 +1220,31 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 bool live = true;
                                 for (size_t j=i+1;j<f->code.count;j++) {
                                     IRInst *x=&f->code.items[j];
-                                    if (x->op==IR_OP_CALL) live = false;
+                                    if (x->op==IR_OP_CALL) {
+                                        int refs = ir_inst_temp_refs(x, tdst);
+                                        if (refs>0) {
+                                            if (!live) { reg_only=false; break; }
+                                            bool call_ok = true;
+                                            int gp_c2=0, fp_c2=0; size_t n2=x->arg_count;
+                                            for (size_t k2=0;k2<n2;k2++){
+                                                int ms2 = (x->arg_mem_slots ? x->arg_mem_slots[k2] : 0);
+                                                bool isf2 = x->arg_type_kinds && is_float_kind(x->arg_type_kinds[k2]);
+                                                if (ms2>0) { if (x->args[k2]==tdst) call_ok=false; continue; }
+                                                if (isf2) { if (fp_c2 >= 8) { if (x->args[k2]==tdst) call_ok=false; } fp_c2++; }
+                                                else { if (gp_c2 < 6) { if (x->args[k2]==tdst && gp_c2!=gpidx) call_ok=false; } else { if (x->args[k2]==tdst) call_ok=false; } gp_c2++; }
+                                            }
+                                            if (!call_ok) { reg_only=false; break; }
+                                        }
+                                        live = false;
+                                        continue;
+                                    }
                                     if ((x->op==IR_OP_DIV||x->op==IR_OP_MOD) && (gpidx==2||gpidx==3)) live = false;
                                     if ((x->op==IR_OP_SHL||x->op==IR_OP_SHR) && gpidx==3) live = false;
                                     int refs = ir_inst_temp_refs(x, tdst);
                                     if (refs==0) continue;
                                     if (!live) { reg_only=false; break; }
                                     bool ok=false;
-                                    if (x->op==IR_OP_CALL) { ok=false; }
-                                    else if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
+                                    if (x->op==IR_OP_FADD||x->op==IR_OP_FSUB||x->op==IR_OP_FMUL||x->op==IR_OP_FDIV||
                                              x->op==IR_OP_FEQ||x->op==IR_OP_FNE||x->op==IR_OP_FLT||x->op==IR_OP_FLE||x->op==IR_OP_FGT||x->op==IR_OP_FGE||x->op==IR_OP_F2I) { ok=false; }
                                     else if (refs>0) { ok=true; }
                                     if (!ok) { reg_only=false; break; }
