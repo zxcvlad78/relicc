@@ -971,12 +971,23 @@ static void emit_func(FILE *out, IRFunc *f) {
                 } else if (idx >= 0 && (size_t)idx < pc && param_gp[idx] >= 0) {
                     int gpidx = param_gp[idx];
                     if (gpidx < 6) {
-                        if (gp_live[gpidx]) {
-                            fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
+                        int tdst = ins->dst;
+                        bool dead = (temp_use_count && tdst>=0 && tdst<f->temp_count && temp_use_count[tdst]==0);
+                        bool keep_rax = (!dead && next_consumes_temp_rax(f, i, tdst, temp_use_count));
+                        if (dead) {
+                            /* skip dead param temp */
+                        } else if (keep_rax) {
+                            if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
+                            else emit_load_slot(out, gpr_base + gpidx, "%rax");
+                            emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        } else if (gp_live[gpidx]) {
+                            int slot = temp_slot_mapped(temp_slot_map, effective_local_count, tdst);
+                            fprintf(out, "    movq %s, %d(%%rbp)\n", arg_regs[gpidx], slot_offset(slot, 0));
+                            /* rax_temp/rax_local unchanged (rax not clobbered) */
                         } else {
                             emit_load_slot(out, gpr_base + gpidx, "%rax");
+                            emit_store_temp(out, f, "%rax", tdst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                         }
-                        emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                     } else {
                         /* stack arg: 7th GP arg at 16(%rbp), etc. */
                         int stack_off = 16 + (gpidx - 6) * 8;
