@@ -635,10 +635,18 @@ static void emit_func(FILE *out, IRFunc *f) {
                     emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 } else {
                     emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                    emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
-                    if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
-                    else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
-                    else fprintf(out, "    imulq %%rcx, %%rax\n");
+                    if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
+                        int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
+                        int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
+                        if (ins->op == IR_OP_ADD) fprintf(out, "    addq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        else fprintf(out, "    imulq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                    } else {
+                        emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local);
+                        if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rcx, %%rax\n");
+                        else if (ins->op == IR_OP_SUB) fprintf(out, "    subq %%rcx, %%rax\n");
+                        else fprintf(out, "    imulq %%rcx, %%rax\n");
+                    }
                     emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 }
                 break;
