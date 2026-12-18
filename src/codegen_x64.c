@@ -971,10 +971,28 @@ static void emit_func(FILE *out, IRFunc *f) {
                 if (i + 1 < f->code.count && ins->dst >= 0 && ins->dst < f->temp_count && temp_use_count[ins->dst] == 1) {
                     IRInst *next = &f->code.items[i + 1];
                     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == ins->dst) {
-                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                        int lhs_preg = -1;
+                        {
+                            int lhs_alias = (temp_alias_local && lhs >= 0 && lhs < f->temp_count) ? temp_alias_local[lhs] : -1;
+                            if (lhs_alias < 0 && lhs >= 0 && lhs < f->temp_count) {
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==lhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) lhs_preg=gpi; break; } }
+                            }
+                        }
+                        bool lhs_in_rax = true;
+                        if (use_imm && lhs_preg >= 0 && rax_temp != lhs) {
+                            /* compare imm directly against live param reg */
+                            lhs_in_rax = false;
+                        } else {
+                            emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                        }
                         if (use_imm) {
-                            if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
-                            else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                            if (lhs_in_rax) {
+                                if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
+                                else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                            } else {
+                                if (cmp_imm == 0) fprintf(out, "    testq %s, %s\n", arg_regs[lhs_preg], arg_regs[lhs_preg]);
+                                else fprintf(out, "    cmpq $%lld, %s\n", cmp_imm, arg_regs[lhs_preg]);
+                            }
                         }
                         else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                             int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
@@ -1002,9 +1020,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                             default: break;
                         }
                         fprintf(out, "    %s %s\n", jcc, next->label);
-                        /* cmpq does not clobber rax; keep rax_temp=lhs for fallthrough, clear local */
+                        /* cmp does not clobber rax; keep rax_temp=lhs for fallthrough only when lhs is in rax */
                         rax_local = -1;
-                        rax_temp = lhs;
+                        if (lhs_in_rax) rax_temp = lhs;
                         /* seed target label if single-predecessor */
                         { int ec=0; for(size_t k=0;k<f->code.count;k++){ IROp kop=f->code.items[k].op; if ((kop==IR_OP_JMP||kop==IR_OP_BRZ||kop==IR_OP_BRNZ) && f->code.items[k].label && next->label && strcmp(f->code.items[k].label,next->label)==0) ec++; }
                           if (ec==1) { seed_label = next->label; seed_rax_temp = rax_temp; seed_rax_local = rax_local; } else { seed_label=NULL; } }
@@ -1266,8 +1284,35 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     if (total_refs > 0) call_same_reg = true;
                                 }
                             }
-                            if (call_same_reg) {
-                                /* param already in correct reg for call arg; leave it there */
+                            bool cmp_reg_only = false;
+                            if (!call_same_reg && gp_live[gpidx] && temp_use_count && tdst>=0 && tdst<f->temp_count && temp_use_count[tdst] == 1) {
+                                IRInst *cinst = ninst;
+                                size_t ci = i + 1;
+                                /* look through a deferred IMM (IMM won't clobber param reg) */
+                                if (cinst && cinst->op == IR_OP_IMM && imm_is_deferred(f, ci, temp_use_count) && cinst->dst != tdst) {
+                                    ci = i + 2;
+                                    cinst = (ci < f->code.count) ? &f->code.items[ci] : NULL;
+                                }
+                                if (cinst) {
+                                    bool is_cmp = (cinst->op == IR_OP_EQ || cinst->op == IR_OP_NE || cinst->op == IR_OP_LT || cinst->op == IR_OP_GT || cinst->op == IR_OP_LE || cinst->op == IR_OP_GE);
+                                    if (is_cmp && ir_inst_temp_refs(cinst, tdst) == 1 && ci + 1 < f->code.count) {
+                                        IRInst *binst = &f->code.items[ci + 1];
+                                        if ((binst->op == IR_OP_BRZ || binst->op == IR_OP_BRNZ) && binst->a == cinst->dst && temp_use_count[cinst->dst] == 1) {
+                                            /* cmp will be fused with brz/brnz; lhs can use live param reg directly when imm form applies */
+                                            int other = (cinst->a == tdst) ? cinst->b : cinst->a;
+                                            bool other_is_deferred_imm = false;
+                                            if (ninst && ninst->op == IR_OP_IMM && ninst->dst == other && imm_is_deferred(f, i+1, temp_use_count)) other_is_deferred_imm = true;
+                                            if (other_is_deferred_imm) cmp_reg_only = true;
+                                        }
+                                    }
+                                    /* direct BRZ/BRNZ on live param reg (e.g. if(a) / if(a==0) lowered) */
+                                    if (!cmp_reg_only && (cinst->op == IR_OP_BRZ || cinst->op == IR_OP_BRNZ) && cinst->a == tdst && ir_inst_temp_refs(cinst, tdst) == 1) {
+                                        cmp_reg_only = true;
+                                    }
+                                }
+                            }
+                            if (call_same_reg || cmp_reg_only) {
+                                /* param already in correct reg / can be used directly by fused cmp/brz; leave it there */
                             } else {
                                 if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
                                 else emit_load_slot(out, gpr_base + gpidx, "%rax");
