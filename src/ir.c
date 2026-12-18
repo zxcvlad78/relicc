@@ -4454,10 +4454,10 @@ static void ir_const_fold_simple(IRFunc *f) {
             }
         }
     }
-    /* fold neg(x) * neg(y) -> x * y */
+    /* fold neg(x) * neg(y) -> x * y, neg(x) / neg(y) -> x / y */
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
-        if (ins->op != IR_OP_MUL) continue;
+        if (ins->op != IR_OP_MUL && ins->op != IR_OP_DIV) continue;
         int a=ins->a, b=ins->b;
         if (a<0||a>=f->temp_count||b<0||b>=f->temp_count) continue;
         int def_op_a=-1, def_a_a=-1, def_cnt_a=0;
