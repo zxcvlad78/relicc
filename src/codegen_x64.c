@@ -365,7 +365,7 @@ static void emit_func(FILE *out, IRFunc *f) {
     for (int t=0;t<f->temp_count;t++) {
         if (temp_use_count[t] == 0) { temp_slot_map[t] = -1; continue; }
         if (temp_rax_only(f, t, temp_use_count)) { temp_slot_map[t] = -1; continue; }
-        /* f32/f64 param in xmmN returned directly or forwarded to same-reg call arg: no slot */
+        /* f32/f64 param in xmmN returned directly or forwarded to call arg reg: no slot */
         {
             bool fp_no_slot = false;
             for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==t) {
@@ -373,12 +373,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                 size_t pcx = f->decl ? f->decl->params.count : 0;
                 if (pidx >= 0 && (size_t)pidx < pcx) {
                     TypeKind pk = param_kind(f,(size_t)pidx);
-                    if ((pk==TY_F64 || pk==TY_F32) && temp_use_count[t]==1 && pi+1 < f->code.count) {
-                        IRInst *n=&f->code.items[pi+1];
-                        if (n->op==IR_OP_RET && n->a==t && ret_kind(f)==pk) fp_no_slot = true;
-                        if (!fp_no_slot && n->op==IR_OP_CALL) {
-                            int fpcount=0; for (size_t qi=0; qi<(size_t)pidx && qi<pcx; qi++){ TypeKind k2=param_kind(f,qi); if(is_float_kind(k2)) fpcount++; }
-                            int fp_n2=0; for(size_t k2=0;k2<n->arg_count;k2++){ int ms2=(n->arg_mem_slots?n->arg_mem_slots[k2]:0); if(ms2>0) continue; bool isf2=n->arg_type_kinds && is_float_kind(n->arg_type_kinds[k2]); if(isf2){ if(n->args[k2]==t && fp_n2==fpcount && n->arg_type_kinds[k2]==pk) fp_no_slot=true; fp_n2++; } }
+                    if ((pk==TY_F64 || pk==TY_F32) && temp_use_count[t]==1) {
+                        size_t ni = pi+1; while (ni < f->code.count && f->code.items[ni].op==IR_OP_PARAM) ni++;
+                        if (ni < f->code.count) {
+                            IRInst *n=&f->code.items[ni];
+                            if (n->op==IR_OP_RET && n->a==t && ret_kind(f)==pk) fp_no_slot = true;
+                            if (!fp_no_slot && n->op==IR_OP_CALL) {
+                                int fpcount=0; for (size_t qi=0; qi<(size_t)pidx && qi<pcx; qi++){ TypeKind k2=param_kind(f,qi); if(is_float_kind(k2)) fpcount++; }
+                                int fp_n2=0; for(size_t k2=0;k2<n->arg_count;k2++){ int ms2=(n->arg_mem_slots?n->arg_mem_slots[k2]:0); if(ms2>0) continue; bool isf2=n->arg_type_kinds && is_float_kind(n->arg_type_kinds[k2]); if(isf2){ if(n->args[k2]==t && fp_n2 < 8 && n->arg_type_kinds[k2]==pk) {
+                                    bool same = (fp_n2 == fpcount);
+                                    bool ok = same;
+                                    if (!ok) {
+                                        int saves = 0; int fn=0;
+                                        for (size_t a=0;a<n->arg_count;a++){ int ms3=(n->arg_mem_slots?n->arg_mem_slots[a]:0); if(ms3>0) continue; bool af=n->arg_type_kinds && is_float_kind(n->arg_type_kinds[a]); if(!af) continue; if(fn<8){ bool same2=false; int src2=-1; if(n->args[a]>=0&&n->args[a]<f->temp_count&&temp_use_count&&temp_use_count[n->args[a]]==1){ IRInst *pp2=NULL; for(int bi=(int)ni-1;bi>=0;bi--){ IRInst *ppx=&f->code.items[bi]; if(ppx->op==IR_OP_PARAM){ if(ppx->dst==n->args[a]){ pp2=ppx; break; } continue; } break; } if(pp2&&pp2->imm>=0&&(size_t)pp2->imm<pcx){ int pfp2=0; for(size_t qi2=0;qi2<(size_t)pp2->imm&&qi2<pcx;qi2++){ if(is_float_kind(param_kind(f,qi2))) pfp2++; } TypeKind pk2b=param_kind(f,(size_t)pp2->imm); bool isf32b=n->arg_type_kinds[a]==TY_F32; if(pfp2>=0&&pfp2<8&&pk2b==(isf32b?TY_F32:TY_F64)){ if(pfp2==fn) same2=true; else src2=pfp2; } } } if(!same2 && src2>=0){ int fn3=fn+1; for(size_t b=a+1;b<n->arg_count;b++){ int ms4=(n->arg_mem_slots?n->arg_mem_slots[b]:0); if(ms4>0) continue; bool bf=n->arg_type_kinds&&is_float_kind(n->arg_type_kinds[b]); if(!bf) continue; if(fn3<8 && n->args[b]>=0&&n->args[b]<f->temp_count&&temp_use_count&&temp_use_count[n->args[b]]==1){ IRInst *pp3=NULL; for(int bi2=(int)ni-1;bi2>=0;bi2--){ IRInst *ppz=&f->code.items[bi2]; if(ppz->op==IR_OP_PARAM){ if(ppz->dst==n->args[b]){ pp3=ppz; break; } continue; } break; } if(pp3&&pp3->imm>=0&&(size_t)pp3->imm<pcx){ int pfp3=0; for(size_t qi3=0;qi3<(size_t)pp3->imm&&qi3<pcx;qi3++){ if(is_float_kind(param_kind(f,qi3))) pfp3++; } if(pfp3==fn) saves++; } } fn3++; } } } fn++; }
+                                        ok = (saves <= 1);
+                                    }
+                                    if (ok) fp_no_slot=true;
+                                } fp_n2++; } }
+                            }
                         }
                     }
                 }
