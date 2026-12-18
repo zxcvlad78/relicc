@@ -738,7 +738,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     long long mv = pending_imm_val;
                                     int sh = -1;
                                     if (mv > 0 && (mv & (mv - 1)) == 0) { int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k; }
-                                    if (sh > 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    shlq $%d, %%rax\n", sh); }
+                                    if (mv == 2) fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                    else if (mv == 4) fprintf(out, "    leaq (,%s,4), %%rax\n", arg_regs[other_preg]);
+                                    else if (mv == 8) fprintf(out, "    leaq (,%s,8), %%rax\n", arg_regs[other_preg]);
+                                    else if (sh > 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    shlq $%d, %%rax\n", sh); }
                                     else if (mv == 3) fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
                                     else if (mv == 5) fprintf(out, "    leaq (%s,%s,4), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
                                     else if (mv == 9) fprintf(out, "    leaq (%s,%s,8), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
