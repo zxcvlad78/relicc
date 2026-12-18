@@ -1043,7 +1043,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 else fprintf(out, "    cmpq $%lld, %s\n", cmp_imm, arg_regs[lhs_preg]);
                             }
                         }
-                        else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
+                        else if (rax_temp != rhs) {
                             int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
                             int preg = -1;
                             if (rhs_alias < 0) {
@@ -1051,9 +1051,11 @@ static void emit_func(FILE *out, IRFunc *f) {
                             }
                             if (preg >= 0) {
                                 fprintf(out, "    cmpq %s, %%rax\n", arg_regs[preg]);
-                            } else {
+                            } else if (!temp_rax_only(f, rhs, temp_use_count)) {
                                 int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
                                 fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                            } else {
+                                emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %%rax\n");
                             }
                         }
                         else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
@@ -1097,7 +1099,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (cmp_imm == 0) fprintf(out, "    testq %s, %s\n", lhs_reg, lhs_reg);
                     else fprintf(out, "    cmpq $%lld, %s\n", cmp_imm, lhs_reg);
                 }
-                else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
+                else if (rax_temp != rhs) {
                     int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
                     int preg = -1;
                     if (rhs_alias < 0) {
@@ -1105,12 +1107,14 @@ static void emit_func(FILE *out, IRFunc *f) {
                     }
                     if (preg >= 0) {
                         fprintf(out, "    cmpq %s, %s\n", arg_regs[preg], lhs_reg);
-                    } else {
+                    } else if (!temp_rax_only(f, rhs, temp_use_count)) {
                         int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
                         fprintf(out, "    cmpq %d(%%rbp), %s\n", slot_offset(rhs_slot, 0), lhs_reg);
+                    } else {
+                        emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %s\n", lhs_reg);
                     }
                 }
-                else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %s\n", lhs_reg); }
+                else { /* rax_temp == rhs */ emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %s\n", lhs_reg); }
                 const char *set = "sete";
                 switch (cmp_op) {
                     case IR_OP_EQ: set = "sete"; break;
@@ -1370,6 +1374,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     /* direct BRZ/BRNZ on live param reg (e.g. if(a) / if(a==0) lowered) */
                                     if (!cmp_reg_only && (cinst->op == IR_OP_BRZ || cinst->op == IR_OP_BRNZ) && cinst->a == tdst && ir_inst_temp_refs(cinst, tdst) == 1) {
                                         cmp_reg_only = true;
+                                    }
+                                    /* non-fused value CMP: can use live param reg directly (emitter supports reg lhs/rhs) */
+                                    if (!cmp_reg_only && is_cmp && ir_inst_temp_refs(cinst, tdst) == 1) {
+                                        bool fused_br = false;
+                                        if (ci + 1 < f->code.count) {
+                                            IRInst *binst2 = &f->code.items[ci + 1];
+                                            if ((binst2->op == IR_OP_BRZ || binst2->op == IR_OP_BRNZ) && binst2->a == cinst->dst && temp_use_count[cinst->dst] == 1) fused_br = true;
+                                        }
+                                        if (!fused_br) cmp_reg_only = true;
                                     }
                                     /* ADD/SUB/MUL with deferred imm: can use param reg directly (leaq/imulq $imm, reg, %rax) */
                                     if (!cmp_reg_only && ir_inst_temp_refs(cinst, tdst) == 1) {
