@@ -1697,12 +1697,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                         TypeKind pk = param_kind(f, (size_t)idx);
                         if (pk == TY_F32) {
                             bool keep_xmm = false;
-                            if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
-                                IRInst *ninst = &f->code.items[i+1];
-                                if (ninst->op == IR_OP_RET && ninst->a == ins->dst && ret_kind(f) == TY_F32) keep_xmm = true;
-                                if (!keep_xmm && ninst->op == IR_OP_CALL && pk == TY_F32) {
-                                    int fp_n2 = 0;
-                                    for (size_t k2=0;k2<ninst->arg_count;k2++) { int ms2=(ninst->arg_mem_slots?ninst->arg_mem_slots[k2]:0); if (ms2>0) continue; bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]); if (isf2) { if (ninst->args[k2]==ins->dst && fp_n2==fpidx && ninst->arg_type_kinds[k2]==TY_F32) keep_xmm=true; fp_n2++; } }
+                            if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1) {
+                                size_t ni = i+1; while (ni < f->code.count && f->code.items[ni].op==IR_OP_PARAM) ni++;
+                                if (ni < f->code.count) {
+                                    IRInst *ninst = &f->code.items[ni];
+                                    if (ninst->op == IR_OP_RET && ninst->a == ins->dst && ret_kind(f) == TY_F32) keep_xmm = true;
+                                    if (!keep_xmm && ninst->op == IR_OP_CALL && pk == TY_F32) {
+                                        int fp_n2 = 0;
+                                        for (size_t k2=0;k2<ninst->arg_count;k2++) { int ms2=(ninst->arg_mem_slots?ninst->arg_mem_slots[k2]:0); if (ms2>0) continue; bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]); if (isf2) { if (ninst->args[k2]==ins->dst && fp_n2 < 8 && ninst->arg_type_kinds[k2]==TY_F32) {
+                                            bool same = (fp_n2 == fpidx);
+                                            bool ok = same;
+                                            if (!ok) {
+                                                int saves = 0; int fn=0;
+                                                for (size_t a=0;a<ninst->arg_count;a++){ int ms3=(ninst->arg_mem_slots?ninst->arg_mem_slots[a]:0); if(ms3>0) continue; bool af=ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[a]); if(!af) continue; if(fn<8){ bool same2=false; int src2=-1; if(ninst->args[a]>=0&&ninst->args[a]<f->temp_count&&temp_use_count&&temp_use_count[ninst->args[a]]==1){ IRInst *pp2=NULL; for(int bi=(int)ni-1;bi>=0;bi--){ IRInst *ppx=&f->code.items[bi]; if(ppx->op==IR_OP_PARAM){ if(ppx->dst==ninst->args[a]){ pp2=ppx; break; } continue; } break; } if(pp2&&pp2->imm>=0&&(size_t)pp2->imm<pc){ int pfp2=param_fp[(size_t)pp2->imm]; TypeKind pk2b=param_kind(f,(size_t)pp2->imm); bool isf32b=ninst->arg_type_kinds[a]==TY_F32; if(pfp2>=0&&pfp2<8&&pk2b==(isf32b?TY_F32:TY_F64)){ if(pfp2==fn) same2=true; else src2=pfp2; } } } if(!same2 && src2>=0){ int fn3=fn+1; for(size_t b=a+1;b<ninst->arg_count;b++){ int ms4=(ninst->arg_mem_slots?ninst->arg_mem_slots[b]:0); if(ms4>0) continue; bool bf=ninst->arg_type_kinds&&is_float_kind(ninst->arg_type_kinds[b]); if(!bf) continue; if(fn3<8 && ninst->args[b]>=0&&ninst->args[b]<f->temp_count&&temp_use_count&&temp_use_count[ninst->args[b]]==1){ IRInst *pp3=NULL; for(int bi2=(int)ni-1;bi2>=0;bi2--){ IRInst *ppz=&f->code.items[bi2]; if(ppz->op==IR_OP_PARAM){ if(ppz->dst==ninst->args[b]){ pp3=ppz; break; } continue; } break; } if(pp3&&pp3->imm>=0&&(size_t)pp3->imm<pc){ int pfp3=param_fp[(size_t)pp3->imm]; if(pfp3==fn) saves++; } } fn3++; } } } fn++; }
+                                                ok = (saves <= 1);
+                                            }
+                                            if (ok) keep_xmm=true;
+                                        } fp_n2++; } }
+                                    }
                                 }
                             }
                             if (!keep_xmm) {
@@ -1717,12 +1729,26 @@ static void emit_func(FILE *out, IRFunc *f) {
                         } else {
                             if (fp_live[fpidx]) {
                                 bool keep_xmm = false;
-                                if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
-                                    IRInst *ninst = &f->code.items[i+1];
-                                    if (ninst->op == IR_OP_RET && ninst->a == ins->dst && ret_kind(f) == TY_F64 && pk == TY_F64) keep_xmm = true;
-                                    if (!keep_xmm && ninst->op == IR_OP_CALL && pk == TY_F64) {
-                                        int fp_n2 = 0;
-                                        for (size_t k2=0;k2<ninst->arg_count;k2++) { int ms2=(ninst->arg_mem_slots?ninst->arg_mem_slots[k2]:0); if (ms2>0) continue; bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]); if (isf2) { if (ninst->args[k2]==ins->dst && fp_n2==fpidx && ninst->arg_type_kinds[k2]==TY_F64) keep_xmm=true; fp_n2++; } }
+                                if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1) {
+                                    size_t ni = i+1; while (ni < f->code.count && f->code.items[ni].op==IR_OP_PARAM) ni++;
+                                    if (ni < f->code.count) {
+                                        IRInst *ninst = &f->code.items[ni];
+                                        if (ninst->op == IR_OP_RET && ninst->a == ins->dst && ret_kind(f) == TY_F64 && pk == TY_F64) keep_xmm = true;
+                                        if (!keep_xmm && ninst->op == IR_OP_CALL && pk == TY_F64) {
+                                            int fp_n2 = 0;
+                                            for (size_t k2=0;k2<ninst->arg_count;k2++) { int ms2=(ninst->arg_mem_slots?ninst->arg_mem_slots[k2]:0); if (ms2>0) continue; bool isf2 = ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[k2]); if (isf2) { if (ninst->args[k2]==ins->dst && fp_n2 < 8 && ninst->arg_type_kinds[k2]==TY_F64) {
+                                                /* allow if same reg, or if at most 1 save needed overall */
+                                                bool same = (fp_n2 == fpidx);
+                                                bool ok = same;
+                                                if (!ok) {
+                                                    /* count saves needed */
+                                                    int saves = 0; int fn=0;
+                                                    for (size_t a=0;a<ninst->arg_count;a++){ int ms3=(ninst->arg_mem_slots?ninst->arg_mem_slots[a]:0); if(ms3>0) continue; bool af=ninst->arg_type_kinds && is_float_kind(ninst->arg_type_kinds[a]); if(!af) continue; if(fn<8){ bool same2=false; int src2=-1; if(ninst->args[a]>=0&&ninst->args[a]<f->temp_count&&temp_use_count&&temp_use_count[ninst->args[a]]==1){ IRInst *pp2=NULL; for(int bi=(int)ni-1;bi>=0;bi--){ IRInst *ppx=&f->code.items[bi]; if(ppx->op==IR_OP_PARAM){ if(ppx->dst==ninst->args[a]){ pp2=ppx; break; } continue; } break; } if(pp2&&pp2->imm>=0&&(size_t)pp2->imm<pc){ int pfp2=param_fp[(size_t)pp2->imm]; TypeKind pk2b=param_kind(f,(size_t)pp2->imm); bool isf32b=ninst->arg_type_kinds[a]==TY_F32; if(pfp2>=0&&pfp2<8&&pk2b==(isf32b?TY_F32:TY_F64)){ if(pfp2==fn) same2=true; else src2=pfp2; } } } if(!same2 && src2>=0){ int fn3=fn+1; for(size_t b=a+1;b<ninst->arg_count;b++){ int ms4=(ninst->arg_mem_slots?ninst->arg_mem_slots[b]:0); if(ms4>0) continue; bool bf=ninst->arg_type_kinds&&is_float_kind(ninst->arg_type_kinds[b]); if(!bf) continue; if(fn3<8 && ninst->args[b]>=0&&ninst->args[b]<f->temp_count&&temp_use_count&&temp_use_count[ninst->args[b]]==1){ IRInst *pp3=NULL; for(int bi2=(int)ni-1;bi2>=0;bi2--){ IRInst *ppz=&f->code.items[bi2]; if(ppz->op==IR_OP_PARAM){ if(ppz->dst==ninst->args[b]){ pp3=ppz; break; } continue; } break; } if(pp3&&pp3->imm>=0&&(size_t)pp3->imm<pc){ int pfp3=param_fp[(size_t)pp3->imm]; if(pfp3==fn) saves++; } } fn3++; } } } fn++; }
+                                                    ok = (saves <= 1);
+                                                }
+                                                if (ok) keep_xmm=true;
+                                            } fp_n2++; } }
+                                        }
                                     }
                                 }
                                 if (!keep_xmm) {
@@ -2053,6 +2079,8 @@ static void emit_func(FILE *out, IRFunc *f) {
                 /* register args */
                 gp_n = 0; fp_n = 0;
                 bool gp_clobbered[6] = {false,false,false,false,false,false};
+                bool fp_saved_to8[8]; for(int _j=0;_j<8;_j++) fp_saved_to8[_j]=false;
+                bool xmm8_busy = false;
                 for (size_t k = 0; k < n; k++) {
                     int ms = (ins->arg_mem_slots ? ins->arg_mem_slots[k] : 0);
                     if (ms > 0) continue; /* MEMORY: no registers */
@@ -2061,20 +2089,41 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (fp_n < 8) {
                             bool isf32 = ins->arg_type_kinds && ins->arg_type_kinds[k] == TY_F32;
                             bool same_fp_param = false;
-                            if (ins->args[k] >= 0 && ins->args[k] < f->temp_count && temp_use_count && temp_use_count[ins->args[k]] == 1 && i > 0) {
-                                IRInst *prevp = &f->code.items[i-1];
-                                if (prevp->op == IR_OP_PARAM && prevp->dst == ins->args[k] && prevp->imm >= 0 && (size_t)prevp->imm < pc) {
+                            int fp_param_src = -1;
+                            if (ins->args[k] >= 0 && ins->args[k] < f->temp_count && temp_use_count && temp_use_count[ins->args[k]] == 1) {
+                                IRInst *prevp = NULL;
+                                for (int bi = (int)i-1; bi >= 0; bi--) { IRInst *pp=&f->code.items[bi]; if (pp->op==IR_OP_PARAM) { if (pp->dst==ins->args[k]) { prevp=pp; break; } continue; } break; }
+                                if (prevp && prevp->imm >= 0 && (size_t)prevp->imm < pc) {
                                     int pfp = param_fp[(size_t)prevp->imm];
                                     TypeKind pk2 = param_kind(f, (size_t)prevp->imm);
-                                    if (pfp == fp_n && pk2 == (isf32 ? TY_F32 : TY_F64)) same_fp_param = true;
+                                    if (pfp >= 0 && pfp < 8 && pk2 == (isf32 ? TY_F32 : TY_F64)) {
+                                        if (pfp == fp_n) same_fp_param = true;
+                                        else fp_param_src = pfp;
+                                    }
                                 }
                             }
                             if (!same_fp_param) {
-                                if (isf32) {
-                                    fprintf(out, "    movsd %d(%%rbp), %%xmm%d\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), 0), fp_n);
-                                    fprintf(out, "    cvtsd2ss %%xmm%d, %%xmm%d\n", fp_n, fp_n);
-                                } else {
-                                    fprintf(out, "    movsd %d(%%rbp), %%xmm%d\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), 0), fp_n);
+                                bool did_reg_forward = false;
+                                if (fp_param_src >= 0) {
+                                    /* reg-to-reg forward; save target if a later arg still needs it */
+                                    bool need_save = false;
+                                    int fp_n3 = fp_n + 1;
+                                    for (size_t k3=k+1;k3<n;k3++) { int ms3=(ins->arg_mem_slots?ins->arg_mem_slots[k3]:0); if(ms3>0) continue; bool isf3=ins->arg_type_kinds && is_float_kind(ins->arg_type_kinds[k3]); if(isf3){ if(fp_n3<8 && ins->args[k3]>=0 && ins->args[k3]<f->temp_count && temp_use_count && temp_use_count[ins->args[k3]]==1){ IRInst *pp2=NULL; for(int bi2=(int)i-1;bi2>=0;bi2--){ IRInst *ppx=&f->code.items[bi2]; if(ppx->op==IR_OP_PARAM){ if(ppx->dst==ins->args[k3]){ pp2=ppx; break; } continue; } break; } if(pp2 && pp2->imm>=0 && (size_t)pp2->imm<pc){ int pfp3=param_fp[(size_t)pp2->imm]; if(pfp3==fp_n && !fp_saved_to8[fp_n]) need_save=true; } } fp_n3++; } }
+                                    if (!need_save || !xmm8_busy) {
+                                        if (need_save) { fprintf(out, "    movsd %%xmm%d, %%xmm8\n", fp_n); fp_saved_to8[fp_n]=true; xmm8_busy=true; }
+                                        int actual_src = (fp_saved_to8[fp_param_src] ? 8 : fp_param_src);
+                                        if (isf32) fprintf(out, "    movss %%xmm%d, %%xmm%d\n", actual_src, fp_n);
+                                        else fprintf(out, "    movsd %%xmm%d, %%xmm%d\n", actual_src, fp_n);
+                                        did_reg_forward = true;
+                                    }
+                                }
+                                if (!did_reg_forward) {
+                                    if (isf32) {
+                                        fprintf(out, "    movsd %d(%%rbp), %%xmm%d\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), 0), fp_n);
+                                        fprintf(out, "    cvtsd2ss %%xmm%d, %%xmm%d\n", fp_n, fp_n);
+                                    } else {
+                                        fprintf(out, "    movsd %d(%%rbp), %%xmm%d\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->args[k]), 0), fp_n);
+                                    }
                                 }
                             }
                         }
