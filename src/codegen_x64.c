@@ -809,10 +809,22 @@ static void emit_func(FILE *out, IRFunc *f) {
                 }
                 if (comm && rax_temp == rhs && rax_temp != lhs) { lhs = ins->b; rhs = ins->a; }
                 if (lhs == rhs && (ins->op == IR_OP_ADD || ins->op == IR_OP_MUL)) {
-                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                    if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %%rax\n");
-                    else fprintf(out, "    imulq %%rax, %%rax\n");
-                    emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                    int self_preg = -1;
+                    if (ins->op == IR_OP_ADD && rax_temp != lhs && lhs >= 0 && lhs < f->temp_count) {
+                        int la = (temp_alias_local && temp_alias_local[lhs] >= 0) ? temp_alias_local[lhs] : -1;
+                        if (la < 0) {
+                            for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==lhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) self_preg=gpi; break; } }
+                        }
+                    }
+                    if (self_preg >= 0) {
+                        fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[self_preg], arg_regs[self_preg]);
+                        emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                    } else {
+                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                        if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %%rax\n");
+                        else fprintf(out, "    imulq %%rax, %%rax\n");
+                        emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                    }
                 } else {
                     int lhs_preg2b = -1; int rhs_preg2b = -1;
                     if (ins->op == IR_OP_ADD && rax_temp != lhs && rax_temp != rhs) {
@@ -1347,7 +1359,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 }
                             }
                             bool cmp_reg_only = false;
-                            if (!call_same_reg && gp_live[gpidx] && temp_use_count && tdst>=0 && tdst<f->temp_count && temp_use_count[tdst] == 1) {
+                            if (!call_same_reg && gp_live[gpidx] && temp_use_count && tdst>=0 && tdst<f->temp_count && (temp_use_count[tdst] == 1 || temp_use_count[tdst] == 2)) {
                                 IRInst *cinst = ninst;
                                 size_t ci = i + 1;
                                 /* look through a deferred IMM (IMM won't clobber param reg) */
@@ -1405,6 +1417,10 @@ static void emit_func(FILE *out, IRFunc *f) {
                                             (void)other;
                                             if (ok) cmp_reg_only = true;
                                         }
+                                    }
+                                    /* self ADD/MUL on live GP param reg: can emit leaq (reg,reg), %rax */
+                                    if (!cmp_reg_only && temp_use_count[tdst] == 2 && ir_inst_temp_refs(cinst, tdst) == 2 && cinst->a == tdst && cinst->b == tdst && (cinst->op == IR_OP_ADD || cinst->op == IR_OP_MUL)) {
+                                        cmp_reg_only = true;
                                     }
                                 }
                             }
