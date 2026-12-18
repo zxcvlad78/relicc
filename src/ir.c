@@ -2802,6 +2802,8 @@ static Type resolve_type_simple(FuncDecl *decl, TypeRef ref, Type *type_args, si
     if (name_is3(ref.name,ref.name_len,"u64")) return type_int_unsigned(64);
     if (name_is3(ref.name,ref.name_len,"isize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_ISIZE; t.name="isize"; t.name_len=5; return t; }
     if (name_is3(ref.name,ref.name_len,"usize")) { Type t; memset(&t,0,sizeof(t)); t.kind=TY_USIZE; t.name="usize"; t.name_len=5; return t; }
+    if (name_is3(ref.name,ref.name_len,"f32")) return type_f32();
+    if (name_is3(ref.name,ref.name_len,"f64")) return type_f64();
     return type_struct(ref.name, ref.name_len);
 }
 

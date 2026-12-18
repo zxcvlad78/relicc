@@ -139,7 +139,11 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
                             if (f->code.items[k].op == IR_OP_LABEL && f->code.items[k].label && strcmp(f->code.items[k].label, br->label)==0) {
                                 size_t j=k+1;
                                 while (j < f->code.count && f->code.items[j].op == IR_OP_LABEL) j++;
-                                if (j < f->code.count && f->code.items[j].op == IR_OP_RET && f->code.items[j].a == temp) ok = true;
+                                if (j < f->code.count && f->code.items[j].op == IR_OP_RET && f->code.items[j].a == temp) {
+                                    bool is_fret = (f->decl && !f->decl->ret_type.is_ptr && f->decl->ret_type.name &&
+                                        f->decl->ret_type.name_len==3 && (memcmp(f->decl->ret_type.name,"f32",3)==0 || memcmp(f->decl->ret_type.name,"f64",3)==0));
+                                    if (!is_fret) ok = true;
+                                }
                                 break;
                             }
                         }
@@ -150,7 +154,12 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
         }
         return false; /* all remaining uses must be in this instruction */
     }
-    if (next->op == IR_OP_RET && next->a == temp) return true;
+    if (next->op == IR_OP_RET && next->a == temp) {
+        if (f->decl && !f->decl->ret_type.is_ptr && f->decl->ret_type.name &&
+            f->decl->ret_type.name_len==3 && (memcmp(f->decl->ret_type.name,"f32",3)==0 || memcmp(f->decl->ret_type.name,"f64",3)==0))
+            return false;
+        return true;
+    }
     if ((next->op == IR_OP_BRZ || next->op == IR_OP_BRNZ) && next->a == temp) return true;
     if (next->op == IR_OP_STORE_LOCAL && next->b == temp) return true;
     /* binary/unary ops that will load/keep this temp in rax immediately */
