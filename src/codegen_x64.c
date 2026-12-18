@@ -1663,7 +1663,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                         TypeKind pk = param_kind(f, (size_t)idx);
                         if (pk == TY_F32) {
                             if (fp_live[fpidx]) {
-                                fprintf(out, "    movss %%xmm%d, %%xmm0\n", fpidx);
+                                if (fpidx != 0) fprintf(out, "    movss %%xmm%d, %%xmm0\n", fpidx);
                             } else {
                                 fprintf(out, "    movss %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
                             }
@@ -1671,11 +1671,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                             fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                         } else {
                             if (fp_live[fpidx]) {
-                                fprintf(out, "    movsd %%xmm%d, %%xmm0\n", fpidx);
+                                if (fpidx == 0) {
+                                    fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
+                                } else {
+                                    fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", fpidx, slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
+                                }
                             } else {
                                 fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(xmm_base + fpidx, 0));
+                                fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                             }
-                            fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                         }
                     } else {
                         fprintf(out, "    movq $0, %%rax\n");
