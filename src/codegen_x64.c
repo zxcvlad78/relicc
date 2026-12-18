@@ -817,8 +817,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     bool fused_lea = false;
                                     if ((mv==2||mv==3||mv==4||mv==5||mv==8||mv==9) && temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
                                         IRInst *nadd = &f->code.items[i+1];
-                                        if (nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
-                                            int other_add = (nadd->a == ins->dst) ? nadd->b : nadd->a;
+                                        if ((nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) ||
+                                            (nadd->op == IR_OP_SUB && nadd->a == ins->dst)) {
+                                            int other_add = (nadd->op == IR_OP_ADD) ? ((nadd->a == ins->dst) ? nadd->b : nadd->a) : nadd->b;
                                             int other_add_preg = -1;
                                             if (other_add >= 0 && other_add < f->temp_count) {
                                                 int oa = (temp_alias_local && temp_alias_local[other_add] >= 0) ? temp_alias_local[other_add] : -1;
@@ -827,15 +828,35 @@ static void emit_func(FILE *out, IRFunc *f) {
                                                 }
                                             }
                                             if (other_add_preg >= 0) {
-                                                const char *base = arg_regs[other_add_preg];
-                                                const char *idxr = arg_regs[other_preg];
-                                                int scale = (int)mv;
-                                                fprintf(out, "    leaq (%s,%s,%d), %%rax\n", base, idxr, scale);
-                                                pending_imm_temp = -1;
-                                                emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
-                                                i++; /* skip ADD */
-                                                fused_lea = true;
-                                                break; /* break switch (handled) */
+                                                if (nadd->op == IR_OP_ADD) {
+                                                    const char *base = arg_regs[other_add_preg];
+                                                    const char *idxr = arg_regs[other_preg];
+                                                    int scale = (int)mv;
+                                                    fprintf(out, "    leaq (%s,%s,%d), %%rax\n", base, idxr, scale);
+                                                    pending_imm_temp = -1;
+                                                    emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
+                                                    i++; /* skip ADD */
+                                                    fused_lea = true;
+                                                    break; /* break switch (handled) */
+                                                } else if (other_add_preg == other_preg) {
+                                                    /* mul(param,scale) - param => param*(scale-1) */
+                                                    int scale2 = (int)mv - 1;
+                                                    bool ok2 = true;
+                                                    if (scale2 == 1) fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]);
+                                                    else if (scale2 == 2) fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale2 == 3) fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale2 == 4) fprintf(out, "    leaq (,%s,4), %%rax\n", arg_regs[other_preg]);
+                                                    else if (scale2 == 5) fprintf(out, "    leaq (%s,%s,4), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale2 == 8) fprintf(out, "    leaq (,%s,8), %%rax\n", arg_regs[other_preg]);
+                                                    else ok2 = false;
+                                                    if (ok2) {
+                                                        pending_imm_temp = -1;
+                                                        emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
+                                                        i++; /* skip SUB */
+                                                        fused_lea = true;
+                                                        break;
+                                                    }
+                                                }
                                             }
                                         }
                                         /* fuse mul(param,scale) + imm/add -> lea disp(base,index,scale) */
