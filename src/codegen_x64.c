@@ -731,9 +731,38 @@ static void emit_func(FILE *out, IRFunc *f) {
                             }
                             if (other_preg >= 0 && rax_temp != other) {
                                 if (ins->op == IR_OP_ADD) {
-                                    if (pending_imm_val >= (long long)-2147483648LL && pending_imm_val <= 2147483647LL)
-                                        fprintf(out, "    leaq %lld(%s), %%rax\n", pending_imm_val, arg_regs[other_preg]);
-                                    else { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val); }
+                                    bool fused_add_mul = false;
+                                    /* fuse add(param,imm1) + mul(result,imm2) -> lea scaled */
+                                    if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
+                                        IRInst *nimm = &f->code.items[i+1];
+                                        IRInst *nmul = &f->code.items[i+2];
+                                        if (nimm->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nmul->op == IR_OP_MUL && (nmul->a == ins->dst || nmul->b == ins->dst)) {
+                                            int mul_imm_temp = (nmul->a == ins->dst) ? nmul->b : nmul->a;
+                                            if (mul_imm_temp == nimm->dst) {
+                                                long long mv2 = nimm->imm;
+                                                long long disp = pending_imm_val * mv2;
+                                                if (disp >= (long long)-2147483648LL && disp <= 2147483647LL) {
+                                                    if (mv2 == 2) { fprintf(out, "    leaq %lld(%s,%s), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]); fused_add_mul = true; }
+                                                    else if (mv2 == 4) { fprintf(out, "    leaq %lld(,%s,4), %%rax\n", disp, arg_regs[other_preg]); fused_add_mul = true; }
+                                                    else if (mv2 == 8) { fprintf(out, "    leaq %lld(,%s,8), %%rax\n", disp, arg_regs[other_preg]); fused_add_mul = true; }
+                                                    else if (mv2 == 3) { fprintf(out, "    leaq %lld(%s,%s,2), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]); fused_add_mul = true; }
+                                                    else if (mv2 == 5) { fprintf(out, "    leaq %lld(%s,%s,4), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]); fused_add_mul = true; }
+                                                    else if (mv2 == 9) { fprintf(out, "    leaq %lld(%s,%s,8), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]); fused_add_mul = true; }
+                                                    if (fused_add_mul) {
+                                                        pending_imm_temp = -1;
+                                                        emit_store_temp(out, f, "%rax", nmul->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
+                                                        i += 2; /* skip IMM + MUL */
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!fused_add_mul) {
+                                        if (pending_imm_val >= (long long)-2147483648LL && pending_imm_val <= 2147483647LL)
+                                            fprintf(out, "    leaq %lld(%s), %%rax\n", pending_imm_val, arg_regs[other_preg]);
+                                        else { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val); }
+                                    }
                                 } else {
                                     long long mv = pending_imm_val;
                                     int sh = -1;
