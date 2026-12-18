@@ -738,16 +738,44 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     long long mv = pending_imm_val;
                                     int sh = -1;
                                     if (mv > 0 && (mv & (mv - 1)) == 0) { int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k; }
-                                    if (mv == 2) fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
-                                    else if (mv == 4) fprintf(out, "    leaq (,%s,4), %%rax\n", arg_regs[other_preg]);
-                                    else if (mv == 8) fprintf(out, "    leaq (,%s,8), %%rax\n", arg_regs[other_preg]);
-                                    else if (sh > 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    shlq $%d, %%rax\n", sh); }
-                                    else if (mv == 3) fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
-                                    else if (mv == 5) fprintf(out, "    leaq (%s,%s,4), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
-                                    else if (mv == 9) fprintf(out, "    leaq (%s,%s,8), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
-                                    else if (mv == 1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); }
-                                    else if (mv == -1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    negq %%rax\n"); }
-                                    else { fprintf(out, "    imulq $%lld, %s, %%rax\n", pending_imm_val, arg_regs[other_preg]); }
+                                    /* fuse mul(param,scale) + add(other_param, result) -> lea (other, param, scale) */
+                                    bool fused_lea = false;
+                                    if ((mv==2||mv==3||mv==4||mv==5||mv==8||mv==9) && temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
+                                        IRInst *nadd = &f->code.items[i+1];
+                                        if (nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
+                                            int other_add = (nadd->a == ins->dst) ? nadd->b : nadd->a;
+                                            int other_add_preg = -1;
+                                            if (other_add >= 0 && other_add < f->temp_count) {
+                                                int oa = (temp_alias_local && temp_alias_local[other_add] >= 0) ? temp_alias_local[other_add] : -1;
+                                                if (oa < 0) {
+                                                    for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==other_add) { int gpi2=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi2>=0 && gpi2<6 && gp_live[gpi2]) other_add_preg=gpi2; break; } }
+                                                }
+                                            }
+                                            if (other_add_preg >= 0) {
+                                                const char *base = arg_regs[other_add_preg];
+                                                const char *idxr = arg_regs[other_preg];
+                                                int scale = (int)mv;
+                                                fprintf(out, "    leaq (%s,%s,%d), %%rax\n", base, idxr, scale);
+                                                pending_imm_temp = -1;
+                                                emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
+                                                i++; /* skip ADD */
+                                                fused_lea = true;
+                                                break; /* break switch (handled) */
+                                            }
+                                        }
+                                    }
+                                    if (!fused_lea) {
+                                        if (mv == 2) fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                        else if (mv == 4) fprintf(out, "    leaq (,%s,4), %%rax\n", arg_regs[other_preg]);
+                                        else if (mv == 8) fprintf(out, "    leaq (,%s,8), %%rax\n", arg_regs[other_preg]);
+                                        else if (sh > 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    shlq $%d, %%rax\n", sh); }
+                                        else if (mv == 3) fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                        else if (mv == 5) fprintf(out, "    leaq (%s,%s,4), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                        else if (mv == 9) fprintf(out, "    leaq (%s,%s,8), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                        else if (mv == 1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); }
+                                        else if (mv == -1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    negq %%rax\n"); }
+                                        else { fprintf(out, "    imulq $%lld, %s, %%rax\n", pending_imm_val, arg_regs[other_preg]); }
+                                    }
                                 }
                             } else {
                                 emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
