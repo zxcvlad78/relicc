@@ -4471,6 +4471,23 @@ static void ir_const_fold_simple(IRFunc *f) {
             ins->a = def_a_a; ins->b = def_a_b;
         }
     }
+    /* fold neg(x) ==/!= neg(y) -> x ==/!= y */
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins=&f->code.items[i];
+        if (ins->op != IR_OP_EQ && ins->op != IR_OP_NE) continue;
+        int a=ins->a, b=ins->b;
+        if (a<0||a>=f->temp_count||b<0||b>=f->temp_count) continue;
+        int def_op_a=-1, def_a_a=-1, def_cnt_a=0;
+        int def_op_b=-1, def_a_b=-1, def_cnt_b=0;
+        for (size_t j=0;j<f->code.count;j++) {
+            IRInst *d=&f->code.items[j];
+            if (d->dst==a){def_op_a=(int)d->op; def_a_a=d->a; def_cnt_a++;}
+            if (d->dst==b){def_op_b=(int)d->op; def_a_b=d->a; def_cnt_b++;}
+        }
+        if (def_cnt_a==1 && def_cnt_b==1 && def_op_a==IR_OP_NEG && def_op_b==IR_OP_NEG && def_a_a>=0 && def_a_b>=0) {
+            ins->a = def_a_a; ins->b = def_a_b;
+        }
+    }
     free(is_bool_temp);
     free(ival); free(is_i); free(fval); free(is_f);
 }
