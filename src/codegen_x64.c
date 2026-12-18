@@ -976,7 +976,27 @@ static void emit_func(FILE *out, IRFunc *f) {
                     }
                     if (self_preg >= 0) {
                         bool fused_self = false;
-                        if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
+                        /* fuse self-add + add(param) -> lea (other,self,2) */
+                        if (!fused_self && temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
+                            IRInst *naddp = &f->code.items[i+1];
+                            if (naddp->op == IR_OP_ADD && (naddp->a == ins->dst || naddp->b == ins->dst)) {
+                                int other_add = (naddp->a == ins->dst) ? naddp->b : naddp->a;
+                                int other_add_preg = -1;
+                                if (other_add >= 0 && other_add < f->temp_count) {
+                                    int oa = (temp_alias_local && temp_alias_local[other_add] >= 0) ? temp_alias_local[other_add] : -1;
+                                    if (oa < 0) {
+                                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==other_add) { int gpi2=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi2>=0 && gpi2<6 && gp_live[gpi2]) other_add_preg=gpi2; break; } }
+                                    }
+                                }
+                                if (other_add_preg >= 0) {
+                                    fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_add_preg], arg_regs[self_preg]);
+                                    emit_store_temp(out, f, "%rax", naddp->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
+                                    i++;
+                                    fused_self = true;
+                                }
+                            }
+                        }
+                        if (!fused_self && temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
                             IRInst *nimm = &f->code.items[i+1];
                             IRInst *nadd = &f->code.items[i+2];
                             if (nimm->op == IR_OP_IMM && nimm->dst >= 0 && nimm->dst < f->temp_count && temp_use_count[nimm->dst] == 1 && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL) {
