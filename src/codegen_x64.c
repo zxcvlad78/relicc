@@ -796,10 +796,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                                         if (!fused_lea && i+2 < f->code.count) {
                                             IRInst *nimm2 = &f->code.items[i+1];
                                             IRInst *nadd2 = &f->code.items[i+2];
-                                            if (nimm2->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nadd2->op == IR_OP_ADD && (nadd2->a == ins->dst || nadd2->b == ins->dst)) {
-                                                int add_imm_temp2 = (nadd2->a == ins->dst) ? nadd2->b : nadd2->a;
-                                                if (add_imm_temp2 == nimm2->dst && nimm2->imm >= (long long)-2147483648LL && nimm2->imm <= 2147483647LL) {
-                                                    long long disp = nimm2->imm;
+                                            if (nimm2->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nimm2->imm >= (long long)-2147483648LL && nimm2->imm <= 2147483647LL) {
+                                                bool is_add = (nadd2->op == IR_OP_ADD && (nadd2->a == ins->dst || nadd2->b == ins->dst));
+                                                bool is_sub = (nadd2->op == IR_OP_SUB && nadd2->a == ins->dst && nadd2->b == nimm2->dst);
+                                                int add_imm_temp2 = is_add ? ((nadd2->a == ins->dst) ? nadd2->b : nadd2->a) : -1;
+                                                long long disp = 0;
+                                                bool ok_disp = false;
+                                                if (is_add && add_imm_temp2 == nimm2->dst) { disp = nimm2->imm; ok_disp = true; }
+                                                else if (is_sub) { disp = -nimm2->imm; ok_disp = (disp >= (long long)-2147483648LL && disp <= 2147483647LL); }
+                                                if (ok_disp) {
                                                     int scale = (int)mv;
                                                     bool ok2 = true;
                                                     if (scale == 4 || scale == 8) fprintf(out, "    leaq %lld(,%s,%d), %%rax\n", disp, arg_regs[other_preg], scale);
@@ -907,10 +912,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
                             IRInst *nimm = &f->code.items[i+1];
                             IRInst *nadd = &f->code.items[i+2];
-                            if (nimm->op == IR_OP_IMM && nimm->dst >= 0 && nimm->dst < f->temp_count && temp_use_count[nimm->dst] == 1 && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL && nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
-                                int add_imm_temp = (nadd->a == ins->dst) ? nadd->b : nadd->a;
-                                if (add_imm_temp == nimm->dst) {
-                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", nimm->imm, arg_regs[self_preg], arg_regs[self_preg]);
+                            if (nimm->op == IR_OP_IMM && nimm->dst >= 0 && nimm->dst < f->temp_count && temp_use_count[nimm->dst] == 1 && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL) {
+                                bool is_add = (nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst));
+                                bool is_sub = (nadd->op == IR_OP_SUB && nadd->a == ins->dst && nadd->b == nimm->dst);
+                                int add_imm_temp = is_add ? ((nadd->a == ins->dst) ? nadd->b : nadd->a) : -1;
+                                long long disp = 0; bool ok_disp = false;
+                                if (is_add && add_imm_temp == nimm->dst) { disp = nimm->imm; ok_disp = true; }
+                                else if (is_sub) { disp = -nimm->imm; ok_disp = (disp >= (long long)-2147483648LL && disp <= 2147483647LL); }
+                                if (ok_disp) {
+                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", disp, arg_regs[self_preg], arg_regs[self_preg]);
                                     emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
                                     i += 2;
                                     fused_self = true;
@@ -940,10 +950,15 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
                             IRInst *nimm = &f->code.items[i+1];
                             IRInst *nadd = &f->code.items[i+2];
-                            if (nimm->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
-                                int add_imm_temp = (nadd->a == ins->dst) ? nadd->b : nadd->a;
-                                if (add_imm_temp == nimm->dst && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL) {
-                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", nimm->imm, arg_regs[lhs_preg2b], arg_regs[rhs_preg2b]);
+                            if (nimm->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL) {
+                                bool is_add = (nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst));
+                                bool is_sub = (nadd->op == IR_OP_SUB && nadd->a == ins->dst && nadd->b == nimm->dst);
+                                int add_imm_temp = is_add ? ((nadd->a == ins->dst) ? nadd->b : nadd->a) : -1;
+                                long long disp = 0; bool ok_disp = false;
+                                if (is_add && add_imm_temp == nimm->dst) { disp = nimm->imm; ok_disp = true; }
+                                else if (is_sub) { disp = -nimm->imm; ok_disp = (disp >= (long long)-2147483648LL && disp <= 2147483647LL); }
+                                if (ok_disp) {
+                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", disp, arg_regs[lhs_preg2b], arg_regs[rhs_preg2b]);
                                     emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
                                     i += 2;
                                     fused_disp = true;
