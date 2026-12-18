@@ -792,6 +792,32 @@ static void emit_func(FILE *out, IRFunc *f) {
                                                 break; /* break switch (handled) */
                                             }
                                         }
+                                        /* fuse mul(param,scale) + imm/add -> lea disp(base,index,scale) */
+                                        if (!fused_lea && i+2 < f->code.count) {
+                                            IRInst *nimm2 = &f->code.items[i+1];
+                                            IRInst *nadd2 = &f->code.items[i+2];
+                                            if (nimm2->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nadd2->op == IR_OP_ADD && (nadd2->a == ins->dst || nadd2->b == ins->dst)) {
+                                                int add_imm_temp2 = (nadd2->a == ins->dst) ? nadd2->b : nadd2->a;
+                                                if (add_imm_temp2 == nimm2->dst && nimm2->imm >= (long long)-2147483648LL && nimm2->imm <= 2147483647LL) {
+                                                    long long disp = nimm2->imm;
+                                                    int scale = (int)mv;
+                                                    bool ok2 = true;
+                                                    if (scale == 4 || scale == 8) fprintf(out, "    leaq %lld(,%s,%d), %%rax\n", disp, arg_regs[other_preg], scale);
+                                                    else if (scale == 2) fprintf(out, "    leaq %lld(%s,%s), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale == 3) fprintf(out, "    leaq %lld(%s,%s,2), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale == 5) fprintf(out, "    leaq %lld(%s,%s,4), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else if (scale == 9) fprintf(out, "    leaq %lld(%s,%s,8), %%rax\n", disp, arg_regs[other_preg], arg_regs[other_preg]);
+                                                    else ok2 = false;
+                                                    if (ok2) {
+                                                        pending_imm_temp = -1;
+                                                        emit_store_temp(out, f, "%rax", nadd2->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
+                                                        i += 2;
+                                                        fused_lea = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     if (!fused_lea) {
                                         if (mv == 2) fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
