@@ -903,8 +903,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                         }
                     }
                     if (self_preg >= 0) {
-                        fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[self_preg], arg_regs[self_preg]);
-                        emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        bool fused_self = false;
+                        if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
+                            IRInst *nimm = &f->code.items[i+1];
+                            IRInst *nadd = &f->code.items[i+2];
+                            if (nimm->op == IR_OP_IMM && nimm->dst >= 0 && nimm->dst < f->temp_count && temp_use_count[nimm->dst] == 1 && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL && nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
+                                int add_imm_temp = (nadd->a == ins->dst) ? nadd->b : nadd->a;
+                                if (add_imm_temp == nimm->dst) {
+                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", nimm->imm, arg_regs[self_preg], arg_regs[self_preg]);
+                                    emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
+                                    i += 2;
+                                    fused_self = true;
+                                }
+                            }
+                        }
+                        if (!fused_self) {
+                            fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[self_preg], arg_regs[self_preg]);
+                            emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        }
                     } else {
                         emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
                         if (ins->op == IR_OP_ADD) fprintf(out, "    addq %%rax, %%rax\n");
