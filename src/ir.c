@@ -4440,6 +4440,20 @@ static void ir_const_fold_simple(IRFunc *f) {
             if(ins->op==IR_OP_NOT){ ins->op=IR_OP_IMM; ins->imm=~ival[ins->a]; ins->a=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
         }
     }
+    /* fold double-not on bool: not(not(x)) -> mov x */
+    if (is_bool_temp) {
+        for (size_t i=0;i<f->code.count;i++) {
+            IRInst *ins=&f->code.items[i];
+            if (ins->op != IR_OP_NOT) continue;
+            int src = ins->a;
+            if (src < 0 || src >= f->temp_count) continue;
+            int def_op = -1; int def_a = -1; int def_count = 0;
+            for (size_t j=0;j<f->code.count;j++) { if (f->code.items[j].dst == src) { def_op = (int)f->code.items[j].op; def_a = f->code.items[j].a; def_count++; } }
+            if (def_count == 1 && def_op == IR_OP_NOT && def_a >= 0 && def_a < f->temp_count && is_bool_temp[def_a]) {
+                ins->op = IR_OP_MOV; ins->a = def_a; ins->b = 0;
+            }
+        }
+    }
     free(is_bool_temp);
     free(ival); free(is_i); free(fval); free(is_f);
 }
