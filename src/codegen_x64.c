@@ -685,10 +685,21 @@ static void emit_func(FILE *out, IRFunc *f) {
                 /* immediate operand peephole (deferred imm in rax not emitted) */
                 if (pending_imm_temp >= 0) {
                     if (ins->op == IR_OP_SUB && rhs == pending_imm_temp && lhs != pending_imm_temp) {
-                        emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                        if (pending_imm_val == 1) fprintf(out, "    decq %%rax\n");
-                        else if (pending_imm_val == -1) fprintf(out, "    incq %%rax\n");
-                        else fprintf(out, "    subq $%lld, %%rax\n", pending_imm_val);
+                        int lhs_preg3 = -1;
+                        if (lhs >= 0 && lhs < f->temp_count) {
+                            int lhs_alias = (temp_alias_local && temp_alias_local[lhs] >= 0) ? temp_alias_local[lhs] : -1;
+                            if (lhs_alias < 0) {
+                                for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==lhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) lhs_preg3=gpi; break; } }
+                            }
+                        }
+                        if (lhs_preg3 >= 0 && rax_temp != lhs && pending_imm_val >= (long long)-2147483647LL && pending_imm_val <= 2147483647LL) {
+                            fprintf(out, "    leaq %lld(%s), %%rax\n", -pending_imm_val, arg_regs[lhs_preg3]);
+                        } else {
+                            emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                            if (pending_imm_val == 1) fprintf(out, "    decq %%rax\n");
+                            else if (pending_imm_val == -1) fprintf(out, "    incq %%rax\n");
+                            else fprintf(out, "    subq $%lld, %%rax\n", pending_imm_val);
+                        }
                         pending_imm_temp = -1;
                         emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                         break;
@@ -711,25 +722,51 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     break;
                                 }
                             }
-                            emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                            if (ins->op == IR_OP_ADD) {
-                            if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
-                            else if (pending_imm_val == -1) fprintf(out, "    decq %%rax\n");
-                            else fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val);
-                        } else {
-                            long long mv = pending_imm_val;
-                            int sh = -1;
-                            if (mv > 0 && (mv & (mv - 1)) == 0) {
-                                int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k;
+                            int other_preg = -1;
+                            if (other >= 0 && other < f->temp_count) {
+                                int other_alias = (temp_alias_local && temp_alias_local[other] >= 0) ? temp_alias_local[other] : -1;
+                                if (other_alias < 0) {
+                                    for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==other) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) other_preg=gpi; break; } }
+                                }
                             }
-                            if (sh > 0) fprintf(out, "    shlq $%d, %%rax\n", sh);
-                            else if (mv == 3) fprintf(out, "    leaq (%%rax,%%rax,2), %%rax\n");
-                            else if (mv == 5) fprintf(out, "    leaq (%%rax,%%rax,4), %%rax\n");
-                            else if (mv == 9) fprintf(out, "    leaq (%%rax,%%rax,8), %%rax\n");
-                            else if (mv == 1) { /* identity, no-op */ }
-                            else if (mv == -1) fprintf(out, "    negq %%rax\n");
-                            else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
-                        }
+                            if (other_preg >= 0 && rax_temp != other) {
+                                if (ins->op == IR_OP_ADD) {
+                                    if (pending_imm_val >= (long long)-2147483648LL && pending_imm_val <= 2147483647LL)
+                                        fprintf(out, "    leaq %lld(%s), %%rax\n", pending_imm_val, arg_regs[other_preg]);
+                                    else { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val); }
+                                } else {
+                                    long long mv = pending_imm_val;
+                                    int sh = -1;
+                                    if (mv > 0 && (mv & (mv - 1)) == 0) { int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k; }
+                                    if (sh > 0) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    shlq $%d, %%rax\n", sh); }
+                                    else if (mv == 3) fprintf(out, "    leaq (%s,%s,2), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                    else if (mv == 5) fprintf(out, "    leaq (%s,%s,4), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                    else if (mv == 9) fprintf(out, "    leaq (%s,%s,8), %%rax\n", arg_regs[other_preg], arg_regs[other_preg]);
+                                    else if (mv == 1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); }
+                                    else if (mv == -1) { fprintf(out, "    movq %s, %%rax\n", arg_regs[other_preg]); fprintf(out, "    negq %%rax\n"); }
+                                    else { fprintf(out, "    imulq $%lld, %s, %%rax\n", pending_imm_val, arg_regs[other_preg]); }
+                                }
+                            } else {
+                                emit_load_temp(out, f, other, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                                if (ins->op == IR_OP_ADD) {
+                                    if (pending_imm_val == 1) fprintf(out, "    incq %%rax\n");
+                                    else if (pending_imm_val == -1) fprintf(out, "    decq %%rax\n");
+                                    else fprintf(out, "    addq $%lld, %%rax\n", pending_imm_val);
+                                } else {
+                                    long long mv = pending_imm_val;
+                                    int sh = -1;
+                                    if (mv > 0 && (mv & (mv - 1)) == 0) {
+                                        int k = 0; long long t = mv; while (t > 1) { t >>= 1; k++; } sh = k;
+                                    }
+                                    if (sh > 0) fprintf(out, "    shlq $%d, %%rax\n", sh);
+                                    else if (mv == 3) fprintf(out, "    leaq (%%rax,%%rax,2), %%rax\n");
+                                    else if (mv == 5) fprintf(out, "    leaq (%%rax,%%rax,4), %%rax\n");
+                                    else if (mv == 9) fprintf(out, "    leaq (%%rax,%%rax,8), %%rax\n");
+                                    else if (mv == 1) { /* identity, no-op */ }
+                                    else if (mv == -1) fprintf(out, "    negq %%rax\n");
+                                    else fprintf(out, "    imulq $%lld, %%rax, %%rax\n", pending_imm_val);
+                                }
+                            }
                             pending_imm_temp = -1;
                             emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                             break;
@@ -1030,10 +1067,23 @@ static void emit_func(FILE *out, IRFunc *f) {
                         break;
                     }
                 }
-                emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                int lhs_preg2 = -1;
+                {
+                    int lhs_alias = (temp_alias_local && lhs >= 0 && lhs < f->temp_count) ? temp_alias_local[lhs] : -1;
+                    if (lhs_alias < 0 && lhs >= 0 && lhs < f->temp_count) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==lhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) lhs_preg2=gpi; break; } }
+                    }
+                }
+                bool lhs_in_rax2 = true;
+                if (lhs_preg2 >= 0 && rax_temp != lhs && !( !use_imm && rax_temp == rhs )) {
+                    lhs_in_rax2 = false;
+                } else {
+                    emit_load_temp(out, f, lhs, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                }
+                const char *lhs_reg = lhs_in_rax2 ? "%rax" : arg_regs[lhs_preg2];
                 if (use_imm) {
-                    if (cmp_imm == 0) fprintf(out, "    testq %%rax, %%rax\n");
-                    else fprintf(out, "    cmpq $%lld, %%rax\n", cmp_imm);
+                    if (cmp_imm == 0) fprintf(out, "    testq %s, %s\n", lhs_reg, lhs_reg);
+                    else fprintf(out, "    cmpq $%lld, %s\n", cmp_imm, lhs_reg);
                 }
                 else if (rax_temp != rhs && !temp_rax_only(f, rhs, temp_use_count)) {
                     int rhs_alias = (temp_alias_local && rhs >= 0 && rhs < f->temp_count) ? temp_alias_local[rhs] : -1;
@@ -1042,13 +1092,13 @@ static void emit_func(FILE *out, IRFunc *f) {
                         for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) preg=gpi; break; } }
                     }
                     if (preg >= 0) {
-                        fprintf(out, "    cmpq %s, %%rax\n", arg_regs[preg]);
+                        fprintf(out, "    cmpq %s, %s\n", arg_regs[preg], lhs_reg);
                     } else {
                         int rhs_slot = (rhs_alias >= 0) ? rhs_alias : temp_slot_mapped(temp_slot_map, effective_local_count, rhs);
-                        fprintf(out, "    cmpq %d(%%rbp), %%rax\n", slot_offset(rhs_slot, 0));
+                        fprintf(out, "    cmpq %d(%%rbp), %s\n", slot_offset(rhs_slot, 0), lhs_reg);
                     }
                 }
-                else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %%rax\n"); }
+                else { emit_load_temp(out, f, rhs, "%rcx", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc); fprintf(out, "    cmpq %%rcx, %s\n", lhs_reg); }
                 const char *set = "sete";
                 switch (cmp_op) {
                     case IR_OP_EQ: set = "sete"; break;
@@ -1309,10 +1359,30 @@ static void emit_func(FILE *out, IRFunc *f) {
                                     if (!cmp_reg_only && (cinst->op == IR_OP_BRZ || cinst->op == IR_OP_BRNZ) && cinst->a == tdst && ir_inst_temp_refs(cinst, tdst) == 1) {
                                         cmp_reg_only = true;
                                     }
+                                    /* ADD/SUB/MUL with deferred imm: can use param reg directly (leaq/imulq $imm, reg, %rax) */
+                                    if (!cmp_reg_only && ir_inst_temp_refs(cinst, tdst) == 1) {
+                                        bool is_add = (cinst->op == IR_OP_ADD);
+                                        bool is_sub = (cinst->op == IR_OP_SUB);
+                                        bool is_mul = (cinst->op == IR_OP_MUL);
+                                        if (is_add || is_sub || is_mul) {
+                                            int other = -1;
+                                            bool ok = false;
+                                            if (is_sub) {
+                                                /* sub lhs, imm_rhs */
+                                                if (cinst->a == tdst && ninst && ninst->op == IR_OP_IMM && ninst->dst == cinst->b && imm_is_deferred(f, i+1, temp_use_count)) ok = true;
+                                            } else {
+                                                /* commutative: either side is imm */
+                                                if (cinst->a == tdst && ninst && ninst->op == IR_OP_IMM && ninst->dst == cinst->b && imm_is_deferred(f, i+1, temp_use_count)) ok = true;
+                                                if (!ok && cinst->b == tdst && ninst && ninst->op == IR_OP_IMM && ninst->dst == cinst->a && imm_is_deferred(f, i+1, temp_use_count)) ok = true;
+                                            }
+                                            (void)other;
+                                            if (ok) cmp_reg_only = true;
+                                        }
+                                    }
                                 }
                             }
                             if (call_same_reg || cmp_reg_only) {
-                                /* param already in correct reg / can be used directly by fused cmp/brz; leave it there */
+                                /* param already in correct reg / can be used directly by fused cmp/brz/alu-imm; leave it there */
                             } else {
                                 if (gp_live[gpidx]) fprintf(out, "    movq %s, %%rax\n", arg_regs[gpidx]);
                                 else emit_load_slot(out, gpr_base + gpidx, "%rax");
