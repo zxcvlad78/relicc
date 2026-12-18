@@ -165,7 +165,7 @@ static bool next_consumes_temp_rax(IRFunc *f, size_t i, int temp, const int *tem
             if (next->a == temp || next->b == temp) return true;
             return false;
         case IR_OP_SUB: case IR_OP_DIV: case IR_OP_MOD: case IR_OP_SHL: case IR_OP_SHR:
-        case IR_OP_F2I: case IR_OP_I2F:
+        case IR_OP_I2F:
         case IR_OP_NEG: case IR_OP_NOT:
         case IR_OP_LOAD_PTR:
             if (next->a == temp) return true;
@@ -654,7 +654,9 @@ static void emit_func(FILE *out, IRFunc *f) {
                 break;
             }
             case IR_OP_FIMM:
-                fprintf(out, "    movabsq $%lld, %%rax\n", ins->imm);
+                if (ins->imm == 0) fprintf(out, "    xorl %%eax, %%eax\n");
+                else if (ins->imm > 0 && ins->imm <= 0x7fffffff) fprintf(out, "    movl $%lld, %%eax\n", ins->imm);
+                else fprintf(out, "    movq $%lld, %%rax\n", ins->imm);
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
             case IR_OP_MOV:
