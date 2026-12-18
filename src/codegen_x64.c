@@ -1060,7 +1060,51 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 }
                                 if (other_add_preg >= 0) {
                                     bool fused_disp2 = false;
-                                    if (temp_use_count && naddp->dst>=0 && naddp->dst<f->temp_count && temp_use_count[naddp->dst]==1 && i+3 < f->code.count) {
+                                    /* a+a+a+a => 4*a (only when same param) */
+                                    if (other_add_preg == self_preg && temp_use_count && naddp->dst>=0 && naddp->dst<f->temp_count && temp_use_count[naddp->dst]==1 && i+2 < f->code.count) {
+                                        IRInst *nadd3 = &f->code.items[i+2];
+                                        if (nadd3->op == IR_OP_ADD && (nadd3->a == naddp->dst || nadd3->b == naddp->dst)) {
+                                            int other3 = (nadd3->a == naddp->dst) ? nadd3->b : nadd3->a;
+                                            int other3_preg = -1;
+                                            if (other3 >= 0 && other3 < f->temp_count) {
+                                                int oa3 = (temp_alias_local && temp_alias_local[other3] >= 0) ? temp_alias_local[other3] : -1;
+                                                if (oa3 < 0) {
+                                                    for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==other3) { int gpi3=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi3>=0 && gpi3<6 && gp_live[gpi3]) other3_preg=gpi3; break; } }
+                                                }
+                                            }
+                                            if (other3_preg == self_preg) {
+                                                bool fused4disp = false;
+                                                if (temp_use_count && nadd3->dst>=0 && nadd3->dst<f->temp_count && temp_use_count[nadd3->dst]==1 && i+4 < f->code.count) {
+                                                    IRInst *nimm4 = &f->code.items[i+3];
+                                                    IRInst *nadd4 = &f->code.items[i+4];
+                                                    if (nimm4->op == IR_OP_IMM && imm_is_deferred(f, i+3, temp_use_count) && nimm4->imm >= (long long)-2147483648LL && nimm4->imm <= 2147483647LL) {
+                                                        bool is_add4 = (nadd4->op == IR_OP_ADD && (nadd4->a == nadd3->dst || nadd4->b == nadd3->dst));
+                                                        bool is_sub4 = (nadd4->op == IR_OP_SUB && nadd4->a == nadd3->dst && nadd4->b == nimm4->dst);
+                                                        int add_imm_temp4 = is_add4 ? ((nadd4->a == nadd3->dst) ? nadd4->b : nadd4->a) : -1;
+                                                        long long disp4 = 0; bool ok_disp4 = false;
+                                                        if (is_add4 && add_imm_temp4 == nimm4->dst) { disp4 = nimm4->imm; ok_disp4 = true; }
+                                                        else if (is_sub4) { disp4 = -nimm4->imm; ok_disp4 = (disp4 >= (long long)-2147483648LL && disp4 <= 2147483647LL); }
+                                                        if (ok_disp4) {
+                                                            fprintf(out, "    leaq %lld(,%s,4), %%rax\n", disp4, arg_regs[self_preg]);
+                                                            emit_store_temp(out, f, "%rax", nadd4->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+4, effective_local_count);
+                                                            i += 4;
+                                                            fused_self = true;
+                                                            fused_disp2 = true;
+                                                            fused4disp = true;
+                                                        }
+                                                    }
+                                                }
+                                                if (!fused4disp) {
+                                                    fprintf(out, "    leaq (,%s,4), %%rax\n", arg_regs[self_preg]);
+                                                    emit_store_temp(out, f, "%rax", nadd3->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
+                                                    i += 2;
+                                                    fused_self = true;
+                                                    fused_disp2 = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!fused_disp2 && temp_use_count && naddp->dst>=0 && naddp->dst<f->temp_count && temp_use_count[naddp->dst]==1 && i+3 < f->code.count) {
                                         IRInst *nimm2 = &f->code.items[i+2];
                                         IRInst *nadd2 = &f->code.items[i+3];
                                         if (nimm2->op == IR_OP_IMM && imm_is_deferred(f, i+2, temp_use_count) && nimm2->imm >= (long long)-2147483648LL && nimm2->imm <= 2147483647LL) {
