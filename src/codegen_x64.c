@@ -894,8 +894,24 @@ static void emit_func(FILE *out, IRFunc *f) {
                         if (ra < 0 && rhs >= 0 && rhs < f->temp_count) { for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==rhs) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) rhs_preg2b=gpi; break; } } }
                     }
                     if (lhs_preg2b >= 0 && rhs_preg2b >= 0) {
-                        fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[lhs_preg2b], arg_regs[rhs_preg2b]);
-                        emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        bool fused_disp = false;
+                        if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+2 < f->code.count) {
+                            IRInst *nimm = &f->code.items[i+1];
+                            IRInst *nadd = &f->code.items[i+2];
+                            if (nimm->op == IR_OP_IMM && imm_is_deferred(f, i+1, temp_use_count) && nadd->op == IR_OP_ADD && (nadd->a == ins->dst || nadd->b == ins->dst)) {
+                                int add_imm_temp = (nadd->a == ins->dst) ? nadd->b : nadd->a;
+                                if (add_imm_temp == nimm->dst && nimm->imm >= (long long)-2147483648LL && nimm->imm <= 2147483647LL) {
+                                    fprintf(out, "    leaq %lld(%s,%s), %%rax\n", nimm->imm, arg_regs[lhs_preg2b], arg_regs[rhs_preg2b]);
+                                    emit_store_temp(out, f, "%rax", nadd->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+2, effective_local_count);
+                                    i += 2;
+                                    fused_disp = true;
+                                }
+                            }
+                        }
+                        if (!fused_disp) {
+                            fprintf(out, "    leaq (%s,%s), %%rax\n", arg_regs[lhs_preg2b], arg_regs[rhs_preg2b]);
+                            emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
+                        }
                     } else {
                     {
                         bool lhs_loaded = false;
