@@ -887,7 +887,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                                                 }
                                             }
                                             if (other_add_preg >= 0) {
-                                                if (nadd->op == IR_OP_ADD) {
+                                                if (nadd->op == IR_OP_ADD && (mv==2||mv==4||mv==8)) {
                                                     const char *base = arg_regs[other_add_preg];
                                                     const char *idxr = arg_regs[other_preg];
                                                     int scale = (int)mv;
