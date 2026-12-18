@@ -4344,6 +4344,19 @@ static void ir_const_fold_simple(IRFunc *f) {
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
         int dst=ins->dst; if(dst<0||dst>=f->temp_count) continue;
+        /* self-fold (integer) */
+        if (ins->a >= 0 && ins->a == ins->b) {
+            long long cr = -1; bool is_mov = false;
+            switch (ins->op) {
+                case IR_OP_EQ: case IR_OP_LE: case IR_OP_GE: cr = 1; break;
+                case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: cr = 0; break;
+                case IR_OP_SUB: case IR_OP_XOR: cr = 0; break;
+                case IR_OP_AND: case IR_OP_OR: is_mov = true; break;
+                default: break;
+            }
+            if (cr >= 0) { ins->op=IR_OP_IMM; ins->imm=cr; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=cr; continue; }
+            if (is_mov) { ins->op=IR_OP_MOV; ins->b=0; /* keep a */ continue; }
+        }
         /* unary int fold */
         if (ins->a>=0&&ins->a<f->temp_count&&is_i[ins->a]) {
             if (ins->op==IR_OP_NOT) { ins->op=IR_OP_IMM; ins->imm=(ival[ins->a]==0)?1:0; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
