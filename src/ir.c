@@ -4356,10 +4356,21 @@ static void ir_local_cse(IRFunc *f) {
             int a = pure_imm ? 0 : ins->a;
             int b = pure_bin ? ins->b : 0;
             long long immv = pure_imm ? ins->imm : 0;
+            int key_a = a, key_b = b;
+            if (pure_bin) {
+                switch (ins->op) {
+                    case IR_OP_ADD: case IR_OP_MUL:
+                    case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR:
+                    case IR_OP_EQ: case IR_OP_NE:
+                        if (key_a > key_b) { int tmp = key_a; key_a = key_b; key_b = tmp; }
+                        break;
+                    default: break;
+                }
+            }
             int found_dst = -1;
             for (size_t k=0;k<n;k++) {
                 CSEEntry *e=&tab[k]; if (!e->valid) continue;
-                if (e->op == (int)ins->op && e->a == a && e->b == b && e->imm == immv) { found_dst = e->dst; break; }
+                if (e->op == (int)ins->op && e->a == key_a && e->b == key_b && e->imm == immv) { found_dst = e->dst; break; }
             }
             if (found_dst >= 0 && ins->dst >= 0 && found_dst != ins->dst) {
                 int old_dst = ins->dst;
@@ -4372,7 +4383,7 @@ static void ir_local_cse(IRFunc *f) {
                     for (size_t k=0;k<n;k++) { CSEEntry *e=&tab[k]; if (!e->valid) continue; if (e->a==ins->dst || e->b==ins->dst || e->dst==ins->dst) e->valid = 0; }
                 }
                 if (n == cap) { size_t nc = cap*2; CSEEntry *nt = (CSEEntry*)realloc(tab, sizeof(CSEEntry)*nc); if (!nt) { free(tab); return; } tab=nt; cap=nc; }
-                tab[n].op = (int)ins->op; tab[n].a = a; tab[n].b = b; tab[n].imm = immv; tab[n].dst = ins->dst; tab[n].valid = 1; n++;
+                tab[n].op = (int)ins->op; tab[n].a = key_a; tab[n].b = key_b; tab[n].imm = immv; tab[n].dst = ins->dst; tab[n].valid = 1; n++;
                 continue;
             }
         }
