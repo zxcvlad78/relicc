@@ -11,7 +11,8 @@ static int slot_offset(int slot_index, int total_slots) {
 }
 
 static int temp_slot_mapped(const int *temp_slot_map, int local_count, int temp) {
-    if (temp_slot_map && temp >= 0) return local_count + temp_slot_map[temp];
+    if (temp_slot_map && temp >= 0 && temp_slot_map[temp] >= 0) return local_count + temp_slot_map[temp];
+    if (temp_slot_map && temp >= 0) return local_count + 65536 + temp; /* no-slot sentinel fallback */
     return local_count + temp;
 }
 
@@ -353,8 +354,8 @@ static void emit_func(FILE *out, IRFunc *f) {
     /* compact stack slots: drop dead temps and rax-only single-use temps (safe) */
     int slot_count = 0;
     for (int t=0;t<f->temp_count;t++) {
-        if (temp_use_count[t] == 0) { temp_slot_map[t] = 0; continue; }
-        if (temp_rax_only(f, t, temp_use_count)) { temp_slot_map[t] = 0; continue; }
+        if (temp_use_count[t] == 0) { temp_slot_map[t] = -1; continue; }
+        if (temp_rax_only(f, t, temp_use_count)) { temp_slot_map[t] = -1; continue; }
         /* reg-only GP param temp: no slot needed if all uses are reg-direct and reg stays live */
         {
             bool reg_only_param = false;
@@ -430,7 +431,7 @@ static void emit_func(FILE *out, IRFunc *f) {
                     if (!ok) { reg_only_param=false; break; }
                 }
                 if (!reg_only_param) { /* keep slot */ }
-                else { temp_slot_map[t] = 0; continue; }
+                else { temp_slot_map[t] = -1; continue; }
             }
         }
         temp_slot_map[t] = slot_count++;

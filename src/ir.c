@@ -4328,6 +4328,61 @@ static void ir_dce_dead_pure(IRFunc *f) {
     }
 }
 
+static void ir_local_cse(IRFunc *f) {
+    if (f->code.count == 0) return;
+    typedef struct { int op; int a; int b; long long imm; int dst; int valid; } CSEEntry;
+    size_t cap = 32, n = 0;
+    CSEEntry *tab = (CSEEntry*)malloc(sizeof(CSEEntry)*cap);
+    if (!tab) return;
+    for (size_t i=0;i<f->code.count;i++) {
+        IRInst *ins = &f->code.items[i];
+        if (ins->op == IR_OP_LABEL || ins->op == IR_OP_JMP || ins->op == IR_OP_BRZ || ins->op == IR_OP_BRNZ ||
+            ins->op == IR_OP_RET || ins->op == IR_OP_CALL || ins->op == IR_OP_STORE_LOCAL || ins->op == IR_OP_STORE_PTR) {
+            n = 0; continue;
+        }
+        bool pure_bin = false, pure_un = false, pure_imm = false;
+        switch (ins->op) {
+            case IR_OP_ADD: case IR_OP_SUB: case IR_OP_MUL:
+            case IR_OP_AND: case IR_OP_OR: case IR_OP_XOR: case IR_OP_SHL: case IR_OP_SHR:
+            case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                pure_bin = true; break;
+            case IR_OP_NEG: case IR_OP_NOT:
+                pure_un = true; break;
+            case IR_OP_IMM:
+                pure_imm = true; break;
+            default: break;
+        }
+        if (pure_bin || pure_un || pure_imm) {
+            int a = pure_imm ? 0 : ins->a;
+            int b = pure_bin ? ins->b : 0;
+            long long immv = pure_imm ? ins->imm : 0;
+            int found_dst = -1;
+            for (size_t k=0;k<n;k++) {
+                CSEEntry *e=&tab[k]; if (!e->valid) continue;
+                if (e->op == (int)ins->op && e->a == a && e->b == b && e->imm == immv) { found_dst = e->dst; break; }
+            }
+            if (found_dst >= 0 && ins->dst >= 0 && found_dst != ins->dst) {
+                int old_dst = ins->dst;
+                ins->op = IR_OP_MOV; ins->a = found_dst; ins->b = 0; ins->imm = 0;
+                ins->label = NULL; ins->call_name = NULL; ins->args = NULL; ins->arg_count = 0;
+                for (size_t k=0;k<n;k++) { CSEEntry *e=&tab[k]; if (!e->valid) continue; if (e->a==old_dst || e->b==old_dst || e->dst==old_dst) e->valid = 0; }
+                continue;
+            } else {
+                if (ins->dst >= 0) {
+                    for (size_t k=0;k<n;k++) { CSEEntry *e=&tab[k]; if (!e->valid) continue; if (e->a==ins->dst || e->b==ins->dst || e->dst==ins->dst) e->valid = 0; }
+                }
+                if (n == cap) { size_t nc = cap*2; CSEEntry *nt = (CSEEntry*)realloc(tab, sizeof(CSEEntry)*nc); if (!nt) { free(tab); return; } tab=nt; cap=nc; }
+                tab[n].op = (int)ins->op; tab[n].a = a; tab[n].b = b; tab[n].imm = immv; tab[n].dst = ins->dst; tab[n].valid = 1; n++;
+                continue;
+            }
+        }
+        if (ins->dst >= 0) {
+            for (size_t k=0;k<n;k++) { CSEEntry *e=&tab[k]; if (!e->valid) continue; if (e->a==ins->dst || e->b==ins->dst || e->dst==ins->dst) e->valid = 0; }
+        }
+    }
+    free(tab);
+}
+
 static void ir_const_fold_simple(IRFunc *f) {
     if (f->temp_count <= 0) return;
     long long *ival=(long long*)malloc(sizeof(long long)*(size_t)f->temp_count);
@@ -5104,6 +5159,9 @@ bool irgen_build(IRGen *g) {
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
         ir_fold_addsub_cancel(&g->ir.funcs.items[i]);
         ir_fold_double_neg(&g->ir.funcs.items[i]);
+        ir_local_cse(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
+        ir_dce_dead_pure(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_fold_redundant_zero_return(&g->ir.funcs.items[i]);
         ir_fold_bool_if_store_ret(&g->ir.funcs.items[i]);
@@ -5147,6 +5205,8 @@ bool irgen_build(IRGen *g) {
         ir_fold_bool_ne_zero(&g->ir.funcs.items[i]);
         ir_fold_not_cmp(&g->ir.funcs.items[i]);
         ir_fold_not_branch(&g->ir.funcs.items[i]);
+        ir_local_cse(&g->ir.funcs.items[i]);
+        ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_const_fold_simple(&g->ir.funcs.items[i]);
         ir_copyprop_movs(&g->ir.funcs.items[i]);
         ir_dce_dead_pure(&g->ir.funcs.items[i]);
