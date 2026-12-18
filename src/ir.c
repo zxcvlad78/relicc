@@ -4341,6 +4341,29 @@ static void ir_const_fold_simple(IRFunc *f) {
         if (ins->op==IR_OP_IMM && ins->dst>=0 && ins->dst<f->temp_count) { is_i[ins->dst]=1; ival[ins->dst]=ins->imm; }
         if (ins->op==IR_OP_FIMM && ins->dst>=0 && ins->dst<f->temp_count) { is_f[ins->dst]=1; fval[ins->dst]=ins->imm; }
     }
+    unsigned char *is_bool_temp=(unsigned char*)calloc((size_t)f->temp_count,1);
+    if (is_bool_temp && f->decl) {
+        for (size_t i=0;i<f->code.count;i++) {
+            IRInst *ins=&f->code.items[i];
+            if (ins->op==IR_OP_PARAM && ins->dst>=0 && ins->dst<f->temp_count) {
+                int pidx = (int)ins->imm;
+                if (pidx >= 0 && (size_t)pidx < f->decl->params.count) {
+                    TypeRef tr = f->decl->params.items[pidx].type;
+                    if (!tr.is_ptr && tr.name_len==4 && memcmp(tr.name,"bool",4)==0) is_bool_temp[ins->dst]=1;
+                }
+            }
+            /* compare results are bool 0/1 */
+            if (ins->dst>=0 && ins->dst<f->temp_count) {
+                switch(ins->op){
+                    case IR_OP_EQ: case IR_OP_NE: case IR_OP_LT: case IR_OP_GT: case IR_OP_LE: case IR_OP_GE:
+                    case IR_OP_FEQ: case IR_OP_FNE: case IR_OP_FLT: case IR_OP_FGT: case IR_OP_FLE: case IR_OP_FGE:
+                    case IR_OP_NOT:
+                        is_bool_temp[ins->dst]=1; break;
+                    default: break;
+                }
+            }
+        }
+    }
     for (size_t i=0;i<f->code.count;i++) {
         IRInst *ins=&f->code.items[i];
         int dst=ins->dst; if(dst<0||dst>=f->temp_count) continue;
@@ -4361,6 +4384,24 @@ static void ir_const_fold_simple(IRFunc *f) {
         if (ins->a>=0&&ins->a<f->temp_count&&is_i[ins->a]) {
             if (ins->op==IR_OP_NOT) { ins->op=IR_OP_IMM; ins->imm=(ival[ins->a]==0)?1:0; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
             if (ins->op==IR_OP_NEG) { ins->op=IR_OP_IMM; ins->imm=-ival[ins->a]; ins->a=0; ins->b=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
+        }
+        /* bool identity/negation fold: eq/ne with const on bool temp */
+        if (is_bool_temp && (ins->op == IR_OP_EQ || ins->op == IR_OP_NE)) {
+            int btmp = -1; long long cval = 0;
+            if (ins->a>=0 && ins->a<f->temp_count && is_bool_temp[ins->a] && ins->b>=0 && ins->b<f->temp_count && is_i[ins->b]) { btmp = ins->a; cval = ival[ins->b]; }
+            else if (ins->b>=0 && ins->b<f->temp_count && is_bool_temp[ins->b] && ins->a>=0 && ins->a<f->temp_count && is_i[ins->a]) { btmp = ins->b; cval = ival[ins->a]; }
+            if (btmp >= 0) {
+                if (cval == 0 || cval == 1) {
+                    bool want_not = (ins->op == IR_OP_EQ) ? (cval == 0) : (cval == 1);
+                    if (want_not) { ins->op = IR_OP_NOT; ins->a = btmp; ins->b = 0; }
+                    else { ins->op = IR_OP_MOV; ins->a = btmp; ins->b = 0; }
+                    continue;
+                } else {
+                    /* bool is 0/1, so eq/ne with other const is always false/true */
+                    long long cr = (ins->op == IR_OP_EQ) ? 0 : 1;
+                    ins->op = IR_OP_IMM; ins->imm = cr; ins->a = 0; ins->b = 0; is_i[dst]=1; ival[dst]=cr; continue;
+                }
+            }
         }
         /* int fold */
         if (ins->a>=0&&ins->a<f->temp_count&&ins->b>=0&&ins->b<f->temp_count&&is_i[ins->a]&&is_i[ins->b]) {
@@ -4399,6 +4440,7 @@ static void ir_const_fold_simple(IRFunc *f) {
             if(ins->op==IR_OP_NOT){ ins->op=IR_OP_IMM; ins->imm=~ival[ins->a]; ins->a=0; is_i[dst]=1; ival[dst]=ins->imm; continue; }
         }
     }
+    free(is_bool_temp);
     free(ival); free(is_i); free(fval); free(is_f);
 }
 
