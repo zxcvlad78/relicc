@@ -1672,7 +1672,12 @@ static void emit_func(FILE *out, IRFunc *f) {
                         } else {
                             if (fp_live[fpidx]) {
                                 if (fpidx == 0) {
-                                    fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
+                                    bool keep_xmm0 = false;
+                                    if (temp_use_count && ins->dst>=0 && ins->dst<f->temp_count && temp_use_count[ins->dst]==1 && i+1 < f->code.count) {
+                                        IRInst *ninst = &f->code.items[i+1];
+                                        if (ninst->op == IR_OP_RET && ninst->a == ins->dst && is_float_kind(ret_kind(f)) && ret_kind(f) == TY_F64) keep_xmm0 = true;
+                                    }
+                                    if (!keep_xmm0) fprintf(out, "    movsd %%xmm0, %d(%%rbp)\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                                 } else {
                                     fprintf(out, "    movsd %%xmm%d, %d(%%rbp)\n", fpidx, slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->dst), 0));
                                 }
@@ -2115,11 +2120,18 @@ static void emit_func(FILE *out, IRFunc *f) {
             case IR_OP_RET:
                 if (ins->a >= 0) {
                     if (is_float_kind(ret_kind(f))) {
-                        if (ret_kind(f) == TY_F32) {
-                            fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->a), 0));
-                            fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
-                        } else {
-                            fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->a), 0));
+                        bool skip_load = false;
+                        if (ret_kind(f) == TY_F64 && ins->a >= 0 && temp_use_count && ins->a < f->temp_count && temp_use_count[ins->a] == 1 && i > 0) {
+                            IRInst *prev = &f->code.items[i-1];
+                            if (prev->op == IR_OP_PARAM && prev->dst == ins->a && prev->imm >= 0 && (size_t)prev->imm < pc && param_fp[(size_t)prev->imm] == 0 && fp_live[0]) skip_load = true;
+                        }
+                        if (!skip_load) {
+                            if (ret_kind(f) == TY_F32) {
+                                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->a), 0));
+                                fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
+                            } else {
+                                fprintf(out, "    movsd %d(%%rbp), %%xmm0\n", slot_offset(temp_slot_mapped(temp_slot_map, effective_local_count, ins->a), 0));
+                            }
                         }
                     } else {
                         emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
