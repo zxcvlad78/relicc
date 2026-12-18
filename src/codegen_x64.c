@@ -670,13 +670,25 @@ static void emit_func(FILE *out, IRFunc *f) {
                 fprintf(out, "    negq %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
-            case IR_OP_NOT:
-                emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
-                fprintf(out, "    testq %%rax, %%rax\n");
+            case IR_OP_NOT: {
+                int not_preg = -1;
+                if (ins->a >= 0 && ins->a < f->temp_count) {
+                    int la = (temp_alias_local && temp_alias_local[ins->a] >= 0) ? temp_alias_local[ins->a] : -1;
+                    if (la < 0) {
+                        for (size_t pi=0; pi<f->code.count; pi++) { IRInst *p=&f->code.items[pi]; if (p->op==IR_OP_PARAM && p->dst==ins->a) { int gpi=(p->imm>=0&&(size_t)p->imm<pc)?param_gp[p->imm]:-1; if (gpi>=0 && gpi<6 && gp_live[gpi]) not_preg=gpi; break; } }
+                    }
+                }
+                if (not_preg >= 0) {
+                    fprintf(out, "    testq %s, %s\n", arg_regs[not_preg], arg_regs[not_preg]);
+                } else {
+                    emit_load_temp(out, f, ins->a, "%rax", &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count, temp_alias_local, gp_live, param_gp, pc);
+                    fprintf(out, "    testq %%rax, %%rax\n");
+                }
                 fprintf(out, "    sete %%al\n");
                 fprintf(out, "    movzbq %%al, %%rax\n");
                 emit_store_temp(out, f, "%rax", ins->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i, effective_local_count);
                 break;
+            }
             case IR_OP_ADD:
             case IR_OP_SUB:
             case IR_OP_MUL: {
@@ -1672,6 +1684,14 @@ static void emit_func(FILE *out, IRFunc *f) {
                                 if (rax_local == ninst->a) rax_local = -1;
                                 for (int _t=0; _t<f->temp_count; _t++) { if (temp_alias_local[_t] == ninst->a) temp_alias_local[_t] = -1; }
                                 i++; /* consume STORE_LOCAL */
+                                break;
+                            }
+                            if (gp_live[gpidx] && ninst && ninst->op == IR_OP_NOT && ninst->a == tdst && temp_use_count && temp_use_count[tdst] == 1) {
+                                fprintf(out, "    testq %s, %s\n", arg_regs[gpidx], arg_regs[gpidx]);
+                                fprintf(out, "    sete %%al\n");
+                                fprintf(out, "    movzbq %%al, %%rax\n");
+                                emit_store_temp(out, f, "%rax", ninst->dst, &rax_temp, &rax_local, temp_use_count, temp_slot_map, i+1, effective_local_count);
+                                i++; /* consume NOT */
                                 break;
                             }
                             bool call_same_reg = false;
