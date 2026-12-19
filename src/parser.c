@@ -366,6 +366,8 @@ static Expr *parse_primary(Parser *p) {
 
 static void synchronize_stmt(Parser *p) {
     p->panic = false;
+    /* Always advance at least once to guarantee progress (avoid infinite error loops). */
+    if (!at_end(p) && p->cur.kind != TOK_RBRACE) advance_p(p);
     while (!at_end(p)) {
         if (p->prev.kind == TOK_SEMI) return;
         switch (p->cur.kind) {
